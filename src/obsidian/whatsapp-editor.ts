@@ -30,10 +30,6 @@ class WhatsAppLinkWidget extends WidgetType {
 		anchor.textContent = "打开聊天";
 		return anchor;
 	}
-
-	ignoreEvent(): boolean {
-		return false;
-	}
 }
 
 function buildDecorations(view: EditorView): DecorationSet {

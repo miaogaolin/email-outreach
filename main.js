@@ -11673,9 +11673,6 @@ class WhatsAppLinkWidget extends view_1.WidgetType {
         anchor.textContent = "打开聊天";
         return anchor;
     }
-    ignoreEvent() {
-        return false;
-    }
 }
 function buildDecorations(view) {
     const lines = view.state.doc.toString().split("\n");
