@@ -8,7 +8,6 @@ import {
 	updateEmailInContent,
 } from "../src/core/ai-file";
 import {
-	addWhatsAppLinksToRemindersInContent,
 	buildEmailReminders,
 	cleanupOrphanReminderMarkersInContent,
 	isLegacyReminderBlock,
@@ -17,6 +16,7 @@ import {
 	removeEmailReminderFromContent,
 	reminderMarker,
 	reminderSentMarker,
+	stripInsertedWhatsAppLinksInContent,
 	uncheckEmailReminderInContent,
 	upsertEmailRemindersInContent,
 	type EmailReminderInput,
@@ -71,7 +71,7 @@ function withReminders(content = emailContent()): string {
 
 suite("email reminder");
 
-test("主任务：客户双链、无主题、同文件标题链接、无渠道子项", () => {
+test("主任务：双链在时间前、邮箱不带标签、同文件标题链接", () => {
 	const set = buildEmailReminders(input());
 	assert(set.email !== null, "应生成主任务");
 	const email = set.email!;
@@ -79,9 +79,9 @@ test("主任务：客户双链、无主题、同文件标题链接、无渠道�
 	assertEqual(
 		email.block,
 		[
-			"- [ ] [[Airgas Store]] · 发送邮件给 Ron Downing(采购) (@2026-11-17 22:30)",
+			"- [ ] 发送邮件给 Ron Downing(采购) · [[Airgas Store]] (@2026-11-17 22:30)",
 			"    - 邮件：[[#邮件 001 · Ron Downing(采购) · Accepted]]",
-			"    - 邮箱：ron.downing@airgas.com",
+			"    - ron.downing@airgas.com",
 			"    - 摘要：向 Ron 推荐绝缘手套第二供应源。",
 			"    - 客户当地时间：2026-11-17 09:30 · America/New_York",
 			"<!-- eo-reminder: 001 -->",
@@ -91,70 +91,61 @@ test("主任务：客户双链、无主题、同文件标题链接、无渠道�
 	assert(!email.block.includes("发送开发邮件"), "标题已精简");
 	assert(!email.block.includes("A qualified second source"), "不再带主题");
 	assert(!email.block.includes("#Contact"), "主任务不带渠道标签");
+	assert(!email.block.includes("邮箱："), "邮箱行去掉标签");
 	assert(email.block.includes(reminderMarker("001")), "隐藏标记");
 });
 
-test("有 #Contact 渠道时生成独立的其它渠道任务并显示可读名称", () => {
+test("按渠道各生成一条任务并显示渠道名称", () => {
 	const set = buildEmailReminders(input());
-	assert(set.contact !== null, "应生成渠道任务");
+	assertEqual(set.contacts.length, 2, "WhatsApp + LinkedIn 各一条");
 	assertEqual(
-		set.contact!.block,
+		set.contacts[0]!.block,
 		[
-			"- [ ] [[Airgas Store]] · 其它渠道联系 Ron Downing(采购) (@2026-11-17 22:30)",
+			"- [ ] WhatsApp 联系 Ron Downing(采购) · [[Airgas Store]] (@2026-11-17 22:30)",
 			"    - 邮件：[[#邮件 001 · Ron Downing(采购) · Accepted]]",
-			"    - WhatsApp：+19185514828 · [打开聊天](https://wa.me/19185514828)",
-			"    - LinkedIn：https://linkedin.com/in/ron",
+			"    - +19185514828",
 			"<!-- eo-reminder-contact: 001 -->",
 		].join("\n"),
-		"渠道任务格式",
+		"WhatsApp 任务：二级项只有号码",
 	);
-	assert(!set.contact!.block.includes("#Contact/"), "不显示原始标签");
+	assertEqual(
+		set.contacts[1]!.block,
+		[
+			"- [ ] LinkedIn 联系 Ron Downing(采购) · [[Airgas Store]] (@2026-11-17 22:30)",
+			"    - 邮件：[[#邮件 001 · Ron Downing(采购) · Accepted]]",
+			"    - https://linkedin.com/in/ron",
+			"<!-- eo-reminder-contact: 001 -->",
+		].join("\n"),
+		"LinkedIn 任务",
+	);
+	for (const reminder of set.contacts) {
+		assert(!reminder.block.includes("#Contact/"), "不显示原始标签");
+		assert(!reminder.block.includes("其它渠道"), "不再写“其它渠道”");
+	}
 });
 
 test("没有渠道时不生成渠道任务", () => {
 	const set = buildEmailReminders(input({ channels: [] }));
 	assert(set.email !== null, "主任务仍在");
-	assertEqual(set.contact, null, "没有渠道任务");
+	assertEqual(set.contacts.length, 0, "没有渠道任务");
 });
 
-test("WhatsApp 渠道在号码旁加 wa.me 小链接", () => {
+test("渠道内容为空时只保留邮件子项", () => {
 	const set = buildEmailReminders(
-		input({
-			channels: [
-				{ tag: "#Contact/WA", content: "50487921620" },
-				{ tag: "#Contact/WhatsApp", content: "+52 55 1234 5678" },
-				{ tag: "#Contact/Phone", content: "+19185514828" },
-				{
-					tag: "#Contact/LinkedIn",
-					content: "https://linkedin.com/in/ron",
-				},
-			],
-		}),
+		input({ channels: [{ tag: "#Contact/WA", content: "   " }] }),
 	);
-	const block = set.contact!.block;
-	assert(
-		block.includes(
-			"    - WhatsApp：50487921620 · [打开聊天](https://wa.me/50487921620)",
-		),
-		"纯数字号码直接生成链接",
-	);
-	assert(
-		block.includes(
-			"    - WhatsApp：+52 55 1234 5678 · [打开聊天](https://wa.me/525512345678)",
-		),
-		"号码原样展示，链接去掉加号和空格",
-	);
-	assert(
-		block.includes("    - Phone：+19185514828\n"),
-		"非 WhatsApp 渠道不加链接",
-	);
-	assert(
-		block.includes("    - LinkedIn：https://linkedin.com/in/ron"),
-		"已有链接的渠道不加重复链接",
+	assertEqual(
+		set.contacts[0]!.block,
+		[
+			"- [ ] WhatsApp 联系 Ron Downing(采购) · [[Airgas Store]] (@2026-11-17 22:30)",
+			"    - 邮件：[[#邮件 001 · Ron Downing(采购) · Accepted]]",
+			"<!-- eo-reminder-contact: 001 -->",
+		].join("\n"),
+		"空内容不写空子项",
 	);
 });
 
-test("给已有渠道提醒补 WhatsApp 链接，幂等", () => {
+test("清理上一版写进正文的 WhatsApp 链接后缀", () => {
 	const content = [
 		emailContent().trimEnd(),
 		"",
@@ -162,39 +153,31 @@ test("给已有渠道提醒补 WhatsApp 链接，幂等", () => {
 		"",
 		"- [ ] [[Airgas Store]] · 其它渠道联系 Ron Downing(采购) (@2026-11-17 22:30)",
 		"    - 邮件：邮件 001",
-		"    - WhatsApp：+19185514828",
+		"    - WhatsApp：+19185514828 · [打开聊天](https://wa.me/19185514828)",
 		"    - LinkedIn：https://linkedin.com/in/ron",
 		"<!-- eo-reminder-contact: 001 -->",
 		"",
 	].join("\n");
 
-	const upgraded = addWhatsAppLinksToRemindersInContent(content);
+	const stripped = stripInsertedWhatsAppLinksInContent(content);
 	assert(
-		upgraded.includes(
-			"    - WhatsApp：+19185514828 · [打开聊天](https://wa.me/19185514828)",
-		),
-		"补上链接",
+		stripped.includes("    - WhatsApp：+19185514828\n"),
+		"去掉链接后缀，保留号码",
 	);
+	assert(!stripped.includes("[打开聊天]"), "正文不再包含链接");
 	assert(
-		upgraded.includes("    - LinkedIn：https://linkedin.com/in/ron"),
+		stripped.includes("    - LinkedIn：https://linkedin.com/in/ron"),
 		"其它渠道行不变",
 	);
 	assertEqual(
-		addWhatsAppLinksToRemindersInContent(upgraded),
-		upgraded,
-		"重复执行不再变化",
+		stripInsertedWhatsAppLinksInContent(stripped),
+		stripped,
+		"重复执行幂等",
 	);
 	assertEqual(
-		addWhatsAppLinksToRemindersInContent(emailContent()),
+		stripInsertedWhatsAppLinksInContent(emailContent()),
 		emailContent(),
 		"没有提醒区段时原样返回",
-	);
-
-	const noNumber = content.replace("+19185514828", "先加好友");
-	assertEqual(
-		addWhatsAppLinksToRemindersInContent(noNumber),
-		noNumber,
-		"内容不是号码时不加链接",
 	);
 });
 
@@ -210,8 +193,8 @@ test("没有有效发送时间时不生成提醒", () => {
 		"非法时间",
 	);
 	assertEqual(
-		buildEmailReminders(input({ suggestedTime: null })).contact,
-		null,
+		buildEmailReminders(input({ suggestedTime: null })).contacts.length,
+		0,
 		"没有渠道任务",
 	);
 });
@@ -241,10 +224,10 @@ test("upsert 到 AI 文件末尾并保持邮件内容可解析", () => {
 	assert(parsed.file.trailing.includes("## 发送提醒"), "提醒属于 trailing");
 
 	const tasks = listEmailReminderTasks(content);
-	assertEqual(tasks.length, 2, "主任务 + 渠道任务");
+	assertEqual(tasks.length, 3, "主任务 + 两条渠道任务");
 	assertEqual(
 		tasks.map((task) => task.kind),
-		["email", "contact"],
+		["email", "contact", "contact"],
 		"任务类型",
 	);
 	assert(tasks.every((task) => !task.checked && !task.done), "默认未勾选未处理");
@@ -262,12 +245,12 @@ test("同一封邮件重复验收时整组替换而不是追加", () => {
 	);
 	assertEqual(
 		second.match(/^- \[ \] /gm)?.length ?? 0,
-		2,
-		"仍然两条任务",
+		3,
+		"仍然三条任务",
 	);
 	assert(second.includes("(@2026-11-18 22:30)"), "使用新的北京时间");
 	assert(!second.includes("(@2026-11-17 22:30)"), "旧时间已替换");
-	assertEqual(listEmailReminderTasks(second).length, 2, "任务数不变");
+	assertEqual(listEmailReminderTasks(second).length, 3, "任务数不变");
 });
 
 test("不同邮件生成两组独立任务", () => {
@@ -276,7 +259,7 @@ test("不同邮件生成两组独立任务", () => {
 	let content = emailContent();
 	content = upsertEmailRemindersInContent(content, first);
 	content = upsertEmailRemindersInContent(content, second);
-	assertEqual(listEmailReminderTasks(content).length, 4, "两主任务 + 两渠道任务");
+	assertEqual(listEmailReminderTasks(content).length, 6, "两主任务 + 四条渠道任务");
 	assert(content.includes("<!-- eo-reminder: 001 -->"), "保留 001");
 	assert(content.includes("<!-- eo-reminder-contact: 001 -->"), "保留 001 渠道");
 	assert(content.includes("<!-- eo-reminder: 002 -->"), "追加 002");
@@ -314,7 +297,7 @@ test("删除提醒时同时删主任务、渠道任务和 sent 标记", () => {
 test("sent 标记让任务保持勾选并可被取消恢复", () => {
 	let content = withReminders();
 	content = markEmailReminderSentInContent(content, "001");
-	assert(content.includes("- [x] [[Airgas Store]] · 发送邮件给"), "主任务勾选");
+	assert(content.includes("- [x] 发送邮件给"), "主任务勾选");
 	assert(content.includes(reminderSentMarker("001")), "sent 标记");
 	const emailTask = listEmailReminderTasks(content).find(
 		(task) => task.kind === "email" && task.emailId === "001",
@@ -325,7 +308,7 @@ test("sent 标记让任务保持勾选并可被取消恢复", () => {
 	assertEqual(again, content, "重复标记幂等");
 
 	const unchecked = uncheckEmailReminderInContent(content, "001");
-	assert(unchecked.includes("- [ ] [[Airgas Store]] · 发送邮件给"), "恢复未勾选");
+	assert(unchecked.includes("- [ ] 发送邮件给"), "恢复未勾选");
 	assert(!unchecked.includes(reminderSentMarker("001")), "sent 标记移除");
 	assert(
 		listEmailReminderTasks(unchecked).every((task) => !task.done),
@@ -342,7 +325,7 @@ test("取消勾选只影响目标任务，其他提醒保留", () => {
 	content = markEmailReminderSentInContent(content, "001");
 	const unchecked = uncheckEmailReminderInContent(content, "001");
 	assert(
-		unchecked.includes("- [ ] [[Airgas Store]] · 发送邮件给 Ron Downing(采购)"),
+		unchecked.includes("- [ ] 发送邮件给 Ron Downing(采购)"),
 		"001 恢复未勾选",
 	);
 	assert(unchecked.includes("<!-- eo-reminder: 002 -->"), "002 保留");
@@ -355,7 +338,7 @@ test("upsert 保留已确认的 sent 状态", () => {
 		content,
 		buildEmailReminders(input()),
 	);
-	assert(again.includes("- [x] [[Airgas Store]] · 发送邮件给"), "仍保持勾选");
+	assert(again.includes("- [x] 发送邮件给"), "仍保持勾选");
 	assert(again.includes(reminderSentMarker("001")), "sent 标记保留");
 });
 
@@ -486,7 +469,7 @@ test("删除/重新写入时不会留下孤立标记", () => {
 		buildEmailReminders(input()),
 	);
 	const tasks = listEmailReminderTasks(rewritten);
-	assertEqual(tasks.length, 2, "重建主任务与渠道任务");
+	assertEqual(tasks.length, 3, "重建主任务与两条渠道任务");
 	assertEqual(
 		rewritten.match(/<!-- eo-reminder: 001 -->/g)?.length ?? 0,
 		1,

@@ -1290,3 +1290,11 @@ a.eo-dev-cell:focus-visible {
 	gap: 8px;
 	margin-top: 4px;
 }
+
+/* 渲染时追加在 WhatsApp 电话旁的跳转链接（不写进 Markdown）。 */
+.eo-wa-link {
+	margin-left: 0.35em;
+	font-size: 0.85em;
+	color: var(--text-accent);
+	white-space: nowrap;
+}

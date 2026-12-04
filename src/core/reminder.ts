@@ -1,10 +1,5 @@
 import { parseCustomerAIFile, renderCustomerAIFile } from "./ai-file";
-import {
-	channelDisplayLabel,
-	isWhatsAppChannel,
-	isWhatsAppLabel,
-	whatsAppLink,
-} from "./channel-labels";
+import { channelDisplayLabel } from "./channel-labels";
 import { formatBeijingTime } from "./send-time";
 import type { ContactChannel } from "./types";
 import { toWikilink } from "./wikilinks";
@@ -63,7 +58,8 @@ export interface EmailReminder {
 
 export interface EmailReminderSet {
 	email: EmailReminder | null;
-	contact: EmailReminder | null;
+	/** 每个 `#Contact/...` 渠道一条任务，顺序与联系人的渠道顺序一致。 */
+	contacts: EmailReminder[];
 }
 
 export interface ReminderTaskInfo {
@@ -143,10 +139,10 @@ function emailLink(input: EmailReminderInput): string {
 	return `[[#${heading}]]`;
 }
 
-/** 为一个已验收邮件构建主任务与（有渠道时的）其它渠道任务。 */
+/** 为一个已验收邮件构建主任务与按渠道拆分的任务。 */
 export function buildEmailReminders(input: EmailReminderInput): EmailReminderSet {
 	const time = formatBeijingTime(input.suggestedTime, input.timezone);
-	if (!time) return { email: null, contact: null };
+	if (!time) return { email: null, contacts: [] };
 
 	const emailId = oneLine(input.emailId) || "001";
 	const customerLink = toWikilink(customerTarget(input));
@@ -154,11 +150,11 @@ export function buildEmailReminders(input: EmailReminderInput): EmailReminderSet
 	const link = emailLink(input);
 
 	const emailLines: string[] = [
-		`- [ ] ${customerLink} · 发送邮件给 ${contact} (@${time})`,
+		`- [ ] 发送邮件给 ${contact} · ${customerLink} (@${time})`,
 		`    - 邮件：${link}`,
 	];
 	const email = oneLine(input.email);
-	if (email) emailLines.push(`    - 邮箱：${email}`);
+	if (email) emailLines.push(`    - ${email}`);
 	const summary = oneLine(input.summaryZh);
 	if (summary) emailLines.push(`    - 摘要：${summary}`);
 	const suggested = oneLine(input.suggestedTime);
@@ -180,39 +176,27 @@ export function buildEmailReminders(input: EmailReminderInput): EmailReminderSet
 	const channels = (input.channels ?? []).filter(
 		(channel) => oneLine(channel.tag) !== "",
 	);
-	let contactReminder: EmailReminder | null = null;
-	if (channels.length > 0) {
+	const contacts: EmailReminder[] = [];
+	for (const channel of channels) {
+		const label = channelDisplayLabel(oneLine(channel.tag));
 		const lines: string[] = [
-			`- [ ] ${customerLink} · 其它渠道联系 ${contact} (@${time})`,
+			`- [ ] ${label} 联系 ${contact} · ${customerLink} (@${time})`,
 			`    - 邮件：${link}`,
 		];
-		for (const channel of channels) {
-			const label = channelDisplayLabel(oneLine(channel.tag));
-			const content = oneLine(channel.content);
-			if (!content) {
-				lines.push(`    - ${label}`);
-				continue;
-			}
-			// WhatsApp 渠道在号码旁加一个可直接打开聊天的小链接；号码只取数字。
-			const href = isWhatsAppChannel(channel.tag)
-				? whatsAppLink(content)
-				: null;
-			lines.push(
-				`    - ${label}：${content}${href ? ` · [打开聊天](${href})` : ""}`,
-			);
-		}
+		const content = oneLine(channel.content);
+		if (content) lines.push(`    - ${content}`);
 		const marker = contactReminderMarker(emailId);
 		lines.push(marker);
-		contactReminder = {
+		contacts.push({
 			emailId,
 			kind: "contact",
 			time,
 			marker,
 			block: lines.join("\n"),
-		};
+		});
 	}
 
-	return { email: emailReminder, contact: contactReminder };
+	return { email: emailReminder, contacts };
 }
 
 function findSection(lines: string[]): { start: number; end: number } | null {
@@ -379,37 +363,21 @@ export function listEmailReminderTasks(content: string): ReminderTaskInfo[] {
 	return tasks;
 }
 
-const CHANNEL_LINE_RE = /^(\s+- )([^：:\n]+)[：:](.+)$/;
+const INSERTED_WHATSAPP_LINK_RE =
+	/ · \[打开聊天\]\(https:\/\/wa\.me\/\d+\)/g;
 
 /**
- * 给已生成的渠道提醒补 WhatsApp 跳转链接（幂等）。
+ * 清掉上一版错误写进正文的 WhatsApp 链接后缀（只清插件自己生成的那一段）。
  *
- * 链接写入前就存在的提醒只有 `WhatsApp：<号码>`，升级后不会自动重写；
- * 插件加载时跑一遍，只改 WhatsApp 渠道行，已有 `wa.me` 链接或内容不是
- * 号码的保持原样。
+ * WhatsApp 链接现在由渲染层按需生成，正文应保持纯文本；这个函数幂等，
+ * 只在 trailing 里替换，不碰邮件块和用户内容。
  */
-export function addWhatsAppLinksToRemindersInContent(content: string): string {
+export function stripInsertedWhatsAppLinksInContent(content: string): string {
 	const parsed = parseCustomerAIFile(content);
-	const lines = parsed.file.trailing
-		? parsed.file.trailing.split("\n")
-		: [];
-	let changed = false;
-	for (const range of taskRanges(lines, (ref) => ref.kind === "contact")) {
-		for (let index = range.start + 1; index < range.end; index++) {
-			const line = lines[index] ?? "";
-			if (line.includes("wa.me/")) continue;
-			const match = line.match(CHANNEL_LINE_RE);
-			if (!match) continue;
-			if (!isWhatsAppLabel(match[2] ?? "")) continue;
-			const href = whatsAppLink((match[3] ?? "").trim());
-			if (!href) continue;
-			lines[index] = `${line.replace(/\s+$/, "")} · [打开聊天](${href})`;
-			changed = true;
-		}
-	}
-	if (!changed) return content;
-
-	parsed.file.trailing = joinTrailing(lines);
+	if (!parsed.file.trailing) return content;
+	const next = parsed.file.trailing.replace(INSERTED_WHATSAPP_LINK_RE, "");
+	if (next === parsed.file.trailing) return content;
+	parsed.file.trailing = next;
 	return renderCustomerAIFile(parsed.file);
 }
 
@@ -478,7 +446,7 @@ export function upsertEmailRemindersInContent(
 	content: string,
 	set: EmailReminderSet,
 ): string {
-	const emailId = set.email?.emailId ?? set.contact?.emailId;
+	const emailId = set.email?.emailId ?? set.contacts[0]?.emailId;
 	if (!emailId) return content;
 
 	const parsed = parseCustomerAIFile(content);
@@ -510,7 +478,7 @@ export function upsertEmailRemindersInContent(
 		}
 		blocks.push(block);
 	}
-	if (set.contact) blocks.push(set.contact.block);
+	for (const reminder of set.contacts) blocks.push(reminder.block);
 
 	parsed.file.trailing = joinTrailing(insertBlocks(next, blocks));
 	return renderCustomerAIFile(parsed.file);

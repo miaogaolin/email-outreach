@@ -55,13 +55,13 @@ import {
 	type RuleDraft,
 } from "../core/prompt";
 import {
-	addWhatsAppLinksToRemindersInContent,
 	buildEmailReminders,
 	cleanupOrphanReminderMarkersInContent,
 	isLegacyReminderBlock,
 	listEmailReminderTasks,
 	markEmailReminderSentInContent,
 	removeEmailReminderFromContent,
+	stripInsertedWhatsAppLinksInContent,
 	uncheckEmailReminderInContent,
 	upsertEmailRemindersInContent,
 	type EmailReminderSet,
@@ -106,6 +106,7 @@ import {
 import { EmailOutreachSettingTab, type SettingsHost } from "./settings-tab";
 import { StateStore } from "./state-store";
 import { VaultAdapter } from "./vault-adapter";
+import { registerWhatsAppLinkDecorator } from "./whatsapp-links";
 import { WorkbenchView } from "./workbench-view";
 import { BaseStarterModal } from "./modals/base-starter";
 import { ColumnsModal } from "./modals/columns";
@@ -171,6 +172,9 @@ export default class EmailOutreachPlugin
 		this.registerView(EMAIL_LIST_VIEW_TYPE, (leaf: WorkspaceLeaf) =>
 			new EmailListView(leaf, this),
 		);
+
+		// 渲染时给 WhatsApp 电话旁加跳转链接，不改写 Markdown 正文。
+		registerWhatsAppLinkDecorator(this);
 
 		this.addRibbonIcon("mail", "Email Outreach：客户开发工作台", () => {
 			void this.openWorkbench();
@@ -1224,10 +1228,10 @@ export default class EmailOutreachPlugin
 					container.createEl("p", {
 						text: `会在 AI 开发信息文件生成发送提醒（北京时间 ${reminders.email.time}）。`,
 					});
-					if (reminders.contact) {
+					if (reminders.contacts.length > 0) {
 						container.createEl("p", {
 							cls: "eo-muted",
-							text: "联系人带其它渠道，会另生成一条独立的渠道提醒。",
+							text: `联系人带 ${reminders.contacts.length} 个其它渠道，会按渠道各生成一条提醒。`,
 						});
 					}
 					container.createEl("p", {
@@ -1261,7 +1265,7 @@ export default class EmailOutreachPlugin
 		});
 		if (!confirmed) return;
 
-		const hasReminder = Boolean(reminders.email || reminders.contact);
+		const hasReminder = Boolean(reminders.email || reminders.contacts.length);
 		let reminderError: string | null = null;
 		const transform = hasReminder
 			? (content: string): string => {
@@ -1302,7 +1306,9 @@ export default class EmailOutreachPlugin
 			messages.push(
 				time ? `已生成发送提醒（北京时间 ${time}）` : "已生成渠道提醒",
 			);
-			if (reminders.contact) messages.push("及独立的渠道提醒");
+			if (reminders.contacts.length > 0) {
+				messages.push(`及 ${reminders.contacts.length} 条渠道提醒`);
+			}
 		}
 		new Notice(messages.join("；"), reminderError ? 9000 : undefined);
 
@@ -1312,9 +1318,9 @@ export default class EmailOutreachPlugin
 	}
 
 	/**
-	 * 把升级前已生成、仍未勾选的旧格式提醒转换为新格式，并给旧渠道提醒
-	 * 补上 WhatsApp 跳转链接。已勾选或已带 sent 标记的提醒不参与格式转换；
-	 * 补链接只动 WhatsApp 渠道行，失败时只记录警告，不影响插件加载。
+	 * 把升级前已生成、仍未勾选的旧格式提醒转换为新格式，并清掉上一版误写
+	 * 进正文的 WhatsApp 链接。已勾选或已带 sent 标记的提醒不参与格式转换；
+	 * 失败时只记录警告，不影响插件加载。
 	 */
 	private async migrateLegacyReminders(): Promise<void> {
 		if (!this.settings.outputDir.trim()) return;
@@ -1329,16 +1335,18 @@ export default class EmailOutreachPlugin
 				const content = await this.adapter.read(file.path);
 				// 用户手动删除任务行后可能留下孤立标记；先清掉，再处理旧格式转换。
 				const cleaned = cleanupOrphanReminderMarkersInContent(content);
-				const parsed = parseCustomerAIFile(cleaned);
-				const tasks = listEmailReminderTasks(cleaned).filter(
+				// 上一版把 WhatsApp 链接写进了正文；渲染层接管前幂等清掉。
+				const stripped = stripInsertedWhatsAppLinksInContent(cleaned);
+				const parsed = parseCustomerAIFile(stripped);
+				const tasks = listEmailReminderTasks(stripped).filter(
 					(task) =>
 						task.kind === "email" &&
 						!task.checked &&
 						!task.done &&
 						isLegacyReminderBlock(task.block),
 				);
-				let updated = cleaned;
-				let changed = cleaned !== content;
+				let updated = stripped;
+				let changed = stripped !== content;
 				let fileMigrated = 0;
 
 				if (tasks.length > 0) {
@@ -1398,10 +1406,6 @@ export default class EmailOutreachPlugin
 						fileMigrated++;
 					}
 				}
-
-				// 升级前生成的渠道提醒没有 WhatsApp 跳转链接，这里幂等补上。
-				updated = addWhatsAppLinksToRemindersInContent(updated);
-				if (updated !== cleaned && updated !== content) changed = true;
 
 				if (changed && updated !== content) {
 					await this.adapter.write(file.path, updated);

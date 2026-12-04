@@ -38,6 +38,36 @@ test("开发状态不再同时设置原生 title 与 Obsidian tooltip", () => {
 	);
 });
 
+test("WhatsApp 链接在渲染层生成，不写进正文", () => {
+	const main = readFileSync(join(OBSIDIAN_SRC, "main.ts"), "utf8");
+	assert(
+		main.includes("registerWhatsAppLinkDecorator(this)"),
+		"onload 里应注册渲染后处理器",
+	);
+
+	const decorator = readFileSync(
+		join(OBSIDIAN_SRC, "whatsapp-links.ts"),
+		"utf8",
+	);
+	assert(
+		decorator.includes("registerMarkdownPostProcessor"),
+		"应使用 Markdown 后处理器",
+	);
+	assert(
+		!decorator.includes("vault."),
+		"渲染层不应读写文件",
+	);
+
+	const reminder = readFileSync(
+		join("src", "core", "reminder.ts"),
+		"utf8",
+	);
+	assert(
+		!reminder.includes("[打开聊天]("),
+		"提醒正文不应拼 Markdown 链接",
+	);
+});
+
 test("addClass / addClasses 的类名参数不含空格", () => {
 	const offenders: string[] = [];
 	for (const file of sourceFiles(OBSIDIAN_SRC)) {

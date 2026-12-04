@@ -1,7 +1,10 @@
 import {
 	channelDisplayLabel,
+	findWhatsAppPhone,
 	isWhatsAppChannel,
-	isWhatsAppLabel,
+	isWhatsAppLabelLine,
+	isWhatsAppTagText,
+	mentionsWhatsApp,
 	whatsAppLink,
 	whatsAppNumber,
 } from "../src/core/channel-labels";
@@ -36,10 +39,21 @@ test("只把 WA / WhatsApp 认成 WhatsApp 渠道", () => {
 	assert(!isWhatsAppChannel("#Contact/Phone"), "Phone 不是");
 	assert(!isWhatsAppChannel(""), "空标签不是");
 	assert(!isWhatsAppChannel("#Contact"), "无后缀不是");
+});
 
-	assert(isWhatsAppLabel("WhatsApp"), "渲染名 WhatsApp");
-	assert(isWhatsAppLabel(" whatsapp "), "忽略大小写和空格");
-	assert(!isWhatsAppLabel("LinkedIn"), "LinkedIn 不是");
+test("识别渲染时的 WhatsApp 标签、标签行与任务标题", () => {
+	assert(isWhatsAppTagText("- +51991851749 #Contact/WA"), "标签在号码后");
+	assert(isWhatsAppTagText("#Contact/WhatsApp 号码"), "标签在前");
+	assert(isWhatsAppTagText("+1 555 #contact/wa"), "大小写不敏感");
+	assert(!isWhatsAppTagText("#Contact/LinkedIn"), "LinkedIn 不算");
+	assert(!isWhatsAppTagText("#Contact/Wallet"), "前缀不同不算");
+
+	assert(isWhatsAppLabelLine("- WhatsApp：51 957 011 912"), "旧格式渠道行");
+	assert(isWhatsAppLabelLine("  whatsapp: +1 555"), "半角冒号、小写");
+	assert(!isWhatsAppLabelLine("- 51 957 011 912"), "纯号码不是标签行");
+
+	assert(mentionsWhatsApp("- [ ] [[c]] · WhatsApp 联系 张三 (@2026-12-03 22:30)"), "任务标题");
+	assert(!mentionsWhatsApp("- [ ] [[c]] · LinkedIn 联系 张三"), "其它渠道不算");
 });
 
 test("wa.me 链接只保留号码数字", () => {
@@ -69,4 +83,23 @@ test("wa.me 链接只保留号码数字", () => {
 		null,
 		"内容已是链接不再重复加",
 	);
+});
+
+test("findWhatsAppPhone 给出号码在文本里的位置", () => {
+	const tagged = findWhatsAppPhone("- +51991851749 #Contact/WA");
+	assert(tagged !== null, "应找到号码");
+	assertEqual(tagged!.digits, "51991851749", "纯数字");
+	assertEqual(tagged!.href, "https://wa.me/51991851749", "链接");
+	assertEqual(
+		"- +51991851749 #Contact/WA".slice(tagged!.start, tagged!.end),
+		"+51991851749",
+		"位置对应号码原文",
+	);
+
+	const label = findWhatsAppPhone("WhatsApp：51 957 011 912");
+	assertEqual(label?.digits, "51957011912", "带空格");
+	assertEqual(label?.start, 9, "位置从号码开始");
+
+	assertEqual(findWhatsAppPhone("邮箱 ron@airgas.com"), null, "邮箱不是号码");
+	assertEqual(findWhatsAppPhone("1234567890123456"), null, "超过 15 位");
 });

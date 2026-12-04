@@ -46,6 +46,7 @@ const settings_1 = require("src/obsidian/settings.ts");
 const settings_tab_1 = require("src/obsidian/settings-tab.ts");
 const state_store_1 = require("src/obsidian/state-store.ts");
 const vault_adapter_1 = require("src/obsidian/vault-adapter.ts");
+const whatsapp_links_1 = require("src/obsidian/whatsapp-links.ts");
 const workbench_view_1 = require("src/obsidian/workbench-view.ts");
 const base_starter_1 = require("src/obsidian/modals/base-starter.ts");
 const confirm_1 = require("src/obsidian/modals/confirm.ts");
@@ -83,6 +84,8 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         await this.loadDevStatus();
         this.registerView(WORKBENCH_VIEW_TYPE, (leaf) => new workbench_view_1.WorkbenchView(leaf, this));
         this.registerView(EMAIL_LIST_VIEW_TYPE, (leaf) => new email_list_view_1.EmailListView(leaf, this));
+        // 渲染时给 WhatsApp 电话旁加跳转链接，不改写 Markdown 正文。
+        (0, whatsapp_links_1.registerWhatsAppLinkDecorator)(this);
         this.addRibbonIcon("mail", "Email Outreach：客户开发工作台", () => {
             void this.openWorkbench();
         });
@@ -974,10 +977,10 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
                     container.createEl("p", {
                         text: `会在 AI 开发信息文件生成发送提醒（北京时间 ${reminders.email.time}）。`,
                     });
-                    if (reminders.contact) {
+                    if (reminders.contacts.length > 0) {
                         container.createEl("p", {
                             cls: "eo-muted",
-                            text: "联系人带其它渠道，会另生成一条独立的渠道提醒。",
+                            text: `联系人带 ${reminders.contacts.length} 个其它渠道，会按渠道各生成一条提醒。`,
                         });
                     }
                     container.createEl("p", {
@@ -1012,7 +1015,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         });
         if (!confirmed)
             return;
-        const hasReminder = Boolean(reminders.email || reminders.contact);
+        const hasReminder = Boolean(reminders.email || reminders.contacts.length);
         let reminderError = null;
         const transform = hasReminder
             ? (content) => {
@@ -1049,8 +1052,9 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         else {
             const time = (_b = reminders.email) === null || _b === void 0 ? void 0 : _b.time;
             messages.push(time ? `已生成发送提醒（北京时间 ${time}）` : "已生成渠道提醒");
-            if (reminders.contact)
-                messages.push("及独立的渠道提醒");
+            if (reminders.contacts.length > 0) {
+                messages.push(`及 ${reminders.contacts.length} 条渠道提醒`);
+            }
         }
         new obsidian_1.Notice(messages.join("；"), reminderError ? 9000 : undefined);
         this.repo.invalidate();
@@ -1058,9 +1062,9 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         await this.refreshEmailList();
     }
     /**
-     * 把升级前已生成、仍未勾选的旧格式提醒转换为新格式，并给旧渠道提醒
-     * 补上 WhatsApp 跳转链接。已勾选或已带 sent 标记的提醒不参与格式转换；
-     * 补链接只动 WhatsApp 渠道行，失败时只记录警告，不影响插件加载。
+     * 把升级前已生成、仍未勾选的旧格式提醒转换为新格式，并清掉上一版误写
+     * 进正文的 WhatsApp 链接。已勾选或已带 sent 标记的提醒不参与格式转换；
+     * 失败时只记录警告，不影响插件加载。
      */
     async migrateLegacyReminders() {
         var _a, _b;
@@ -1076,13 +1080,15 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
                 const content = await this.adapter.read(file.path);
                 // 用户手动删除任务行后可能留下孤立标记；先清掉，再处理旧格式转换。
                 const cleaned = (0, reminder_1.cleanupOrphanReminderMarkersInContent)(content);
-                const parsed = (0, ai_file_1.parseCustomerAIFile)(cleaned);
-                const tasks = (0, reminder_1.listEmailReminderTasks)(cleaned).filter((task) => task.kind === "email" &&
+                // 上一版把 WhatsApp 链接写进了正文；渲染层接管前幂等清掉。
+                const stripped = (0, reminder_1.stripInsertedWhatsAppLinksInContent)(cleaned);
+                const parsed = (0, ai_file_1.parseCustomerAIFile)(stripped);
+                const tasks = (0, reminder_1.listEmailReminderTasks)(stripped).filter((task) => task.kind === "email" &&
                     !task.checked &&
                     !task.done &&
                     (0, reminder_1.isLegacyReminderBlock)(task.block));
-                let updated = cleaned;
-                let changed = cleaned !== content;
+                let updated = stripped;
+                let changed = stripped !== content;
                 let fileMigrated = 0;
                 if (tasks.length > 0) {
                     const link = parsed.file.customerLink;
@@ -1126,10 +1132,6 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
                         fileMigrated++;
                     }
                 }
-                // 升级前生成的渠道提醒没有 WhatsApp 跳转链接，这里幂等补上。
-                updated = (0, reminder_1.addWhatsAppLinksToRemindersInContent)(updated);
-                if (updated !== cleaned && updated !== content)
-                    changed = true;
                 if (changed && updated !== content) {
                     await this.adapter.write(file.path, updated);
                     migrated += fileMigrated;
@@ -2768,9 +2770,12 @@ __modules["src/core/channel-labels.ts"] = function(module, exports, require) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.channelDisplayLabel = channelDisplayLabel;
 exports.isWhatsAppChannel = isWhatsAppChannel;
-exports.isWhatsAppLabel = isWhatsAppLabel;
+exports.findWhatsAppPhone = findWhatsAppPhone;
 exports.whatsAppNumber = whatsAppNumber;
 exports.whatsAppLink = whatsAppLink;
+exports.isWhatsAppTagText = isWhatsAppTagText;
+exports.isWhatsAppLabelLine = isWhatsAppLabelLine;
+exports.mentionsWhatsApp = mentionsWhatsApp;
 const CHANNEL_LABELS = {
     wa: "WhatsApp",
     whatsapp: "WhatsApp",
@@ -2817,29 +2822,54 @@ function isWhatsAppChannel(tag) {
         return false;
     return WHATSAPP_SUFFIXES.has(normalizeSuffix((_a = match[1]) !== null && _a !== void 0 ? _a : ""));
 }
-/** 提醒里渲染后的渠道名（`WhatsApp`）是否来自 WhatsApp 渠道。 */
-function isWhatsAppLabel(label) {
-    return normalizeSuffix(label !== null && label !== void 0 ? label : "") === "whatsapp";
+/**
+ * 从一段文本里找出第一个 WhatsApp 可用的电话号码：7–15 位数字，允许
+ * `+`、空格、`-`、`.`、括号分隔。内容本身是 URL 时返回 null（已经是链接）。
+ */
+function findWhatsAppPhone(text) {
+    var _a, _b;
+    const value = text !== null && text !== void 0 ? text : "";
+    if (!value || /https?:\/\//i.test(value))
+        return null;
+    for (const match of value.matchAll(PHONE_RE)) {
+        const raw = (_a = match[0]) !== null && _a !== void 0 ? _a : "";
+        const digits = raw.replace(/\D/g, "");
+        if (digits.length < 7 || digits.length > 15)
+            continue;
+        const start = (_b = match.index) !== null && _b !== void 0 ? _b : 0;
+        return {
+            digits,
+            href: `https://wa.me/${digits}`,
+            start,
+            end: start + raw.length,
+        };
+    }
+    return null;
 }
 /**
  * 从渠道内容里取出 WhatsApp 链接用的号码：只保留数字，去掉 `+`、空格、
  * 括号等分隔符。取不到 7–15 位号码、或内容本身已经是链接时返回 null。
  */
 function whatsAppNumber(content) {
-    const text = (content !== null && content !== void 0 ? content : "").trim();
-    if (!text || /https?:\/\//i.test(text))
-        return null;
-    for (const match of text.matchAll(PHONE_RE)) {
-        const digits = match[0].replace(/\D/g, "");
-        if (digits.length >= 7 && digits.length <= 15)
-            return digits;
-    }
-    return null;
+    var _a, _b;
+    return (_b = (_a = findWhatsAppPhone(content)) === null || _a === void 0 ? void 0 : _a.digits) !== null && _b !== void 0 ? _b : null;
 }
 /** `https://wa.me/<纯数字号码>`；号码不合法时返回 null。 */
 function whatsAppLink(content) {
-    const digits = whatsAppNumber(content);
-    return digits ? `https://wa.me/${digits}` : null;
+    var _a, _b;
+    return (_b = (_a = findWhatsAppPhone(content)) === null || _a === void 0 ? void 0 : _a.href) !== null && _b !== void 0 ? _b : null;
+}
+/** 一行文本里是否带 WhatsApp 渠道标签（`#Contact/WA`、`#Contact/WhatsApp`）。 */
+function isWhatsAppTagText(text) {
+    return /#Contact\/(?:WA|WhatsApp)\b/i.test(text !== null && text !== void 0 ? text : "");
+}
+/** 旧提醒里的渠道行：`WhatsApp：<号码>`（允许前面带列表符号）。 */
+function isWhatsAppLabelLine(text) {
+    return /^\s*(?:[-*+]\s+)?WhatsApp\s*[：:]/i.test(text !== null && text !== void 0 ? text : "");
+}
+/** 文本里是否提到 WhatsApp（用于识别按渠道命名的提醒任务标题）。 */
+function mentionsWhatsApp(text) {
+    return /\bWhatsApp\b/i.test(text !== null && text !== void 0 ? text : "");
 }
 
 };
@@ -2953,6 +2983,7 @@ function formatContactLogDate(now = new Date()) {
 __modules["src/core/contact-parser.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.isContactHeading = isContactHeading;
 exports.parseContacts = parseContacts;
 exports.contactsWithEmail = contactsWithEmail;
 exports.extractContactSection = extractContactSection;
@@ -2961,6 +2992,10 @@ exports.findContact = findContact;
 exports.findContactByEmail = findContactByEmail;
 const HEADING_RE = /^##[ \t]+(contact|contacts|联系人|联系方式)[ \t]*$/i;
 const SECTION_END_RE = /^#{1,2}[ \t]+\S/;
+/** 是否是联系人区段标题（`## Contact` / `## 联系人` 等）。 */
+function isContactHeading(line) {
+    return HEADING_RE.test(line !== null && line !== void 0 ? line : "");
+}
 const LIST_RE = /^([-*+]|\d+[.)])[ \t]+(.*)$/;
 const EMAIL_RE = /[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const URL_RE = /https?:\/\/[^\s)\]>"']+/gi;
@@ -4894,6 +4929,35 @@ function languageOptions() {
 }
 
 };
+__modules["src/core/markdown-section.ts"] = function(module, exports, require) {
+"use strict";
+/**
+ * 渲染时定位 Markdown 块所属的一级/二级区段。
+ *
+ * Obsidian 的 `MarkdownPostProcessorContext.getSectionInfo` 只给出块起始行和
+ * 整篇文本，这里从起始行往上找最近的 `#` / `##` 标题；`###` 及更深的子标题
+ * 不算区段边界（联系人区段里允许有子标题）。
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.nearestSectionHeading = nearestSectionHeading;
+const HEADING_RE = /^(#{1,6})[ \t]+(.+?)[ \t]*$/;
+/** 返回 `lineStart` 之前最近的一级/二级标题文本；找不到返回空字符串。 */
+function nearestSectionHeading(text, lineStart) {
+    var _a, _b, _c;
+    const lines = (text !== null && text !== void 0 ? text : "").replace(/\r\n?/g, "\n").split("\n");
+    const start = Math.min(Math.max(lineStart, 0), lines.length);
+    for (let index = start - 1; index >= 0; index--) {
+        const match = HEADING_RE.exec((_a = lines[index]) !== null && _a !== void 0 ? _a : "");
+        if (!match)
+            continue;
+        if (((_b = match[1]) !== null && _b !== void 0 ? _b : "").length > 2)
+            continue;
+        return ((_c = match[2]) !== null && _c !== void 0 ? _c : "").trim();
+    }
+    return "";
+}
+
+};
 __modules["src/core/models.ts"] = function(module, exports, require) {
 "use strict";
 /**
@@ -5270,7 +5334,7 @@ exports.reminderSentMarker = reminderSentMarker;
 exports.buildEmailReminders = buildEmailReminders;
 exports.cleanupOrphanReminderMarkersInContent = cleanupOrphanReminderMarkersInContent;
 exports.listEmailReminderTasks = listEmailReminderTasks;
-exports.addWhatsAppLinksToRemindersInContent = addWhatsAppLinksToRemindersInContent;
+exports.stripInsertedWhatsAppLinksInContent = stripInsertedWhatsAppLinksInContent;
 exports.isLegacyReminderBlock = isLegacyReminderBlock;
 exports.upsertEmailRemindersInContent = upsertEmailRemindersInContent;
 exports.removeEmailReminderFromContent = removeEmailReminderFromContent;
@@ -5344,23 +5408,23 @@ function emailLink(input) {
     }
     return `[[#${heading}]]`;
 }
-/** 为一个已验收邮件构建主任务与（有渠道时的）其它渠道任务。 */
+/** 为一个已验收邮件构建主任务与按渠道拆分的任务。 */
 function buildEmailReminders(input) {
     var _a;
     const time = (0, send_time_1.formatBeijingTime)(input.suggestedTime, input.timezone);
     if (!time)
-        return { email: null, contact: null };
+        return { email: null, contacts: [] };
     const emailId = oneLine(input.emailId) || "001";
     const customerLink = (0, wikilinks_1.toWikilink)(customerTarget(input));
     const contact = contactLabel(input);
     const link = emailLink(input);
     const emailLines = [
-        `- [ ] ${customerLink} · 发送邮件给 ${contact} (@${time})`,
+        `- [ ] 发送邮件给 ${contact} · ${customerLink} (@${time})`,
         `    - 邮件：${link}`,
     ];
     const email = oneLine(input.email);
     if (email)
-        emailLines.push(`    - 邮箱：${email}`);
+        emailLines.push(`    - ${email}`);
     const summary = oneLine(input.summaryZh);
     if (summary)
         emailLines.push(`    - 摘要：${summary}`);
@@ -5379,36 +5443,27 @@ function buildEmailReminders(input) {
         block: emailLines.join("\n"),
     };
     const channels = ((_a = input.channels) !== null && _a !== void 0 ? _a : []).filter((channel) => oneLine(channel.tag) !== "");
-    let contactReminder = null;
-    if (channels.length > 0) {
+    const contacts = [];
+    for (const channel of channels) {
+        const label = (0, channel_labels_1.channelDisplayLabel)(oneLine(channel.tag));
         const lines = [
-            `- [ ] ${customerLink} · 其它渠道联系 ${contact} (@${time})`,
+            `- [ ] ${label} 联系 ${contact} · ${customerLink} (@${time})`,
             `    - 邮件：${link}`,
         ];
-        for (const channel of channels) {
-            const label = (0, channel_labels_1.channelDisplayLabel)(oneLine(channel.tag));
-            const content = oneLine(channel.content);
-            if (!content) {
-                lines.push(`    - ${label}`);
-                continue;
-            }
-            // WhatsApp 渠道在号码旁加一个可直接打开聊天的小链接；号码只取数字。
-            const href = (0, channel_labels_1.isWhatsAppChannel)(channel.tag)
-                ? (0, channel_labels_1.whatsAppLink)(content)
-                : null;
-            lines.push(`    - ${label}：${content}${href ? ` · [打开聊天](${href})` : ""}`);
-        }
+        const content = oneLine(channel.content);
+        if (content)
+            lines.push(`    - ${content}`);
         const marker = contactReminderMarker(emailId);
         lines.push(marker);
-        contactReminder = {
+        contacts.push({
             emailId,
             kind: "contact",
             time,
             marker,
             block: lines.join("\n"),
-        };
+        });
     }
-    return { email: emailReminder, contact: contactReminder };
+    return { email: emailReminder, contacts };
 }
 function findSection(lines) {
     var _a;
@@ -5576,41 +5631,21 @@ function listEmailReminderTasks(content) {
     }
     return tasks;
 }
-const CHANNEL_LINE_RE = /^(\s+- )([^：:\n]+)[：:](.+)$/;
+const INSERTED_WHATSAPP_LINK_RE = / · \[打开聊天\]\(https:\/\/wa\.me\/\d+\)/g;
 /**
- * 给已生成的渠道提醒补 WhatsApp 跳转链接（幂等）。
+ * 清掉上一版错误写进正文的 WhatsApp 链接后缀（只清插件自己生成的那一段）。
  *
- * 链接写入前就存在的提醒只有 `WhatsApp：<号码>`，升级后不会自动重写；
- * 插件加载时跑一遍，只改 WhatsApp 渠道行，已有 `wa.me` 链接或内容不是
- * 号码的保持原样。
+ * WhatsApp 链接现在由渲染层按需生成，正文应保持纯文本；这个函数幂等，
+ * 只在 trailing 里替换，不碰邮件块和用户内容。
  */
-function addWhatsAppLinksToRemindersInContent(content) {
-    var _a, _b, _c;
+function stripInsertedWhatsAppLinksInContent(content) {
     const parsed = (0, ai_file_1.parseCustomerAIFile)(content);
-    const lines = parsed.file.trailing
-        ? parsed.file.trailing.split("\n")
-        : [];
-    let changed = false;
-    for (const range of taskRanges(lines, (ref) => ref.kind === "contact")) {
-        for (let index = range.start + 1; index < range.end; index++) {
-            const line = (_a = lines[index]) !== null && _a !== void 0 ? _a : "";
-            if (line.includes("wa.me/"))
-                continue;
-            const match = line.match(CHANNEL_LINE_RE);
-            if (!match)
-                continue;
-            if (!(0, channel_labels_1.isWhatsAppLabel)((_b = match[2]) !== null && _b !== void 0 ? _b : ""))
-                continue;
-            const href = (0, channel_labels_1.whatsAppLink)(((_c = match[3]) !== null && _c !== void 0 ? _c : "").trim());
-            if (!href)
-                continue;
-            lines[index] = `${line.replace(/\s+$/, "")} · [打开聊天](${href})`;
-            changed = true;
-        }
-    }
-    if (!changed)
+    if (!parsed.file.trailing)
         return content;
-    parsed.file.trailing = joinTrailing(lines);
+    const next = parsed.file.trailing.replace(INSERTED_WHATSAPP_LINK_RE, "");
+    if (next === parsed.file.trailing)
+        return content;
+    parsed.file.trailing = next;
     return (0, ai_file_1.renderCustomerAIFile)(parsed.file);
 }
 /**
@@ -5678,7 +5713,7 @@ function insertBlocks(lines, blocks) {
  */
 function upsertEmailRemindersInContent(content, set) {
     var _a, _b, _c;
-    const emailId = (_b = (_a = set.email) === null || _a === void 0 ? void 0 : _a.emailId) !== null && _b !== void 0 ? _b : (_c = set.contact) === null || _c === void 0 ? void 0 : _c.emailId;
+    const emailId = (_b = (_a = set.email) === null || _a === void 0 ? void 0 : _a.emailId) !== null && _b !== void 0 ? _b : (_c = set.contacts[0]) === null || _c === void 0 ? void 0 : _c.emailId;
     if (!emailId)
         return content;
     const parsed = (0, ai_file_1.parseCustomerAIFile)(content);
@@ -5707,8 +5742,8 @@ function upsertEmailRemindersInContent(content, set) {
         }
         blocks.push(block);
     }
-    if (set.contact)
-        blocks.push(set.contact.block);
+    for (const reminder of set.contacts)
+        blocks.push(reminder.block);
     parsed.file.trailing = joinTrailing(insertBlocks(next, blocks));
     return (0, ai_file_1.renderCustomerAIFile)(parsed.file);
 }
@@ -11580,6 +11615,152 @@ class VaultAdapter {
     }
 }
 exports.VaultAdapter = VaultAdapter;
+
+};
+__modules["src/obsidian/whatsapp-links.ts"] = function(module, exports, require) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.registerWhatsAppLinkDecorator = registerWhatsAppLinkDecorator;
+const channel_labels_1 = require("src/core/channel-labels.ts");
+const contact_parser_1 = require("src/core/contact-parser.ts");
+const markdown_section_1 = require("src/core/markdown-section.ts");
+/**
+ * WhatsApp 跳转链接只在渲染时生成，不写进 Markdown。
+ *
+ * 生效范围只有两处：
+ * - 客户笔记 `## Contact` / `## 联系人` 区段：同一行带 `#Contact/WA` 标签的电话；
+ * - AI 开发信息文件 `## 发送提醒` 区段：按渠道命名的 WhatsApp 任务里的电话，
+ *   以及旧格式的 `WhatsApp：<电话>` 行。
+ *
+ * 链接只在阅读视图 / Live Preview 的渲染结果里追加，源文件保持原样；手动写的
+ * 行只要满足同样的文本模式也会出现链接。
+ */
+const REMINDER_HEADING = "发送提醒";
+/** 提醒里这些子项不是渠道内容，即使有数字也不加链接。 */
+const SKIP_LINE_RE = /^\s*(?:邮件|摘要|客户当地时间)[：:]/;
+const LINK_CLASS = "eo-wa-link";
+const LINK_TEXT = "打开聊天";
+function registerWhatsAppLinkDecorator(plugin) {
+    plugin.registerMarkdownPostProcessor((el, ctx) => {
+        decorateWhatsAppLinks(el, ctx);
+    });
+}
+function decorateWhatsAppLinks(el, ctx) {
+    var _a;
+    // 绝大多数块里没有 WhatsApp / Contact 标签，先做一次廉价的字符串过滤。
+    const text = (_a = el.textContent) !== null && _a !== void 0 ? _a : "";
+    if (!/WhatsApp|#Contact\//i.test(text))
+        return;
+    // 拿不到章节信息时不猜，避免把链接加到插件不该管的地方。
+    const info = ctx.getSectionInfo(el);
+    if (!info)
+        return;
+    const heading = (0, markdown_section_1.nearestSectionHeading)(info.text, info.lineStart);
+    if ((0, contact_parser_1.isContactHeading)(`## ${heading}`)) {
+        decorateContactSection(el);
+        return;
+    }
+    if (heading.replace(/\s+/g, "") === REMINDER_HEADING) {
+        decorateReminderSection(el);
+    }
+}
+function decorateContactSection(root) {
+    for (const line of lineCandidates(root)) {
+        if (line.querySelector(`a.${LINK_CLASS}`))
+            continue;
+        if (!(0, channel_labels_1.isWhatsAppTagText)(ownText(line)))
+            continue;
+        linkifyFirstPhone(line);
+    }
+}
+function decorateReminderSection(root) {
+    for (const line of lineCandidates(root)) {
+        if (line.querySelector(`a.${LINK_CLASS}`))
+            continue;
+        const text = ownText(line);
+        // 旧格式：`- WhatsApp：51 957 011 912`。
+        if ((0, channel_labels_1.isWhatsAppLabelLine)(text)) {
+            linkifyFirstPhone(line);
+            continue;
+        }
+        // 新格式：任务标题写着 `WhatsApp 联系 …`，号码在二级项里。
+        const nested = Array.from(line.querySelectorAll("li"));
+        if (nested.length === 0 || !(0, channel_labels_1.mentionsWhatsApp)(text))
+            continue;
+        for (const child of nested) {
+            const childLine = child;
+            const childText = ownText(childLine);
+            if (SKIP_LINE_RE.test(childText) || childText.includes("@"))
+                continue;
+            linkifyFirstPhone(childLine);
+        }
+    }
+}
+/** 块内的候选行：`li` / `p` 本身及其后代。 */
+function lineCandidates(root) {
+    const lines = [];
+    if (root.matches("li, p"))
+        lines.push(root);
+    for (const node of Array.from(root.querySelectorAll("li, p"))) {
+        lines.push(node);
+    }
+    return lines;
+}
+/** 一行的“自己的文本”：去掉嵌套列表，避免父项把子项内容也算进来。 */
+function ownText(line) {
+    var _a;
+    const clone = line.cloneNode(true);
+    for (const nested of Array.from(clone.querySelectorAll("ul, ol"))) {
+        nested.remove();
+    }
+    return (_a = clone.textContent) !== null && _a !== void 0 ? _a : "";
+}
+/** 找到本行自己的第一个含电话号码的文本节点。 */
+function findPhoneTextNode(line) {
+    var _a;
+    const walker = line.ownerDocument.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+    let current = walker.nextNode();
+    while (current) {
+        const text = current;
+        const parent = text.parentElement;
+        if (parent &&
+            parent.closest("a, code, pre") === null &&
+            belongsToLine(text, line) &&
+            (0, channel_labels_1.findWhatsAppPhone)((_a = text.nodeValue) !== null && _a !== void 0 ? _a : "")) {
+            return text;
+        }
+        current = walker.nextNode();
+    }
+    return null;
+}
+/** 文本节点是否属于这一行（嵌套 `li` 的文字归子行，不归父行）。 */
+function belongsToLine(text, line) {
+    var _a, _b;
+    const owner = (_b = (_a = text.parentElement) === null || _a === void 0 ? void 0 : _a.closest("li")) !== null && _b !== void 0 ? _b : null;
+    return owner === null || owner === line;
+}
+function linkifyFirstPhone(line) {
+    var _a;
+    if (line.querySelector(`a.${LINK_CLASS}`))
+        return;
+    const node = findPhoneTextNode(line);
+    if (!node)
+        return;
+    const match = (0, channel_labels_1.findWhatsAppPhone)((_a = node.nodeValue) !== null && _a !== void 0 ? _a : "");
+    const parent = node.parentNode;
+    if (!match || !parent)
+        return;
+    const rest = match.start > 0 ? node.splitText(match.start) : node;
+    const tail = rest.splitText(match.end - match.start);
+    const anchor = line.ownerDocument.createElement("a");
+    anchor.className = LINK_CLASS;
+    anchor.setAttribute("href", match.href);
+    anchor.setAttribute("target", "_blank");
+    anchor.setAttribute("rel", "noopener");
+    anchor.setAttribute("aria-label", "在 WhatsApp 中打开");
+    anchor.textContent = LINK_TEXT;
+    parent.insertBefore(anchor, tail);
+}
 
 };
 __modules["src/obsidian/workbench-view.ts"] = function(module, exports, require) {

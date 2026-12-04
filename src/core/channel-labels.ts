@@ -52,9 +52,35 @@ export function isWhatsAppChannel(tag: string): boolean {
 	return WHATSAPP_SUFFIXES.has(normalizeSuffix(match[1] ?? ""));
 }
 
-/** 提醒里渲染后的渠道名（`WhatsApp`）是否来自 WhatsApp 渠道。 */
-export function isWhatsAppLabel(label: string): boolean {
-	return normalizeSuffix(label ?? "") === "whatsapp";
+export interface WhatsAppPhoneMatch {
+	/** 纯数字号码。 */
+	digits: string;
+	href: string;
+	/** 在传入文本里的起止位置（`end` 不含）。 */
+	start: number;
+	end: number;
+}
+
+/**
+ * 从一段文本里找出第一个 WhatsApp 可用的电话号码：7–15 位数字，允许
+ * `+`、空格、`-`、`.`、括号分隔。内容本身是 URL 时返回 null（已经是链接）。
+ */
+export function findWhatsAppPhone(text: string): WhatsAppPhoneMatch | null {
+	const value = text ?? "";
+	if (!value || /https?:\/\//i.test(value)) return null;
+	for (const match of value.matchAll(PHONE_RE)) {
+		const raw = match[0] ?? "";
+		const digits = raw.replace(/\D/g, "");
+		if (digits.length < 7 || digits.length > 15) continue;
+		const start = match.index ?? 0;
+		return {
+			digits,
+			href: `https://wa.me/${digits}`,
+			start,
+			end: start + raw.length,
+		};
+	}
+	return null;
 }
 
 /**
@@ -62,17 +88,25 @@ export function isWhatsAppLabel(label: string): boolean {
  * 括号等分隔符。取不到 7–15 位号码、或内容本身已经是链接时返回 null。
  */
 export function whatsAppNumber(content: string): string | null {
-	const text = (content ?? "").trim();
-	if (!text || /https?:\/\//i.test(text)) return null;
-	for (const match of text.matchAll(PHONE_RE)) {
-		const digits = match[0].replace(/\D/g, "");
-		if (digits.length >= 7 && digits.length <= 15) return digits;
-	}
-	return null;
+	return findWhatsAppPhone(content)?.digits ?? null;
 }
 
 /** `https://wa.me/<纯数字号码>`；号码不合法时返回 null。 */
 export function whatsAppLink(content: string): string | null {
-	const digits = whatsAppNumber(content);
-	return digits ? `https://wa.me/${digits}` : null;
+	return findWhatsAppPhone(content)?.href ?? null;
+}
+
+/** 一行文本里是否带 WhatsApp 渠道标签（`#Contact/WA`、`#Contact/WhatsApp`）。 */
+export function isWhatsAppTagText(text: string): boolean {
+	return /#Contact\/(?:WA|WhatsApp)\b/i.test(text ?? "");
+}
+
+/** 旧提醒里的渠道行：`WhatsApp：<号码>`（允许前面带列表符号）。 */
+export function isWhatsAppLabelLine(text: string): boolean {
+	return /^\s*(?:[-*+]\s+)?WhatsApp\s*[：:]/i.test(text ?? "");
+}
+
+/** 文本里是否提到 WhatsApp（用于识别按渠道命名的提醒任务标题）。 */
+export function mentionsWhatsApp(text: string): boolean {
+	return /\bWhatsApp\b/i.test(text ?? "");
 }
