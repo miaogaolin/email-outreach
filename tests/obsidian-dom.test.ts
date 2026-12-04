@@ -44,6 +44,10 @@ test("WhatsApp 链接在渲染层生成，不写进正文", () => {
 		main.includes("registerWhatsAppLinkDecorator(this)"),
 		"onload 里应注册渲染后处理器",
 	);
+	assert(
+		main.includes("registerEditorExtension(whatsAppEditorExtension)"),
+		"Live Preview 需要注册编辑器扩展",
+	);
 
 	const decorator = readFileSync(
 		join(OBSIDIAN_SRC, "whatsapp-links.ts"),
@@ -69,6 +73,15 @@ test("WhatsApp 链接在渲染层生成，不写进正文", () => {
 	assert(
 		!reminder.includes("[打开聊天]("),
 		"提醒正文不应拼 Markdown 链接",
+	);
+
+	const editor = readFileSync(
+		join(OBSIDIAN_SRC, "whatsapp-editor.ts"),
+		"utf8",
+	);
+	assert(
+		editor.includes('from "@codemirror/view"'),
+		"编辑器扩展复用 Obsidian 提供的 CodeMirror",
 	);
 });
 

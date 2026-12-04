@@ -46,6 +46,7 @@ const settings_1 = require("src/obsidian/settings.ts");
 const settings_tab_1 = require("src/obsidian/settings-tab.ts");
 const state_store_1 = require("src/obsidian/state-store.ts");
 const vault_adapter_1 = require("src/obsidian/vault-adapter.ts");
+const whatsapp_editor_1 = require("src/obsidian/whatsapp-editor.ts");
 const whatsapp_links_1 = require("src/obsidian/whatsapp-links.ts");
 const workbench_view_1 = require("src/obsidian/workbench-view.ts");
 const base_starter_1 = require("src/obsidian/modals/base-starter.ts");
@@ -85,7 +86,9 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         this.registerView(WORKBENCH_VIEW_TYPE, (leaf) => new workbench_view_1.WorkbenchView(leaf, this));
         this.registerView(EMAIL_LIST_VIEW_TYPE, (leaf) => new email_list_view_1.EmailListView(leaf, this));
         // 渲染时给 WhatsApp 电话旁加跳转链接，不改写 Markdown 正文。
+        // 阅读视图用 Markdown 后处理器，Live Preview 用 CodeMirror 扩展。
         (0, whatsapp_links_1.registerWhatsAppLinkDecorator)(this);
+        this.registerEditorExtension(whatsapp_editor_1.whatsAppEditorExtension);
         this.addRibbonIcon("mail", "Email Outreach：客户开发工作台", () => {
             void this.openWorkbench();
         });
@@ -6709,6 +6712,67 @@ function isPosition(value) {
 }
 
 };
+__modules["src/core/whatsapp-line.ts"] = function(module, exports, require) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.findWhatsAppPhoneInLine = findWhatsAppPhoneInLine;
+exports.whatsAppLinkInLines = whatsAppLinkInLines;
+const channel_labels_1 = require("src/core/channel-labels.ts");
+/** 找一行里的 WhatsApp 电话；提醒时间 `(@YYYY-MM-DD HH:mm)` 里的数字不算。 */
+function findWhatsAppPhoneInLine(text) {
+    return (0, channel_labels_1.findWhatsAppPhone)(text.replace(/\(@[^)]*\)/g, (value) => " ".repeat(value.length)));
+}
+const SKIP_LINE_RE = /^\s*(?:[-*+]\s+)?(?:邮件|邮箱|摘要|客户当地时间)[：:]/;
+const TASK_RE = /^(\s*)[-*+]\s+\[[ xX]\]\s+/;
+const LIST_RE = /^(\s*)(?:[-*+]|\d+[.)])\s+/;
+const WHATSAPP_LABEL_RE = /^\s*(?:[-*+]\s+)?WhatsApp\s*[：:]/i;
+const WHATSAPP_WORD_RE = /WhatsApp/i;
+function indentWidth(line) {
+    var _a, _b;
+    const leading = (_b = (_a = /^[ \t]*/.exec(line)) === null || _a === void 0 ? void 0 : _a[0]) !== null && _b !== void 0 ? _b : "";
+    return leading.replace(/\t/g, "    ").length;
+}
+/** 往上找最近的任务行（缩进更浅的列表项）；遇到非列表内容/标题就停止。 */
+function ancestorTaskLine(lines, index) {
+    var _a, _b;
+    const width = indentWidth((_a = lines[index]) !== null && _a !== void 0 ? _a : "");
+    for (let cursor = index - 1; cursor >= 0; cursor--) {
+        const line = (_b = lines[cursor]) !== null && _b !== void 0 ? _b : "";
+        if (line.trim() === "")
+            continue;
+        if (/^#{1,6}\s/.test(line))
+            return null;
+        if (indentWidth(line) >= width)
+            continue;
+        if (TASK_RE.test(line))
+            return line;
+        if (!LIST_RE.test(line))
+            return null;
+    }
+    return null;
+}
+function whatsAppLinkInLines(lines, index) {
+    var _a;
+    const text = (_a = lines[index]) !== null && _a !== void 0 ? _a : "";
+    if (!text.trim() || SKIP_LINE_RE.test(text))
+        return null;
+    const isTask = TASK_RE.test(text);
+    const ancestor = isTask ? null : ancestorTaskLine(lines, index);
+    const inTask = isTask || ancestor !== null;
+    const mentions = WHATSAPP_WORD_RE.test(text);
+    const allowed = (0, channel_labels_1.isWhatsAppTagText)(text) ||
+        WHATSAPP_LABEL_RE.test(text) ||
+        (mentions && inTask) ||
+        (!mentions && ancestor !== null && WHATSAPP_WORD_RE.test(ancestor));
+    if (!allowed)
+        return null;
+    const match = findWhatsAppPhoneInLine(text);
+    if (!match)
+        return null;
+    return { href: match.href, end: match.end };
+}
+
+};
 __modules["src/core/wikilinks.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -11578,11 +11642,84 @@ class VaultAdapter {
 exports.VaultAdapter = VaultAdapter;
 
 };
+__modules["src/obsidian/whatsapp-editor.ts"] = function(module, exports, require) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.whatsAppEditorExtension = void 0;
+const view_1 = require("@codemirror/view");
+const whatsapp_line_1 = require("src/core/whatsapp-line.ts");
+/**
+ * Live Preview / 源码模式下的 WhatsApp 链接。
+ *
+ * 阅读视图由 Markdown 后处理器负责（`whatsapp-links.ts`）；`registerMarkdownPostProcessor`
+ * 不会在 Live Preview 里执行，所以编辑器里要用 CodeMirror 扩展追加一个内联 widget。
+ * 两者都只改渲染结果，不改文件内容。
+ */
+class WhatsAppLinkWidget extends view_1.WidgetType {
+    constructor(href) {
+        super();
+        this.href = href;
+    }
+    eq(other) {
+        return other instanceof WhatsAppLinkWidget && other.href === this.href;
+    }
+    toDOM() {
+        const anchor = document.createElement("a");
+        anchor.className = "eo-wa-link";
+        anchor.setAttribute("href", this.href);
+        anchor.setAttribute("target", "_blank");
+        anchor.setAttribute("rel", "noopener");
+        anchor.setAttribute("aria-label", "在 WhatsApp 中打开");
+        anchor.textContent = "打开聊天";
+        return anchor;
+    }
+    ignoreEvent() {
+        return false;
+    }
+}
+function buildDecorations(view) {
+    const lines = view.state.doc.toString().split("\n");
+    const ranges = [];
+    const seen = new Set();
+    for (const visible of view.visibleRanges) {
+        const firstLine = view.state.doc.lineAt(visible.from).number;
+        const lastLine = view.state.doc.lineAt(visible.to).number;
+        for (let number = firstLine; number <= lastLine; number++) {
+            if (seen.has(number))
+                continue;
+            seen.add(number);
+            const link = (0, whatsapp_line_1.whatsAppLinkInLines)(lines, number - 1);
+            if (!link)
+                continue;
+            const line = view.state.doc.line(number);
+            ranges.push(view_1.Decoration.widget({
+                widget: new WhatsAppLinkWidget(link.href),
+                side: 1,
+            }).range(line.from + link.end));
+        }
+    }
+    return view_1.Decoration.set(ranges, true);
+}
+exports.whatsAppEditorExtension = view_1.ViewPlugin.fromClass(class {
+    constructor(view) {
+        this.decorations = buildDecorations(view);
+    }
+    update(update) {
+        if (update.docChanged || update.viewportChanged) {
+            this.decorations = buildDecorations(update.view);
+        }
+    }
+}, {
+    decorations: (value) => value.decorations,
+});
+
+};
 __modules["src/obsidian/whatsapp-links.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.registerWhatsAppLinkDecorator = registerWhatsAppLinkDecorator;
 const channel_labels_1 = require("src/core/channel-labels.ts");
+const whatsapp_line_1 = require("src/core/whatsapp-line.ts");
 /**
  * WhatsApp 跳转链接只在渲染时生成，不写进 Markdown。
  *
@@ -11674,7 +11811,7 @@ function findPhoneTextNode(line) {
         if (parent &&
             parent.closest("a, code, pre") === null &&
             belongsToLine(text, line) &&
-            (0, channel_labels_1.findWhatsAppPhone)((_a = text.nodeValue) !== null && _a !== void 0 ? _a : "")) {
+            (0, whatsapp_line_1.findWhatsAppPhoneInLine)((_a = text.nodeValue) !== null && _a !== void 0 ? _a : "")) {
             return text;
         }
         current = walker.nextNode();
@@ -11694,7 +11831,7 @@ function linkifyFirstPhone(line) {
     const node = findPhoneTextNode(line);
     if (!node)
         return;
-    const match = (0, channel_labels_1.findWhatsAppPhone)((_a = node.nodeValue) !== null && _a !== void 0 ? _a : "");
+    const match = (0, whatsapp_line_1.findWhatsAppPhoneInLine)((_a = node.nodeValue) !== null && _a !== void 0 ? _a : "");
     const parent = node.parentNode;
     if (!match || !parent)
         return;

@@ -1,9 +1,6 @@
 import type { Plugin } from "obsidian";
-import {
-	findWhatsAppPhone,
-	isWhatsAppTagText,
-	mentionsWhatsApp,
-} from "../core/channel-labels";
+import { isWhatsAppTagText, mentionsWhatsApp } from "../core/channel-labels";
+import { findWhatsAppPhoneInLine } from "../core/whatsapp-line";
 
 /**
  * WhatsApp 跳转链接只在渲染时生成，不写进 Markdown。
@@ -100,7 +97,7 @@ function findPhoneTextNode(line: HTMLElement): Text | null {
 			parent &&
 			parent.closest("a, code, pre") === null &&
 			belongsToLine(text, line) &&
-			findWhatsAppPhone(text.nodeValue ?? "")
+			findWhatsAppPhoneInLine(text.nodeValue ?? "")
 		) {
 			return text;
 		}
@@ -119,7 +116,7 @@ function linkifyFirstPhone(line: HTMLElement): void {
 	if (line.querySelector(`a.${LINK_CLASS}`)) return;
 	const node = findPhoneTextNode(line);
 	if (!node) return;
-	const match = findWhatsAppPhone(node.nodeValue ?? "");
+	const match = findWhatsAppPhoneInLine(node.nodeValue ?? "");
 	const parent = node.parentNode;
 	if (!match || !parent) return;
 

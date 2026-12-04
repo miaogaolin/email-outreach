@@ -106,6 +106,7 @@ import {
 import { EmailOutreachSettingTab, type SettingsHost } from "./settings-tab";
 import { StateStore } from "./state-store";
 import { VaultAdapter } from "./vault-adapter";
+import { whatsAppEditorExtension } from "./whatsapp-editor";
 import { registerWhatsAppLinkDecorator } from "./whatsapp-links";
 import { WorkbenchView } from "./workbench-view";
 import { BaseStarterModal } from "./modals/base-starter";
@@ -174,7 +175,9 @@ export default class EmailOutreachPlugin
 		);
 
 		// 渲染时给 WhatsApp 电话旁加跳转链接，不改写 Markdown 正文。
+		// 阅读视图用 Markdown 后处理器，Live Preview 用 CodeMirror 扩展。
 		registerWhatsAppLinkDecorator(this);
+		this.registerEditorExtension(whatsAppEditorExtension);
 
 		this.addRibbonIcon("mail", "Email Outreach：客户开发工作台", () => {
 			void this.openWorkbench();

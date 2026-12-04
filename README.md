@@ -120,7 +120,7 @@ npm run build          # 生成 main.js
 - frontmatter：`type: AI开发信息`、`customer: "[[客户]]"`、`updated`、`email_count`、`last_status`
 - `## AI 分析`：旧版本生成的分析区段仍会保留；新版本不再写入分析字段，只把已有分析作为写邮件的参考
 - `## 邮件`：每封邮件一个 `### 邮件 NNN · 联系人 · 状态` 块（元数据 + Subject + Body + 修改历史）；一个客户的多位联系人会生成多个块，ID 连续
-- `## 发送提醒`（验收后才有）：Reminder 任务区段。任务行格式为 `- [ ] 动作/联系人 · [[客户]] (@YYYY-MM-DD HH:mm)`（北京时间，时间在行尾），邮件链接是**同文件标题链接** `[[#邮件 NNN · 联系人 · 状态]]`；子项包含邮箱（不带 `邮箱：` 前缀）、摘要、客户当地时间。联系人带 `#Contact/...` 渠道时按渠道各生成一条任务，如 `- [ ] WhatsApp 联系 联系人 · [[客户]] (@...)`，二级项直接写号码/链接。WhatsApp 号码旁的 `wa.me` 链接由 `src/obsidian/whatsapp-links.ts` 在阅读视图/Live Preview 渲染时按文本模式生成（`#Contact/WA` 联系人行、写着 WhatsApp 的提醒任务），不依赖章节信息、正文不写链接。用隐藏的 `<!-- eo-reminder: ID -->` / `<!-- eo-reminder-contact: ID -->` 与邮件 ID 关联，重复验收只更新不重复；勾选主任务后追加 `<!-- eo-reminder-sent: ID -->` 防重复。
+- `## 发送提醒`（验收后才有）：Reminder 任务区段。任务行格式为 `- [ ] 动作/联系人 · [[客户]] (@YYYY-MM-DD HH:mm)`（北京时间，时间在行尾），邮件链接是**同文件标题链接** `[[#邮件 NNN · 联系人 · 状态]]`；子项包含邮箱（不带 `邮箱：` 前缀）、摘要、客户当地时间。联系人带 `#Contact/...` 渠道时按渠道各生成一条任务，如 `- [ ] WhatsApp 联系 联系人 · [[客户]] (@...)`，二级项直接写号码/链接。WhatsApp 号码旁的 `wa.me` 链接在阅读视图由 Markdown 后处理器生成、在 Live Preview / 源码模式由 CodeMirror 扩展生成（`src/obsidian/whatsapp-links.ts` / `whatsapp-editor.ts`），按文本模式识别、正文不写链接。用隐藏的 `<!-- eo-reminder: ID -->` / `<!-- eo-reminder-contact: ID -->` 与邮件 ID 关联，重复验收只更新不重复；勾选主任务后追加 `<!-- eo-reminder-sent: ID -->` 防重复。
 
 每封邮件的 `updated_at` 就是列表里的「更新时间」：首次生成时等于创建时间，之后保存修改、重新生成、验收/拒绝都会刷新它。
 
