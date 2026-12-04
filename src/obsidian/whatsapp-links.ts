@@ -1,88 +1,70 @@
-import type { MarkdownPostProcessorContext, Plugin } from "obsidian";
+import type { Plugin } from "obsidian";
 import {
 	findWhatsAppPhone,
-	isWhatsAppLabelLine,
 	isWhatsAppTagText,
 	mentionsWhatsApp,
 } from "../core/channel-labels";
-import { isContactHeading } from "../core/contact-parser";
-import { nearestSectionHeading } from "../core/markdown-section";
 
 /**
  * WhatsApp 跳转链接只在渲染时生成，不写进 Markdown。
  *
- * 生效范围只有两处：
- * - 客户笔记 `## Contact` / `## 联系人` 区段：同一行带 `#Contact/WA` 标签的电话；
- * - AI 开发信息文件 `## 发送提醒` 区段：按渠道命名的 WhatsApp 任务里的电话，
- *   以及旧格式的 `WhatsApp：<电话>` 行。
+ * 不依赖 `getSectionInfo`（Live Preview 里可能拿不到），直接按文本模式识别，
+ * 所以阅读视图和 Live Preview 都能生效，手动写的行也一样：
+ * - 同一行带 `#Contact/WA` / `#Contact/WhatsApp` 标签的电话（客户笔记联系人区段）；
+ * - 提醒任务里写着 WhatsApp 的行：
+ *   - 旧格式 `- WhatsApp：51 957 011 912`；
+ *   - 新格式 `- [ ] WhatsApp 联系 张三 · [[客户]] (@…)`，号码在二级项里。
  *
- * 链接只在阅读视图 / Live Preview 的渲染结果里追加，源文件保持原样；手动写的
- * 行只要满足同样的文本模式也会出现链接。
+ * 链接只在渲染结果里追加，源文件保持原样。
  */
 
-const REMINDER_HEADING = "发送提醒";
 /** 提醒里这些子项不是渠道内容，即使有数字也不加链接。 */
 const SKIP_LINE_RE = /^\s*(?:邮件|摘要|客户当地时间)[：:]/;
 const LINK_CLASS = "eo-wa-link";
 const LINK_TEXT = "打开聊天";
+const TASK_ITEM_SELECTOR = "li[data-task], li.task-list-item";
 
 export function registerWhatsAppLinkDecorator(plugin: Plugin): void {
-	plugin.registerMarkdownPostProcessor((el, ctx) => {
-		decorateWhatsAppLinks(el, ctx);
-	});
+	plugin.registerMarkdownPostProcessor((el) => decorateWhatsAppLinks(el));
 }
 
-function decorateWhatsAppLinks(
-	el: HTMLElement,
-	ctx: MarkdownPostProcessorContext,
-): void {
+function decorateWhatsAppLinks(root: HTMLElement): void {
 	// 绝大多数块里没有 WhatsApp / Contact 标签，先做一次廉价的字符串过滤。
-	const text = el.textContent ?? "";
+	const text = root.textContent ?? "";
 	if (!/WhatsApp|#Contact\//i.test(text)) return;
 
-	// 拿不到章节信息时不猜，避免把链接加到插件不该管的地方。
-	const info = ctx.getSectionInfo(el);
-	if (!info) return;
-	const heading = nearestSectionHeading(info.text, info.lineStart);
-
-	if (isContactHeading(`## ${heading}`)) {
-		decorateContactSection(el);
-		return;
-	}
-	if (heading.replace(/\s+/g, "") === REMINDER_HEADING) {
-		decorateReminderSection(el);
-	}
-}
-
-function decorateContactSection(root: HTMLElement): void {
 	for (const line of lineCandidates(root)) {
 		if (line.querySelector(`a.${LINK_CLASS}`)) continue;
-		if (!isWhatsAppTagText(ownText(line))) continue;
-		linkifyFirstPhone(line);
-	}
-}
+		const own = ownText(line);
+		if (SKIP_LINE_RE.test(own)) continue;
 
-function decorateReminderSection(root: HTMLElement): void {
-	for (const line of lineCandidates(root)) {
-		if (line.querySelector(`a.${LINK_CLASS}`)) continue;
-		const text = ownText(line);
-
-		// 旧格式：`- WhatsApp：51 957 011 912`。
-		if (isWhatsAppLabelLine(text)) {
+		if (isWhatsAppTagText(own)) {
 			linkifyFirstPhone(line);
 			continue;
 		}
 
-		// 新格式：任务标题写着 `WhatsApp 联系 …`，号码在二级项里。
+		if (!mentionsWhatsApp(own)) continue;
+		// WhatsApp 字样出现在普通段落里（比如邮件正文）不处理，只处理提醒任务。
+		if (!isTaskLine(line)) continue;
+
 		const nested = Array.from(line.querySelectorAll("li"));
-		if (nested.length === 0 || !mentionsWhatsApp(text)) continue;
+		if (nested.length === 0) {
+			linkifyFirstPhone(line);
+			continue;
+		}
 		for (const child of nested) {
 			const childLine = child as HTMLElement;
+			if (childLine.querySelector(`a.${LINK_CLASS}`)) continue;
 			const childText = ownText(childLine);
 			if (SKIP_LINE_RE.test(childText) || childText.includes("@")) continue;
 			linkifyFirstPhone(childLine);
 		}
 	}
+}
+
+/** 提醒任务行，或任务下的二级项（往上层找任务项）。 */
+function isTaskLine(line: HTMLElement): boolean {
+	return line.matches(TASK_ITEM_SELECTOR) || line.closest(TASK_ITEM_SELECTOR) !== null;
 }
 
 /** 块内的候选行：`li` / `p` 本身及其后代。 */

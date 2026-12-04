@@ -7,11 +7,6 @@ import type {
 
 const HEADING_RE = /^##[ \t]+(contact|contacts|联系人|联系方式)[ \t]*$/i;
 const SECTION_END_RE = /^#{1,2}[ \t]+\S/;
-
-/** 是否是联系人区段标题（`## Contact` / `## 联系人` 等）。 */
-export function isContactHeading(line: string): boolean {
-	return HEADING_RE.test(line ?? "");
-}
 const LIST_RE = /^([-*+]|\d+[.)])[ \t]+(.*)$/;
 const EMAIL_RE = /[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const URL_RE = /https?:\/\/[^\s)\]>"']+/gi;

@@ -2,7 +2,6 @@ import {
 	channelDisplayLabel,
 	findWhatsAppPhone,
 	isWhatsAppChannel,
-	isWhatsAppLabelLine,
 	isWhatsAppTagText,
 	mentionsWhatsApp,
 	whatsAppLink,
@@ -41,17 +40,15 @@ test("只把 WA / WhatsApp 认成 WhatsApp 渠道", () => {
 	assert(!isWhatsAppChannel("#Contact"), "无后缀不是");
 });
 
-test("识别渲染时的 WhatsApp 标签、标签行与任务标题", () => {
+test("识别渲染时的 WhatsApp 标签与任务标题", () => {
 	assert(isWhatsAppTagText("- +51991851749 #Contact/WA"), "标签在号码后");
 	assert(isWhatsAppTagText("#Contact/WhatsApp 号码"), "标签在前");
 	assert(isWhatsAppTagText("+1 555 #contact/wa"), "大小写不敏感");
 	assert(!isWhatsAppTagText("#Contact/LinkedIn"), "LinkedIn 不算");
 	assert(!isWhatsAppTagText("#Contact/Wallet"), "前缀不同不算");
 
-	assert(isWhatsAppLabelLine("- WhatsApp：51 957 011 912"), "旧格式渠道行");
-	assert(isWhatsAppLabelLine("  whatsapp: +1 555"), "半角冒号、小写");
-	assert(!isWhatsAppLabelLine("- 51 957 011 912"), "纯号码不是标签行");
-
+	assert(mentionsWhatsApp("- WhatsApp：51 957 011 912"), "旧格式渠道行");
+	assert(mentionsWhatsApp("  whatsapp: +1 555"), "半角冒号、小写");
 	assert(mentionsWhatsApp("- [ ] [[c]] · WhatsApp 联系 张三 (@2026-12-03 22:30)"), "任务标题");
 	assert(!mentionsWhatsApp("- [ ] [[c]] · LinkedIn 联系 张三"), "其它渠道不算");
 });

@@ -101,12 +101,7 @@ export function isWhatsAppTagText(text: string): boolean {
 	return /#Contact\/(?:WA|WhatsApp)\b/i.test(text ?? "");
 }
 
-/** 旧提醒里的渠道行：`WhatsApp：<号码>`（允许前面带列表符号）。 */
-export function isWhatsAppLabelLine(text: string): boolean {
-	return /^\s*(?:[-*+]\s+)?WhatsApp\s*[：:]/i.test(text ?? "");
-}
-
-/** 文本里是否提到 WhatsApp（用于识别按渠道命名的提醒任务标题）。 */
+/** 文本里是否提到 WhatsApp（用于识别提醒任务标题/渠道行）。 */
 export function mentionsWhatsApp(text: string): boolean {
 	return /\bWhatsApp\b/i.test(text ?? "");
 }

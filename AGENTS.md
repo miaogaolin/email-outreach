@@ -56,7 +56,7 @@ node scripts/smoke-load.cjs
 - 邮件状态只有 `Generated` / `Accepted` / `Rejected`；旧文件里的 `Revision` 在解析时归一化为 `Generated`。
 - 验收通过时在 AI 文件末尾维护 `## 发送提醒` 区段：`src/core/reminder.ts` 的 `buildEmailReminders` / `upsertEmailRemindersInContent` / `removeEmailReminderFromContent`；任务行顺序固定为 `动作/联系人 · [[客户]] (@YYYY-MM-DD HH:mm)`（北京时间，时间在行尾），邮件用同文件标题链接 `[[#邮件 NNN · 联系人 · 状态]]`，邮箱子项直接写地址（不带 `邮箱：`），并用 `<!-- eo-reminder: ID -->` 幂等关联邮件。
 - 联系人 `#Contact/...` 渠道由 `src/core/contact-parser.ts` 解析到 `Contact.channels`；提醒里按渠道各生成一条任务（共用 `<!-- eo-reminder-contact: ID -->`），标题经 `src/core/channel-labels.ts` 转成可读渠道名（WA → WhatsApp），二级项直接写渠道内容，不再带 `WhatsApp：` 前缀。
-- WhatsApp 跳转链接**不写进 Markdown**：由 `src/obsidian/whatsapp-links.ts` 注册 Markdown 后处理器，在阅读视图/Live Preview 渲染时识别电话并在号码旁插入 `wa.me` 链接；只作用于 `## 发送提醒` 任务和 `## Contact` / `## 联系人` 区段，手动写的行同样生效。链接号码只保留数字（去掉 `+`、空格、括号），原文展示不变。
+- WhatsApp 跳转链接**不写进 Markdown**：由 `src/obsidian/whatsapp-links.ts` 注册 Markdown 后处理器，在阅读视图/Live Preview 渲染时按文本模式识别电话并在号码旁插入 `wa.me` 链接——带 `#Contact/WA` 标签的联系人行、写着 WhatsApp 的提醒任务（旧 `WhatsApp：号码` 与新 `WhatsApp 联系 …` + 二级项号码都支持）。识别不依赖章节信息；手动写的行同样生效。链接号码只保留数字（去掉 `+`、空格、括号），原文展示不变。
 - 插件加载时自动把未勾选的旧格式提醒迁移成新格式，并用 `cleanupOrphanReminderMarkersInContent` 清理没有对应任务的孤立标记；已勾选/已带 sent 标记的提醒保持原样。勾选新格式主任务会直接经 `adapter.updateFrontmatter` 写 `最近联系时间`（`YYYY-MM-DD`），不弹确认框、不改 `跟进次数`，并写 `<!-- eo-reminder-sent: ID -->` 防重复。
 - 不写 `customer_path`；客户定位只用 `customer: "[[...]]"`。
 - 旧 AI 文件的分析区段仍按原格式解析；新生成不再写分析字段。

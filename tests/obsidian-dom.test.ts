@@ -54,6 +54,10 @@ test("WhatsApp 链接在渲染层生成，不写进正文", () => {
 		"应使用 Markdown 后处理器",
 	);
 	assert(
+		!decorator.includes("getSectionInfo("),
+		"不依赖章节信息，Live Preview 里也能生效",
+	);
+	assert(
 		!decorator.includes("vault."),
 		"渲染层不应读写文件",
 	);
