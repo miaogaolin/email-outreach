@@ -8,6 +8,7 @@ import {
 	updateEmailInContent,
 } from "../src/core/ai-file";
 import {
+	addWhatsAppLinksToRemindersInContent,
 	buildEmailReminders,
 	cleanupOrphanReminderMarkersInContent,
 	isLegacyReminderBlock,
@@ -101,7 +102,7 @@ test("有 #Contact 渠道时生成独立的其它渠道任务并显示可读名�
 		[
 			"- [ ] [[Airgas Store]] · 其它渠道联系 Ron Downing(采购) (@2026-11-17 22:30)",
 			"    - 邮件：[[#邮件 001 · Ron Downing(采购) · Accepted]]",
-			"    - WhatsApp：+19185514828",
+			"    - WhatsApp：+19185514828 · [打开聊天](https://wa.me/19185514828)",
 			"    - LinkedIn：https://linkedin.com/in/ron",
 			"<!-- eo-reminder-contact: 001 -->",
 		].join("\n"),
@@ -114,6 +115,87 @@ test("没有渠道时不生成渠道任务", () => {
 	const set = buildEmailReminders(input({ channels: [] }));
 	assert(set.email !== null, "主任务仍在");
 	assertEqual(set.contact, null, "没有渠道任务");
+});
+
+test("WhatsApp 渠道在号码旁加 wa.me 小链接", () => {
+	const set = buildEmailReminders(
+		input({
+			channels: [
+				{ tag: "#Contact/WA", content: "50487921620" },
+				{ tag: "#Contact/WhatsApp", content: "+52 55 1234 5678" },
+				{ tag: "#Contact/Phone", content: "+19185514828" },
+				{
+					tag: "#Contact/LinkedIn",
+					content: "https://linkedin.com/in/ron",
+				},
+			],
+		}),
+	);
+	const block = set.contact!.block;
+	assert(
+		block.includes(
+			"    - WhatsApp：50487921620 · [打开聊天](https://wa.me/50487921620)",
+		),
+		"纯数字号码直接生成链接",
+	);
+	assert(
+		block.includes(
+			"    - WhatsApp：+52 55 1234 5678 · [打开聊天](https://wa.me/525512345678)",
+		),
+		"号码原样展示，链接去掉加号和空格",
+	);
+	assert(
+		block.includes("    - Phone：+19185514828\n"),
+		"非 WhatsApp 渠道不加链接",
+	);
+	assert(
+		block.includes("    - LinkedIn：https://linkedin.com/in/ron"),
+		"已有链接的渠道不加重复链接",
+	);
+});
+
+test("给已有渠道提醒补 WhatsApp 链接，幂等", () => {
+	const content = [
+		emailContent().trimEnd(),
+		"",
+		"## 发送提醒",
+		"",
+		"- [ ] [[Airgas Store]] · 其它渠道联系 Ron Downing(采购) (@2026-11-17 22:30)",
+		"    - 邮件：邮件 001",
+		"    - WhatsApp：+19185514828",
+		"    - LinkedIn：https://linkedin.com/in/ron",
+		"<!-- eo-reminder-contact: 001 -->",
+		"",
+	].join("\n");
+
+	const upgraded = addWhatsAppLinksToRemindersInContent(content);
+	assert(
+		upgraded.includes(
+			"    - WhatsApp：+19185514828 · [打开聊天](https://wa.me/19185514828)",
+		),
+		"补上链接",
+	);
+	assert(
+		upgraded.includes("    - LinkedIn：https://linkedin.com/in/ron"),
+		"其它渠道行不变",
+	);
+	assertEqual(
+		addWhatsAppLinksToRemindersInContent(upgraded),
+		upgraded,
+		"重复执行不再变化",
+	);
+	assertEqual(
+		addWhatsAppLinksToRemindersInContent(emailContent()),
+		emailContent(),
+		"没有提醒区段时原样返回",
+	);
+
+	const noNumber = content.replace("+19185514828", "先加好友");
+	assertEqual(
+		addWhatsAppLinksToRemindersInContent(noNumber),
+		noNumber,
+		"内容不是号码时不加链接",
+	);
 });
 
 test("没有有效发送时间时不生成提醒", () => {

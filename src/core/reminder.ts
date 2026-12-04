@@ -1,5 +1,10 @@
 import { parseCustomerAIFile, renderCustomerAIFile } from "./ai-file";
-import { channelDisplayLabel } from "./channel-labels";
+import {
+	channelDisplayLabel,
+	isWhatsAppChannel,
+	isWhatsAppLabel,
+	whatsAppLink,
+} from "./channel-labels";
 import { formatBeijingTime } from "./send-time";
 import type { ContactChannel } from "./types";
 import { toWikilink } from "./wikilinks";
@@ -184,7 +189,17 @@ export function buildEmailReminders(input: EmailReminderInput): EmailReminderSet
 		for (const channel of channels) {
 			const label = channelDisplayLabel(oneLine(channel.tag));
 			const content = oneLine(channel.content);
-			lines.push(content ? `    - ${label}：${content}` : `    - ${label}`);
+			if (!content) {
+				lines.push(`    - ${label}`);
+				continue;
+			}
+			// WhatsApp 渠道在号码旁加一个可直接打开聊天的小链接；号码只取数字。
+			const href = isWhatsAppChannel(channel.tag)
+				? whatsAppLink(content)
+				: null;
+			lines.push(
+				`    - ${label}：${content}${href ? ` · [打开聊天](${href})` : ""}`,
+			);
 		}
 		const marker = contactReminderMarker(emailId);
 		lines.push(marker);
@@ -362,6 +377,40 @@ export function listEmailReminderTasks(content: string): ReminderTaskInfo[] {
 		});
 	}
 	return tasks;
+}
+
+const CHANNEL_LINE_RE = /^(\s+- )([^：:\n]+)[：:](.+)$/;
+
+/**
+ * 给已生成的渠道提醒补 WhatsApp 跳转链接（幂等）。
+ *
+ * 链接写入前就存在的提醒只有 `WhatsApp：<号码>`，升级后不会自动重写；
+ * 插件加载时跑一遍，只改 WhatsApp 渠道行，已有 `wa.me` 链接或内容不是
+ * 号码的保持原样。
+ */
+export function addWhatsAppLinksToRemindersInContent(content: string): string {
+	const parsed = parseCustomerAIFile(content);
+	const lines = parsed.file.trailing
+		? parsed.file.trailing.split("\n")
+		: [];
+	let changed = false;
+	for (const range of taskRanges(lines, (ref) => ref.kind === "contact")) {
+		for (let index = range.start + 1; index < range.end; index++) {
+			const line = lines[index] ?? "";
+			if (line.includes("wa.me/")) continue;
+			const match = line.match(CHANNEL_LINE_RE);
+			if (!match) continue;
+			if (!isWhatsAppLabel(match[2] ?? "")) continue;
+			const href = whatsAppLink((match[3] ?? "").trim());
+			if (!href) continue;
+			lines[index] = `${line.replace(/\s+$/, "")} · [打开聊天](${href})`;
+			changed = true;
+		}
+	}
+	if (!changed) return content;
+
+	parsed.file.trailing = joinTrailing(lines);
+	return renderCustomerAIFile(parsed.file);
 }
 
 /**

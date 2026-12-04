@@ -55,6 +55,7 @@ import {
 	type RuleDraft,
 } from "../core/prompt";
 import {
+	addWhatsAppLinksToRemindersInContent,
 	buildEmailReminders,
 	cleanupOrphanReminderMarkersInContent,
 	isLegacyReminderBlock,
@@ -1311,8 +1312,9 @@ export default class EmailOutreachPlugin
 	}
 
 	/**
-	 * 把升级前已生成、仍未勾选的旧格式提醒转换为新格式。
-	 * 已勾选或已带 sent 标记的提醒保持原样，不参与自动更新。
+	 * 把升级前已生成、仍未勾选的旧格式提醒转换为新格式，并给旧渠道提醒
+	 * 补上 WhatsApp 跳转链接。已勾选或已带 sent 标记的提醒不参与格式转换；
+	 * 补链接只动 WhatsApp 渠道行，失败时只记录警告，不影响插件加载。
 	 */
 	private async migrateLegacyReminders(): Promise<void> {
 		if (!this.settings.outputDir.trim()) return;
@@ -1396,6 +1398,10 @@ export default class EmailOutreachPlugin
 						fileMigrated++;
 					}
 				}
+
+				// 升级前生成的渠道提醒没有 WhatsApp 跳转链接，这里幂等补上。
+				updated = addWhatsAppLinksToRemindersInContent(updated);
+				if (updated !== cleaned && updated !== content) changed = true;
 
 				if (changed && updated !== content) {
 					await this.adapter.write(file.path, updated);

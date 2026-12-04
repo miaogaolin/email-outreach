@@ -1058,8 +1058,9 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         await this.refreshEmailList();
     }
     /**
-     * 把升级前已生成、仍未勾选的旧格式提醒转换为新格式。
-     * 已勾选或已带 sent 标记的提醒保持原样，不参与自动更新。
+     * 把升级前已生成、仍未勾选的旧格式提醒转换为新格式，并给旧渠道提醒
+     * 补上 WhatsApp 跳转链接。已勾选或已带 sent 标记的提醒不参与格式转换；
+     * 补链接只动 WhatsApp 渠道行，失败时只记录警告，不影响插件加载。
      */
     async migrateLegacyReminders() {
         var _a, _b;
@@ -1125,6 +1126,10 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
                         fileMigrated++;
                     }
                 }
+                // 升级前生成的渠道提醒没有 WhatsApp 跳转链接，这里幂等补上。
+                updated = (0, reminder_1.addWhatsAppLinksToRemindersInContent)(updated);
+                if (updated !== cleaned && updated !== content)
+                    changed = true;
                 if (changed && updated !== content) {
                     await this.adapter.write(file.path, updated);
                     migrated += fileMigrated;
@@ -2762,6 +2767,10 @@ __modules["src/core/channel-labels.ts"] = function(module, exports, require) {
  */
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.channelDisplayLabel = channelDisplayLabel;
+exports.isWhatsAppChannel = isWhatsAppChannel;
+exports.isWhatsAppLabel = isWhatsAppLabel;
+exports.whatsAppNumber = whatsAppNumber;
+exports.whatsAppLink = whatsAppLink;
 const CHANNEL_LABELS = {
     wa: "WhatsApp",
     whatsapp: "WhatsApp",
@@ -2785,6 +2794,9 @@ const CHANNEL_LABELS = {
     tel: "Phone",
 };
 const CONTACT_TAG_RE = /^#Contact(?:\/(.+))?$/i;
+const WHATSAPP_SUFFIXES = new Set(["wa", "whatsapp"]);
+/** 号码里允许出现的分隔符（`+`、空格、`-`、`.`、括号）；至少 7 位数字。 */
+const PHONE_RE = /\+?\d[\d\s().-]{5,}\d/g;
 function normalizeSuffix(value) {
     return value.toLowerCase().replace(/[\s_-]+/g, "");
 }
@@ -2796,6 +2808,38 @@ function channelDisplayLabel(tag) {
     if (!suffix)
         return "其它渠道";
     return (_b = CHANNEL_LABELS[normalizeSuffix(suffix)]) !== null && _b !== void 0 ? _b : suffix;
+}
+/** 是否为 WhatsApp 渠道（`#Contact/WA`、`#Contact/WhatsApp`）。 */
+function isWhatsAppChannel(tag) {
+    var _a;
+    const match = CONTACT_TAG_RE.exec((tag !== null && tag !== void 0 ? tag : "").trim());
+    if (!match)
+        return false;
+    return WHATSAPP_SUFFIXES.has(normalizeSuffix((_a = match[1]) !== null && _a !== void 0 ? _a : ""));
+}
+/** 提醒里渲染后的渠道名（`WhatsApp`）是否来自 WhatsApp 渠道。 */
+function isWhatsAppLabel(label) {
+    return normalizeSuffix(label !== null && label !== void 0 ? label : "") === "whatsapp";
+}
+/**
+ * 从渠道内容里取出 WhatsApp 链接用的号码：只保留数字，去掉 `+`、空格、
+ * 括号等分隔符。取不到 7–15 位号码、或内容本身已经是链接时返回 null。
+ */
+function whatsAppNumber(content) {
+    const text = (content !== null && content !== void 0 ? content : "").trim();
+    if (!text || /https?:\/\//i.test(text))
+        return null;
+    for (const match of text.matchAll(PHONE_RE)) {
+        const digits = match[0].replace(/\D/g, "");
+        if (digits.length >= 7 && digits.length <= 15)
+            return digits;
+    }
+    return null;
+}
+/** `https://wa.me/<纯数字号码>`；号码不合法时返回 null。 */
+function whatsAppLink(content) {
+    const digits = whatsAppNumber(content);
+    return digits ? `https://wa.me/${digits}` : null;
 }
 
 };
@@ -5226,6 +5270,7 @@ exports.reminderSentMarker = reminderSentMarker;
 exports.buildEmailReminders = buildEmailReminders;
 exports.cleanupOrphanReminderMarkersInContent = cleanupOrphanReminderMarkersInContent;
 exports.listEmailReminderTasks = listEmailReminderTasks;
+exports.addWhatsAppLinksToRemindersInContent = addWhatsAppLinksToRemindersInContent;
 exports.isLegacyReminderBlock = isLegacyReminderBlock;
 exports.upsertEmailRemindersInContent = upsertEmailRemindersInContent;
 exports.removeEmailReminderFromContent = removeEmailReminderFromContent;
@@ -5343,7 +5388,15 @@ function buildEmailReminders(input) {
         for (const channel of channels) {
             const label = (0, channel_labels_1.channelDisplayLabel)(oneLine(channel.tag));
             const content = oneLine(channel.content);
-            lines.push(content ? `    - ${label}：${content}` : `    - ${label}`);
+            if (!content) {
+                lines.push(`    - ${label}`);
+                continue;
+            }
+            // WhatsApp 渠道在号码旁加一个可直接打开聊天的小链接；号码只取数字。
+            const href = (0, channel_labels_1.isWhatsAppChannel)(channel.tag)
+                ? (0, channel_labels_1.whatsAppLink)(content)
+                : null;
+            lines.push(`    - ${label}：${content}${href ? ` · [打开聊天](${href})` : ""}`);
         }
         const marker = contactReminderMarker(emailId);
         lines.push(marker);
@@ -5522,6 +5575,43 @@ function listEmailReminderTasks(content) {
         });
     }
     return tasks;
+}
+const CHANNEL_LINE_RE = /^(\s+- )([^：:\n]+)[：:](.+)$/;
+/**
+ * 给已生成的渠道提醒补 WhatsApp 跳转链接（幂等）。
+ *
+ * 链接写入前就存在的提醒只有 `WhatsApp：<号码>`，升级后不会自动重写；
+ * 插件加载时跑一遍，只改 WhatsApp 渠道行，已有 `wa.me` 链接或内容不是
+ * 号码的保持原样。
+ */
+function addWhatsAppLinksToRemindersInContent(content) {
+    var _a, _b, _c;
+    const parsed = (0, ai_file_1.parseCustomerAIFile)(content);
+    const lines = parsed.file.trailing
+        ? parsed.file.trailing.split("\n")
+        : [];
+    let changed = false;
+    for (const range of taskRanges(lines, (ref) => ref.kind === "contact")) {
+        for (let index = range.start + 1; index < range.end; index++) {
+            const line = (_a = lines[index]) !== null && _a !== void 0 ? _a : "";
+            if (line.includes("wa.me/"))
+                continue;
+            const match = line.match(CHANNEL_LINE_RE);
+            if (!match)
+                continue;
+            if (!(0, channel_labels_1.isWhatsAppLabel)((_b = match[2]) !== null && _b !== void 0 ? _b : ""))
+                continue;
+            const href = (0, channel_labels_1.whatsAppLink)(((_c = match[3]) !== null && _c !== void 0 ? _c : "").trim());
+            if (!href)
+                continue;
+            lines[index] = `${line.replace(/\s+$/, "")} · [打开聊天](${href})`;
+            changed = true;
+        }
+    }
+    if (!changed)
+        return content;
+    parsed.file.trailing = joinTrailing(lines);
+    return (0, ai_file_1.renderCustomerAIFile)(parsed.file);
 }
 /**
  * 旧版提醒格式：标题带“发送开发邮件给”、邮件子项是文件链接，或

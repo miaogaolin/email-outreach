@@ -55,7 +55,7 @@ node scripts/smoke-load.cjs
 - 发送时间由 `src/core/send-time.ts` 计算，不从 AI 接收；依据客户地区时区、`跟进次数`、`最近联系时间`，以及旧版本遗留的已发送记录（只读）。
 - 邮件状态只有 `Generated` / `Accepted` / `Rejected`；旧文件里的 `Revision` 在解析时归一化为 `Generated`。
 - 验收通过时在 AI 文件末尾维护 `## 发送提醒` 区段：`src/core/reminder.ts` 的 `buildEmailReminders` / `upsertEmailRemindersInContent` / `removeEmailReminderFromContent`；主任务用同文件标题链接 `[[#邮件 NNN · 联系人 · 状态]]`，时间用 `(@YYYY-MM-DD HH:mm)`（北京时间），并用 `<!-- eo-reminder: ID -->` 幂等关联邮件。
-- 联系人 `#Contact/...` 渠道由 `src/core/contact-parser.ts` 解析到 `Contact.channels`；提醒里用独立的其它渠道任务 `<!-- eo-reminder-contact: ID -->`，标签经 `src/core/channel-labels.ts` 转成可读名称（WA → WhatsApp），内容原样展示。
+- 联系人 `#Contact/...` 渠道由 `src/core/contact-parser.ts` 解析到 `Contact.channels`；提醒里用独立的其它渠道任务 `<!-- eo-reminder-contact: ID -->`，标签经 `src/core/channel-labels.ts` 转成可读名称（WA → WhatsApp），内容原样展示；WhatsApp 渠道在号码后追加 ` · [打开聊天](https://wa.me/<纯数字号码>)`，链接号码只保留数字（去掉 `+`、空格、括号）。
 - 插件加载时自动把未勾选的旧格式提醒迁移成新格式，并用 `cleanupOrphanReminderMarkersInContent` 清理没有对应任务的孤立标记；已勾选/已带 sent 标记的提醒保持原样。勾选新格式主任务会直接经 `adapter.updateFrontmatter` 写 `最近联系时间`（`YYYY-MM-DD`），不弹确认框、不改 `跟进次数`，并写 `<!-- eo-reminder-sent: ID -->` 防重复。
 - 不写 `customer_path`；客户定位只用 `customer: "[[...]]"`。
 - 旧 AI 文件的分析区段仍按原格式解析；新生成不再写分析字段。
