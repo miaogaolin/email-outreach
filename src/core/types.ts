@@ -156,9 +156,9 @@ export interface EmailRecord {
 	status: EmailStatus;
 	generatedAt: string;
 	updatedAt: string;
-	/** 旧版本「标记已发送」遗留的只读字段；新流程不再写入。 */
+	/** SMTP 发送成功后由插件写入；失败时保持 false。 */
 	sent: boolean;
-	/** 旧版本「标记已发送」遗留的只读字段；新流程不再写入。 */
+	/** 发送成功的本地时间（ISO）；未发送为 null。 */
 	sentAt: string | null;
 	subject: string;
 	body: string;

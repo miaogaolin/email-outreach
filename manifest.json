@@ -1,10 +1,10 @@
 {
   "id": "email-outreach",
   "name": "Email Outreach 开发邮件",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "minAppVersion": "1.6.0",
-  "description": "AI 外贸开发邮件工作台：按属性筛选客户、解析联系人、调用 AI 生成多语言开发邮件，人工审核后保存为 Markdown。",
+  "description": "AI 外贸开发邮件工作台：筛选客户、解析联系人、生成多语言开发邮件、人工审核，并按提醒时间通过自有 SMTP 账号发送（支持附件/内嵌图/抄送）。",
   "author": "Evan Miao",
   "authorUrl": "https://github.com/miaogaolin",
-  "isDesktopOnly": false
+  "isDesktopOnly": true
 }

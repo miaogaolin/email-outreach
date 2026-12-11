@@ -17,6 +17,14 @@ import "./obsidian-dom.test";
 import "./models.test";
 import "./view-scroll.test";
 import "./column-widths.test";
+import "./base64.test";
+import "./smtp.test";
+import "./mime.test";
+import "./markdown-html.test";
+import "./mail-compose.test";
+import "./send-queue.test";
+import "./send-log.test";
+import "./email-send-state.test";
 import { runAll } from "./harness";
 
 void runAll();

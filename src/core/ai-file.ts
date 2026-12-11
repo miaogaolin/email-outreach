@@ -753,6 +753,50 @@ export function setEmailStatus(
 	};
 }
 
+/**
+ * 标记「已发送」。只允许在 SMTP 服务器真的接受这封邮件后调用；
+ * 失败时绝不能改动记录，否则会导致漏发或重发。
+ */
+export function setEmailSent(
+	record: EmailRecord,
+	at: Date = new Date(),
+): EmailRecord {
+	const stamp = isoNow(at);
+	return {
+		...record,
+		sent: true,
+		sentAt: stamp,
+		updatedAt: stamp,
+	};
+}
+
+export interface EmailMetaPatch {
+	cc?: string;
+	bcc?: string;
+	attachments?: string;
+}
+
+/**
+ * 修改抄送 / 密送 / 附件这几个可选的邮件元数据。
+ *
+ * 走 `extraMeta`：不新增必填字段，旧文件不受影响；空字符串表示删除该键，
+ * 让渲染结果回到「没有这一行」。
+ */
+export function setEmailMeta(
+	record: EmailRecord,
+	patch: EmailMetaPatch,
+): EmailRecord {
+	const extraMeta: Record<string, string> = { ...record.extraMeta };
+	for (const key of ["cc", "bcc", "attachments"] as const) {
+		const value = patch[key];
+		if (value === undefined) continue;
+		const trimmed = value.trim();
+		if (trimmed) extraMeta[key] = trimmed;
+		else delete extraMeta[key];
+	}
+	return { ...record, extraMeta };
+}
+
 export function nextEmailId(emails: EmailRecord[]): string {	let max = 0;
 	for (const email of emails) {
 		const numeric = Number.parseInt(email.id.replace(/\D/g, ""), 10);

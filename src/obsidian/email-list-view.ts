@@ -181,8 +181,7 @@ export class EmailListView extends ItemView {
 
 		actions
 			.createEl("button", { text: "刷新" })
-			.addEventListener("click", () => void this.refresh());
-		actions
+			.addEventListener("click", () => void this.refresh());		actions
 			.createEl("button", { text: "客户工作台" })
 			.addEventListener("click", () => this.plugin.openWorkbench());
 
@@ -198,9 +197,65 @@ export class EmailListView extends ItemView {
 		}
 
 		this.renderRunBanner(container);
+		this.renderSendBanner(container);
 		this.countEl = container.createDiv({ cls: "eo-muted eo-list-count" });
 		this.tableContainer = container.createDiv({ cls: "eo-table-wrap" });
 		this.renderBody();
+	}
+
+	private renderSendBanner(container: HTMLElement): void {
+		const status = this.plugin.getSendStatus();
+		if (status.pending === 0 && status.unsendable === 0) return;
+		const banner = container.createDiv({ cls: "eo-send-banner" });
+		const parts: string[] = [`待发送 ${status.pending} 封`];
+		if (status.nextAt) {
+			parts.push(`下一封到期：${status.nextAt.toLocaleString()}`);
+		}
+		if (status.unsendable > 0) {
+			parts.push(`${status.unsendable} 封缺可换算的发送时间，不会自动发`);
+		}
+		banner.createSpan({ text: parts.join(" · ") });
+		const due = banner.createEl("button", { text: "发送到期邮件" });
+		due.setAttr("title", "把已验收且时间已到的邮件发出去（不受自动发送开关限制）");
+		due.addEventListener("click", () => {
+			due.disabled = true;
+			void this.plugin
+				.sendDueEmails()
+				.catch((error: unknown) =>
+					new Notice(
+						`发送失败：${error instanceof Error ? error.message : String(error)}`,
+					),
+				)
+				.finally(() => {
+					due.disabled = false;
+				});
+		});
+	}
+
+	/** 行内发送：先确认收件人/抄送/附件情况，再走真实发送路径。 */
+	private async sendRow(row: EmailRow): Promise<void> {
+		const record = row.record;
+		const cc = (record.extraMeta["cc"] ?? "").trim();
+		const attachments = (record.extraMeta["attachments"] ?? "").trim();
+		const confirmed = await confirm(this.app, {
+			title: "发送开发邮件",
+			confirmText: "立即发送",
+			build: (el) => {
+				el.createEl("p", { text: `收件人：${record.email}` });
+				el.createEl("p", { text: `主题：${record.subject}` });
+				if (cc) el.createEl("p", { text: `抄送：${cc}` });
+				if (attachments) {
+					el.createEl("p", { text: `附件：${attachments}` });
+				}
+				el.createEl("p", {
+					cls: "eo-muted",
+					text: "发送成功后会把邮件标记为已发送，并更新客户「最近联系时间」。",
+				});
+			},
+		});
+		if (!confirmed) return;
+		await this.plugin.sendEmail(row);
+		await this.refresh();
 	}
 
 	private renderRunBanner(container: HTMLElement): void {
@@ -392,6 +447,43 @@ export class EmailListView extends ItemView {
 				cls: `eo-status eo-status-${row.record.status.toLowerCase()}`,
 				text: STATUS_LABELS[row.record.status],
 			});
+
+			// 发送状态：已发送显示时间；可发的给行内发送按钮。
+			const sendCell = tr.createEl("td", { cls: "eo-send-cell" });
+			sendCell.addEventListener("click", (event) => event.stopPropagation());
+			if (row.record.sent) {
+				const sentAt = formatEmailTime(
+					row.record.sentAt ?? row.record.updatedAt,
+				);
+				const badge = sendCell.createSpan({
+					cls: "eo-send-sent",
+					text: sentAt ? `已发 ${sentAt}` : "已发送",
+				});
+				if (row.record.sentAt) {
+					badge.setAttr("title", `发送时间：${row.record.sentAt}`);
+				}
+			} else if (this.plugin.isEmailSendable(row)) {
+				const failure = this.plugin.getSendFailure(row.key);
+				const due = this.plugin.isEmailDue(row);
+				const button = sendCell.createEl("button", {
+					text: failure ? "重试" : due ? "发送" : "提前发送",
+					cls: failure ? "eo-send-button is-error" : "eo-send-button",
+				});
+				button.setAttr(
+					"title",
+					failure
+						? `上次发送失败：${failure}`
+						: due
+							? "立即发送这封邮件"
+							: "建议发送时间还没到，仍可手动先发",
+				);
+				button.addEventListener("click", () => void this.sendRow(row));
+			} else {
+				sendCell.createSpan({
+					cls: "eo-muted",
+					text: row.record.status === "Accepted" ? "不可发" : "—",
+				});
+			}
 			const updatedAt = emailUpdatedAt(row.record);
 			const updatedCell = tr.createEl("td", {
 				cls: "eo-updated-cell",

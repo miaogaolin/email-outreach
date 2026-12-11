@@ -2,7 +2,7 @@
 
 ## 目标
 
-在 Obsidian 内完成「筛选客户 → 勾选客户 → 生成开发邮件 → 人工审核 → 写回 Markdown」，AI 规则由用户的知识库决定，插件只固定输出结构与安全边界。插件不发送邮件。
+在 Obsidian 内完成「筛选客户 → 勾选客户 → 生成开发邮件 → 人工审核 → 到点通过自己的 SMTP 邮箱发出」，AI 规则由用户的知识库决定，插件只固定输出结构与安全边界。插件不发信收信（无 IMAP），不抓客户网站。
 
 ## 模块地图
 
@@ -16,7 +16,7 @@
 | `core/follow-up.ts` | 跟进次数只读解析；供发送时间计算使用，插件不再自动改写 |
 | `core/reminder.ts` | 已验收邮件的 Reminder 任务：客户双链、同文件邮件标题链接、独立渠道任务；在 AI 文件 `## 发送提醒` 区段幂等 upsert/remove；识别旧格式并支持勾选后的 sent 标记 |
 | `core/channel-labels.ts` | `#Contact/...` 标签转可读名称（WA → WhatsApp、LinkedIn → LinkedIn），未知后缀原样 |
-| `core/contact-log.ts` | 勾选提醒后写客户记录的纯计算：`最近联系时间` 只到天，不改 `跟进次数` |
+| `core/contact-log.ts` | 勾选提醒 / 发送成功后写客户记录的纯计算：`最近联系时间` 只到天，不改 `跟进次数` |
 | `core/run-status.ts` | 上次执行状态：标签、提醒汇总、`.state/last-run.json` 与 `.state/customer-status.json` 解析、按客户合并 |
 | `core/generation.ts` | 从 AI 开发信息文件的 `generated_at` 只读推导「最近生成时间」；待审计数；生成时间筛选与冷却判断；客户 ↔ AI 文件匹配 |
 | `core/dev-state.ts` | 合并「最近生成」与「上次尝试」成一列 `CustomerDevView`（主行时间 / 副行未解决提醒 / tooltip） |
@@ -28,6 +28,17 @@
 | `obsidian/dev-status-cell.ts` | 两个工作台共用的「开发状态」单元格：两行渲染 + `✉` 角标 + 跳转到该客户的邮件列表 |
 | `obsidian/email-store.ts` | 扫描输出目录，聚合所有 AI 文件中的邮件行；`listFiles()` 供生成索引只读使用 |
 | `obsidian/main.ts` | 生命周期、命令、视图注册、审核动作、上次执行与每客户状态、冷却守卫、规则沉淀 |
+| `core/base64.ts` | 零依赖 UTF-8 / Base64（AUTH 与 MIME 共用） |
+| `core/smtp.ts` | SMTP 会话状态机（EHLO/HELO、STARTTLS、AUTH PLAIN/LOGIN、MAIL/RCPT/DATA/QUIT），传输层注入，不 import `net`/`tls` |
+| `core/mime.ts` | MIME 报文：RFC 2047 头部编码、base64 正文、mixed/related/alternative 嵌套、RFC 2231 文件名 |
+| `core/mime-types.ts` | 扩展名 → MIME 类型 |
+| `core/markdown-html.ts` | 正文 Markdown → 邮件 HTML（常见子集）；纯文本 part 只去掉图片嵌入 |
+| `core/mail-compose.ts` | 把 `EmailRecord` + 设置默认值组装成收件人/抄送/密送/附件/内嵌图/两份正文，并做 fail-closed 校验 |
+| `core/send-queue.ts` | 到期筛选：已验收 + 未发送 + 邮箱有效 + 建议时间已到；排序与单轮上限 |
+| `core/send-log.ts` | `.state/send-log.jsonl` 的序列化、解析、截断与保留上限 |
+| `obsidian/smtp-transport.ts` | Node `net`/`tls` 传输与 STARTTLS 升级，把字节流拆成完整应答 |
+| `obsidian/mail-sender.ts` | 发送编排：重读文件 → 组装 → 去重并发 → 写回 sent/提醒/最近联系时间 → 日志与退避 |
+| `obsidian/send-scheduler.ts` | 启动补发 + 60 秒轮询 + 事件触发；单轮 5 封、间隔 3 秒 |
 
 ## 关键决策
 
@@ -105,14 +116,19 @@ AI 文件末尾 upsert `## 发送提醒`：客户双链 + 同文件邮件标题�
 - 未配置完整不执行；确认弹窗之前不发起任何请求。
 - AI 输出必须过校验；全部非法才重试一次，仍失败只报错不落盘。
 - 已有 AI 文件无法解析时不覆盖、不追加，原始内容保留。
-- 客户原始文件只改 `AI开发信息`，以及用户勾选提醒后更新的 `最近联系时间`（只到天）；`跟进次数` 只读。
+- 客户原始文件只改 `AI开发信息`，以及用户勾选提醒或邮件发送成功后更新的 `最近联系时间`（只到天）；`跟进次数` 只读。
 - 验收提醒只写 AI 开发信息文件，不写客户笔记正文。
-- 不发送邮件、不抓网站；不自动加跟进次数，勾选提醒也不改。
+- 不抓网站；不自动加跟进次数，勾选提醒也不改。
+- 发送只走用户自己的 SMTP 账号：MIME/SMTP 协议在 `src/core`，`net`/`tls` 只在 `src/obsidian`，`manifest.json` 声明 `isDesktopOnly: true`。
+- 只有服务器返回 250 才写 `sent` / 勾选提醒 / `最近联系时间`；发送失败一律不改文件，只写 `.state/send-log.jsonl`。
+- 附件/图片缺失、附件超限、收件邮箱非法时整封拒发（fail-closed），不静默截断。
 
 ## 验证方式
 
 - `npm.cmd run typecheck`、`npm.cmd run test`、`npm.cmd run build`、`node scripts/smoke-load.cjs`。
 - 真实客户库抽样：`node scripts/dev-parse-report.mjs "<客户目录>"`。
+- SMTP：`tests/smtp.test.ts` 用脚本化假传输层验证命令序列/认证/错误分类；`tests/mime.test.ts` 验证报文结构与编码；无任何真实网络调用。
 - Obsidian 内手动验收：启用插件 → 配置 → Bases 视图勾选客户 → 生成 → 审核 → 详情编辑 → 验收 → 检查 AI 文件 `## 发送提醒` 与 Reminder 列表。
 - 旧提醒迁移：保留未勾选的旧格式提醒 → 重载插件 → 确认自动转成新格式并提示转换数量；已勾选旧提醒保持原样。
 - 勾选确认：勾选主任务 → 直接写 `最近联系时间`（只到天）、`跟进次数` 不变；重复编辑不重复计数；写入失败恢复未勾选。
+- 发送：设置页「测试连接」成功后「发送测试邮件」→ 收到带粗体/列表/内嵌图/附件的 HTML 邮件；将一封已验收邮件的建议时间改到 1 分钟后 → 自动发出 → 列表显示「已发」、文件出现 `sent: true`/`sent_at`、提醒勾选并带 `eo-reminder-sent`、客户 `最近联系时间` 更新；退出 Obsidian 跨过发送时间 → 重开后 1 分钟内补发；故意填错密码 → 文件不改、`.state/send-log.jsonl` 有 535 记录。

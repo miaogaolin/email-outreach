@@ -1,4 +1,5 @@
 import type { App } from "obsidian";
+import type { EmailMetaPatch } from "../core/ai-file";
 import type {
 	CustomerAIFile,
 	CustomerDevStatus,
@@ -56,4 +57,36 @@ export interface OutreachPluginApi {
 	getGenerationIndex(records?: CustomerRecord[]): Map<string, CustomerGeneration>;
 	/** 同上，但同时返回无法对应客户的 AI 文件路径，供底部提示使用。 */
 	getGenerationReport(records?: CustomerRecord[]): GenerationIndex;
+
+	// ---- 发送
+	/** 手动发送一封；失败不抛错，返回原因。 */
+	sendEmail(row: EmailRow): Promise<SendOutcomeLike>;
+	/** 把当前到期的邮件发出去。 */
+	sendDueEmails(): Promise<void>;
+	/** 保存邮件块的 cc / bcc / attachments 元数据。 */
+	saveEmailMeta(row: EmailRow, patch: EmailMetaPatch): Promise<void>;
+	/** 测试 SMTP 连接，返回一句话结果。 */
+	testSmtp(): Promise<string>;
+	/** 发送测试邮件，返回一句话结果。 */
+	sendTestEmail(): Promise<string>;
+	/** 当前能否手动发送（已验收 / 未发送 / 邮箱有效 / 不在发送中）。 */
+	isEmailSendable(row: EmailRow): boolean;
+	/** 建议发送时间是否已到。 */
+	isEmailDue(row: EmailRow): boolean;
+	/** 最近一次失败原因（退避中/永久失败时用来提示）。 */
+	getSendFailure(key: string): string | null;
+	getSendStatus(): {
+		pending: number;
+		unsendable: number;
+		nextAt: Date | null;
+		sending: Set<string>;
+	};
+}
+
+/** 与 `MailSender.send` 的返回值一致（避免 obsidian 层互相 import 循环）。 */
+export interface SendOutcomeLike {
+	ok: boolean;
+	reason: string | null;
+	permanent: boolean;
+	skipped?: boolean;
 }

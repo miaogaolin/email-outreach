@@ -14,7 +14,7 @@ import {
 	DEFAULT_EMAIL_SYSTEM_PROMPT,
 	DEFAULT_RULE_SYSTEM_PROMPT,
 } from "../core/prompt";
-import { getConfigProblems, type WorkbenchMode } from "./settings";
+import { getConfigProblems, getSmtpProblems, type WorkbenchMode } from "./settings";
 import type { OutreachPluginApi } from "./plugin-api";
 import { confirm } from "./modals/confirm";
 
@@ -22,6 +22,7 @@ export interface SettingsHost extends OutreachPluginApi {
 	getKnowledgeSummary(): Promise<string>;
 	clearSelection(): void;
 	clearApiKey(): Promise<void>;
+	clearSmtpPassword(): Promise<void>;
 	listModels(): Promise<string[]>;
 	reloadBasesView(): void;
 	/** 读取本机 AI 日志（最新在前）。 */
@@ -499,6 +500,8 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 					}),
 			);
 
+		this.renderSmtpSection(containerEl);
+
 		new Setting(containerEl).setName("系统提示词").setHeading();
 		containerEl.createDiv({
 			cls: "eo-muted",
@@ -586,6 +589,284 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 			);
 
 		this.renderAILogSection(containerEl);
+	}
+
+	/** 设置页「SMTP 发送」区段。 */
+	private renderSmtpSection(containerEl: HTMLElement): void {
+		new Setting(containerEl).setName("SMTP 发送").setHeading();
+		const problems = getSmtpProblems(this.host.settings);
+		if (problems.length > 0) {
+			const box = containerEl.createDiv({ cls: "eo-warning-box" });
+			box.createEl("strong", { text: "还不能发送：" });
+			const list = box.createEl("ul");
+			for (const problem of problems) {
+				list.createEl("li", { text: `${problem.label} — ${problem.message}` });
+			}
+		} else {
+			containerEl.createDiv({
+				cls: "eo-success-box",
+				text: "SMTP 配置完整，可以发送。",
+			});
+		}
+
+		new Setting(containerEl)
+			.setName("SMTP 服务器")
+			.setDesc("例如 smtp.qq.com、smtp.exmail.qq.com、smtp.gmail.com")
+			.addText((text) =>
+				text
+					.setPlaceholder("smtp.example.com")
+					.setValue(this.host.settings.smtpHost)
+					.onChange(async (value) => {
+						this.host.settings.smtpHost = value.trim();
+						await this.host.saveSettings();
+					}),
+			);
+
+		new Setting(containerEl)
+			.setName("端口与加密方式")
+			.setDesc("587 用 STARTTLS；465 用 SSL/TLS；25 基本已被服务商禁用，只在自建服务器上使用。")
+			.addText((text) => {
+				text.inputEl.type = "number";
+				text
+					.setValue(String(this.host.settings.smtpPort))
+					.onChange(async (value) => {
+						const port = Number.parseInt(value, 10);
+						if (Number.isFinite(port) && port > 0 && port <= 65535) {
+							this.host.settings.smtpPort = port;
+							await this.host.saveSettings();
+						}
+					});
+			})
+			.addDropdown((dropdown) =>
+				dropdown
+					.addOption("starttls", "STARTTLS")
+					.addOption("tls", "SSL / TLS")
+					.addOption("none", "不加密（不推荐）")
+					.setValue(this.host.settings.smtpSecurity)
+					.onChange(async (value) => {
+						this.host.settings.smtpSecurity =
+							value === "tls" || value === "none" ? value : "starttls";
+						await this.host.saveSettings();
+					}),
+			);
+
+		new Setting(containerEl)
+			.setName("SMTP 用户名")
+			.setDesc("多数邮箱就是完整邮箱地址。")
+			.addText((text) =>
+				text
+					.setValue(this.host.settings.smtpUsername)
+					.onChange(async (value) => {
+						this.host.settings.smtpUsername = value.trim();
+						await this.host.saveSettings();
+					}),
+			);
+
+		new Setting(containerEl)
+			.setName("SMTP 密码 / 授权码")
+			.setDesc(
+				"保存在 Obsidian secretStorage；不可用时回退插件 data.json（明文），请勿提交到 Git。QQ/163 等需用「授权码」而不是登录密码。",
+			)
+			.addText((text) => {
+				text.inputEl.type = "password";
+				text
+					.setValue(this.host.settings.smtpPassword)
+					.onChange(async (value) => {
+						this.host.settings.smtpPassword = value;
+						await this.host.saveSettings();
+					});
+			})
+			.addButton((button) =>
+				button.setButtonText("清除").onClick(async () => {
+					await this.host.clearSmtpPassword();
+					new Notice("SMTP 密码已清除");
+					this.display();
+				}),
+			);
+
+		new Setting(containerEl)
+			.setName("发件邮箱")
+			.setDesc("收件人看到的 From 地址（多数服务器要求与登录邮箱一致）。")
+			.addText((text) =>
+				text
+					.setPlaceholder("zoe@example.com")
+					.setValue(this.host.settings.smtpFromEmail)
+					.onChange(async (value) => {
+						this.host.settings.smtpFromEmail = value.trim();
+						await this.host.saveSettings();
+					}),
+			)
+			.addText((text) =>
+				text
+					.setPlaceholder("发件人显示名（可选）")
+					.setValue(this.host.settings.smtpFromName)
+					.onChange(async (value) => {
+						this.host.settings.smtpFromName = value.trim();
+						await this.host.saveSettings();
+					}),
+			);
+
+		new Setting(containerEl)
+			.setName("回信地址（Reply-To）")
+			.setDesc("留空则不写 Reply-To，收件人直接回复发件邮箱。")
+			.addText((text) =>
+				text
+					.setPlaceholder("可留空")
+					.setValue(this.host.settings.smtpReplyTo)
+					.onChange(async (value) => {
+						this.host.settings.smtpReplyTo = value.trim();
+						await this.host.saveSettings();
+					}),
+			);
+
+		new Setting(containerEl)
+			.setName("连接与应答超时")
+			.setDesc("毫秒。国内邮箱建议不低于 15000。")
+			.addText((text) => {
+				text.inputEl.type = "number";
+				text
+					.setValue(String(this.host.settings.smtpTimeoutMs))
+					.onChange(async (value) => {
+						const ms = Number.parseInt(value, 10);
+						if (Number.isFinite(ms) && ms >= 3000 && ms <= 120000) {
+							this.host.settings.smtpTimeoutMs = ms;
+							await this.host.saveSettings();
+						}
+					});
+			});
+
+		new Setting(containerEl)
+			.setName("测试连接")
+			.setDesc("连接 → EHLO → STARTTLS → 登录 → 断开，不投递邮件。")
+			.addButton((button) =>
+				button.setButtonText("测试").onClick(async () => {
+					button.setDisabled(true);
+					try {
+						const message = await this.host.testSmtp();
+						new Notice(message, 10000);
+					} finally {
+						button.setDisabled(false);
+					}
+				}),
+			)
+			.addButton((button) =>
+				button.setButtonText("发送测试邮件").onClick(async () => {
+					button.setDisabled(true);
+					try {
+						const message = await this.host.sendTestEmail();
+						new Notice(message, 12000);
+					} finally {
+						button.setDisabled(false);
+					}
+				}),
+			);
+
+		new Setting(containerEl)
+			.setName("启用自动发送")
+			.setDesc(
+				"开启后：已验收、未发送且建议发送时间已到的邮件会自动发出（包括关闭 Obsidian 期间错过的，重新打开后立即补发）。关掉后只能在邮件列表/审核弹窗里手动发送。",
+			)
+			.addToggle((toggle) =>
+				toggle.setValue(this.host.settings.autoSendEnabled).onChange(async (value) => {
+					this.host.settings.autoSendEnabled = value;
+					await this.host.saveSettings();
+					new Notice(value ? "已开启自动发送" : "已关闭自动发送");
+				}),
+			);
+
+		const sendStatus = this.host.getSendStatus();
+		containerEl.createDiv({
+			cls: "eo-muted",
+			text: `当前待发送 ${sendStatus.pending} 封${
+				sendStatus.unsendable > 0
+					? `；${sendStatus.unsendable} 封已验收但没有可换算的发送时间，不会自动发`
+					: ""
+			}${
+				sendStatus.nextAt
+					? `；下一封到期：${sendStatus.nextAt.toLocaleString()}`
+					: ""
+			}`,
+		});
+
+		new Setting(containerEl)
+			.setName("默认抄送 / 密送")
+			.setDesc("每封邮件都会带上；邮件块里的 - cc: / - bcc: 会与这里合并并去重。逗号分隔。")
+			.addText((text) =>
+				text
+					.setPlaceholder("默认抄送")
+					.setValue(this.host.settings.defaultCc)
+					.onChange(async (value) => {
+						this.host.settings.defaultCc = value.trim();
+						await this.host.saveSettings();
+					}),
+			)
+			.addText((text) =>
+				text
+					.setPlaceholder("默认密送")
+					.setValue(this.host.settings.defaultBcc)
+					.onChange(async (value) => {
+						this.host.settings.defaultBcc = value.trim();
+						await this.host.saveSettings();
+					}),
+			);
+
+		new Setting(containerEl)
+			.setName("默认附件目录")
+			.setDesc("该目录下的所有文件都会随每封邮件发出；留空表示不扫描目录。")
+			.addText((text) =>
+				text
+					.setPlaceholder("例如 附件")
+					.setValue(this.host.settings.attachmentsDir)
+					.onChange(async (value) => {
+						this.host.settings.attachmentsDir = value.trim();
+						await this.host.saveSettings();
+					}),
+			);
+
+		new Setting(containerEl)
+			.setName("额外默认附件")
+			.setDesc("文件路径，逗号分隔；每封邮件都会带上。邮件块里的 - attachments: 会与这里合并并去重。")
+			.addText((text) =>
+				text
+					.setPlaceholder("附件/报价单.pdf, 附件/产品目录.pdf")
+					.setValue(this.host.settings.defaultAttachments)
+					.onChange(async (value) => {
+						this.host.settings.defaultAttachments = value.trim();
+						await this.host.saveSettings();
+					}),
+			);
+
+		new Setting(containerEl)
+			.setName("附件上限")
+			.setDesc("超过任一上限就整封拒发（不会静默截断）。")
+			.addText((text) => {
+				text.inputEl.type = "number";
+				text
+					.setValue(String(this.host.settings.maxAttachments))
+					.onChange(async (value) => {
+						const count = Number.parseInt(value, 10);
+						if (Number.isFinite(count) && count >= 0 && count <= 50) {
+							this.host.settings.maxAttachments = count;
+							await this.host.saveSettings();
+						}
+					});
+			})
+			.addText((text) => {
+				text.inputEl.type = "number";
+				text
+					.setValue(String(this.host.settings.maxAttachmentMb))
+					.onChange(async (value) => {
+						const mb = Number.parseInt(value, 10);
+						if (Number.isFinite(mb) && mb >= 0 && mb <= 100) {
+							this.host.settings.maxAttachmentMb = mb;
+							await this.host.saveSettings();
+						}
+					});
+			});
+		containerEl.createDiv({
+			cls: "eo-muted",
+			text: "上面两个数字：最多附件个数、单封邮件附件总大小（MB）。",
+		});
 	}
 
 	/** 设置页最底部：AI 请求日志。 */

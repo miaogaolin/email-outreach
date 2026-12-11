@@ -11,6 +11,8 @@ import {
 	emailHeadingText,
 	parseCustomerAIFile,
 	setEmailStatus,
+	setEmailMeta,
+	type EmailMetaPatch,
 } from "../core/ai-file";
 import type { AILogEntry } from "../core/ai-log";
 import { normalizeTableColumnWidths } from "../core/column-widths";
@@ -70,10 +72,14 @@ import { summarizeRunStatuses, mergeDevStatuses } from "../core/run-status";
 import { parseJsonLoose, validateAIResult } from "../core/schema";
 import { pruneSelection } from "../core/selection";
 import {
-	isSuggestedTimeExpired,
-	planSendTime,
-	sendHistoryFrom,
-} from "../core/send-time";
+	countPendingSends,
+	countUnsendableAccepted,
+	isDue,
+	isSendable,
+	nextDueAt,
+	selectDueEmails,
+} from "../core/send-queue";
+import { isSuggestedTimeExpired, planSendTime, sendHistoryFrom } from "../core/send-time";
 import type {
 	ContactChannel,
 	CustomerAIFile,
@@ -91,6 +97,8 @@ import {
 } from "../core/wikilinks";
 import { AIClient, CanceledError } from "./ai-client";
 import { AILogStore } from "./ai-log-store";
+import { MailSender, type SendOutcome } from "./mail-sender";
+import { SendScheduler } from "./send-scheduler";
 import {
 	registerBasesView,
 	refreshBasesViews,
@@ -105,6 +113,8 @@ import { Pipeline } from "./pipeline";
 import {
 	DEFAULT_SETTINGS,
 	getConfigProblems,
+	getSmtpProblems,
+	normalizeSmtpSettings,
 	type Settings,
 } from "./settings";
 import { EmailOutreachSettingTab, type SettingsHost } from "./settings-tab";
@@ -129,6 +139,7 @@ import { SelfCheckModal } from "./modals/self-check";
 const WORKBENCH_VIEW_TYPE = "email-outreach-workbench";
 const EMAIL_LIST_VIEW_TYPE = "email-outreach-emails";
 const SECRET_KEY = "email-outreach-api-key";
+const SMTP_SECRET_KEY = "email-outreach-smtp-password";
 const FEEDBACK_HEADER = [
 	"# 开发邮件经验规则",
 	"",
@@ -154,6 +165,8 @@ export default class EmailOutreachPlugin
 	aiLog!: AILogStore;
 	knowledgeLoader!: KnowledgeLoader;
 	state!: StateStore;
+	mailSender!: MailSender;
+	sendScheduler!: SendScheduler;
 	basesAvailable = false;
 
 	private selected = new Set<string>();
@@ -217,11 +230,26 @@ export default class EmailOutreachPlugin
 				this.refreshWorkbenchViews();
 			},
 		});
+		this.addCommand({
+			id: "send-due-emails",
+			name: "发送到期的开发邮件",
+			callback: () => void this.sendDueEmails(),
+		});
+		this.addCommand({
+			id: "test-smtp",
+			name: "测试 SMTP 连接",
+			callback: () => void this.testSmtp().then((message) => new Notice(message, 9000)),
+		});
 
 		this.addSettingTab(new EmailOutreachSettingTab(this.app, this));
 
 		this.registerEvents();
 		await this.loadViewsOnce();
+
+		// 定时发送：布局就绪后先补发一次（覆盖关机错过的发送时间），之后每 60 秒一轮。
+		this.sendScheduler.start((id) => this.registerInterval(id));
+		this.app.workspace.onLayoutReady(() => this.sendScheduler.trigger());
+		this.registerDomEvent(window, "focus", () => this.sendScheduler.trigger());
 
 		if (this.settings.workbenchMode !== "builtin") {
 			this.basesAvailable = registerBasesView(this);
@@ -235,6 +263,7 @@ export default class EmailOutreachPlugin
 	}
 
 	onunload(): void {
+		this.sendScheduler?.stop();
 		if (this.refreshTimer !== null) {
 			window.clearTimeout(this.refreshTimer);
 		}
@@ -289,6 +318,31 @@ export default class EmailOutreachPlugin
 			() => this.settings.outputDir,
 			this.adapter,
 		);
+		this.mailSender = new MailSender({
+			getSettings: () => this.settings,
+			adapter: this.adapter,
+			emailStore: this.emailStore,
+			resolveCustomerPath: async (aiFilePath, customerLink) => {
+				const customer = await this.resolveCustomer(aiFilePath, customerLink);
+				return customer?.path ?? null;
+			},
+			notify: (message, timeout) => new Notice(message, timeout),
+			onFinished: () => {
+				this.repo.invalidate();
+				this.refreshWorkbenchViews();
+				void this.refreshEmailList();
+			},
+		});
+		this.sendScheduler = new SendScheduler({
+			autoSendEnabled: () => this.settings.autoSendEnabled,
+			// 生成任务运行中 / SMTP 没配好时不发，避免每分钟白试一遍。
+			canTick: () =>
+				!this.running && getSmtpProblems(this.settings).length === 0,
+			listRows: () => this.emailStore.refresh(),
+			sendScheduled: (row) => this.mailSender.send(row, "scheduled"),
+			blockedKeys: (now) => this.mailSender.blockedKeys(now),
+			notify: (message, timeout) => new Notice(message, timeout),
+		});
 	}
 
 	private async loadDevStatus(): Promise<void> {
@@ -426,6 +480,8 @@ export default class EmailOutreachPlugin
 			Number.isFinite(cooldown) && cooldown >= 0 && cooldown <= 720
 				? Math.round(cooldown)
 				: DEFAULT_SETTINGS.generateCooldownHours;
+		// SMTP 字段容错：手改坏的 data.json 不能把端口/上限搞成 NaN。
+		normalizeSmtpSettings(merged);
 		this.settings = merged;
 
 		const secret = this.secretStorage();
@@ -433,6 +489,8 @@ export default class EmailOutreachPlugin
 			try {
 				const key = secret.getSecret(SECRET_KEY);
 				if (key) this.settings.apiKey = key;
+				const smtpPassword = secret.getSecret(SMTP_SECRET_KEY);
+				if (smtpPassword) this.settings.smtpPassword = smtpPassword;
 			} catch (error) {
 				console.error("[email-outreach] 读取 secretStorage 失败", error);
 			}
@@ -464,7 +522,13 @@ export default class EmailOutreachPlugin
 					} else if (secret.deleteSecret) {
 						secret.deleteSecret(SECRET_KEY);
 					}
+					if (this.settings.smtpPassword) {
+						secret.setSecret(SMTP_SECRET_KEY, this.settings.smtpPassword);
+					} else if (secret.deleteSecret) {
+						secret.deleteSecret(SMTP_SECRET_KEY);
+					}
 					payload.apiKey = "";
+					payload.smtpPassword = "";
 				} catch (error) {
 					console.error("[email-outreach] 写入 secretStorage 失败", error);
 				}
@@ -472,6 +536,23 @@ export default class EmailOutreachPlugin
 			await this.saveData(payload);
 		});
 		await this.saveChain;
+		// 设置变了（服务器/退避原因都变了），清掉发送退避，立刻可重试。
+		this.mailSender?.resetFailures();
+		// 刚打开自动发送 / 刚填好 SMTP 时不必等下一轮轮询。
+		this.sendScheduler?.trigger();
+	}
+
+	async clearSmtpPassword(): Promise<void> {
+		this.settings.smtpPassword = "";
+		const secret = this.secretStorage();
+		if (secret?.deleteSecret) {
+			try {
+				secret.deleteSecret(SMTP_SECRET_KEY);
+			} catch {
+				// ignore
+			}
+		}
+		await this.saveSettings();
 	}
 
 	async clearApiKey(): Promise<void> {
@@ -1346,6 +1427,111 @@ export default class EmailOutreachPlugin
 		this.repo.invalidate();
 		this.refreshWorkbenchViews();
 		await this.refreshEmailList();
+		// 验收后如果时间已到，可以立即进入发送队列。
+		this.sendScheduler?.trigger();
+	}
+
+	// ---------------------------------------------------------------- 发送
+
+	/** 手动发送一封（列表行 / 审核弹窗）。 */
+	async sendEmail(row: EmailRow): Promise<SendOutcome> {
+		const outcome = await this.mailSender.send(row, "manual");
+		if (outcome.ok) {
+			new Notice(
+				outcome.skipped
+					? "这封邮件已经发送过，未重复发送"
+					: `已发送给 ${row.record.email}`,
+			);
+		} else {
+			new Notice(`发送失败：${outcome.reason ?? "未知错误"}`, 9000);
+		}
+		await this.refreshEmailList();
+		this.refreshWorkbenchViews();
+		return outcome;
+	}
+
+	/** 手动把当前到期的邮件发出去（关掉自动发送时也能用）。 */
+	async sendDueEmails(): Promise<void> {
+		const rows = await this.emailStore.refresh();
+		const now = new Date();
+		const due = selectDueEmails(rows, {
+			now,
+			excludeKeys: this.mailSender.blockedKeys(now),
+		});
+		if (due.length === 0) {
+			new Notice("没有到期的开发邮件（已验收且建议发送时间已到的邮件才会出现在这里）");
+			return;
+		}
+		let sent = 0;
+		const errors: string[] = [];
+		for (let index = 0; index < due.length; index++) {
+			const outcome = await this.mailSender.send(due[index]!.row, "manual");
+			if (outcome.ok) sent++;
+			else if (!outcome.skipped) errors.push(outcome.reason ?? "未知错误");
+			if (index < due.length - 1) {
+				await new Promise((resolve) => window.setTimeout(resolve, 2000));
+			}
+		}
+		new Notice(
+			errors.length === 0
+				? `已发送 ${sent} 封开发邮件`
+				: `已发送 ${sent} 封；${errors.length} 封失败：${errors[0]}`,
+			errors.length > 0 ? 10000 : undefined,
+		);
+		await this.refreshEmailList();
+		this.refreshWorkbenchViews();
+	}
+
+	/** 保存抄送 / 密送 / 附件元数据（审核弹窗用）。 */
+	async saveEmailMeta(row: EmailRow, patch: EmailMetaPatch): Promise<void> {
+		await this.emailStore.saveRecord(
+			row.filePath,
+			setEmailMeta(row.record, patch),
+		);
+		new Notice("已保存抄送 / 附件设置");
+		await this.refreshEmailList();
+	}
+
+	/** 测试 SMTP 连接，返回一句话结果。 */
+	async testSmtp(): Promise<string> {
+		const result = await this.mailSender.testConnection();
+		return result.message;
+	}
+
+	/** 发送测试邮件（设置页用）。 */
+	async sendTestEmail(): Promise<string> {
+		const outcome = await this.mailSender.sendTestEmail();
+		return outcome.ok
+			? `测试邮件已发送到 ${this.settings.smtpFromEmail}`
+			: `测试邮件发送失败：${outcome.reason ?? "未知错误"}`;
+	}
+
+	getSendStatus(): {
+		pending: number;
+		unsendable: number;
+		nextAt: Date | null;
+		sending: Set<string>;
+	} {
+		const rows = this.emailStore.getRows();
+		const blocked = this.mailSender?.blockedKeys() ?? new Set<string>();
+		return {
+			pending: countPendingSends(rows),
+			unsendable: countUnsendableAccepted(rows),
+			nextAt: nextDueAt(rows, blocked),
+			sending: this.mailSender?.sendingKeys() ?? new Set<string>(),
+		};
+	}
+
+	isEmailSendable(row: EmailRow): boolean {
+		return isSendable(row) && !this.mailSender.sendingKeys().has(row.key);
+	}
+
+	isEmailDue(row: EmailRow): boolean {
+		return isDue(row, new Date());
+	}
+
+	getSendFailure(key: string): string | null {
+		return this.mailSender.failureMessage(key);
 	}
 
 	/**
@@ -1907,6 +2093,36 @@ export default class EmailOutreachPlugin
 		lines.push("");
 		lines.push(`[Bases] 自定义视图 API：${this.basesAvailable ? "可用" : "不可用（使用内置工作台）"}`);
 		lines.push(`[邮件] 已识别 AI 开发信息文件：${this.emailStore.getRows().length} 封邮件`);
+
+		lines.push("");
+		lines.push("[SMTP 发送]");
+		const smtpProblems = getSmtpProblems(this.settings);
+		lines.push(
+			`[SMTP] 配置：${smtpProblems.length === 0 ? "完整" : `缺失 ${smtpProblems.length} 项`}`,
+		);
+		for (const problem of smtpProblems) {
+			lines.push(`  - ${problem.label}：${problem.message}`);
+		}
+		const desktopSocket =
+			typeof require === "function" && typeof window !== "undefined";
+		lines.push(
+			`[SMTP] 桌面版 socket：${desktopSocket ? "可用" : "不可用（移动端不能发送）"}`,
+		);
+		if (smtpProblems.length === 0) {
+			const connection = await this.mailSender.testConnection();
+			lines.push(
+				`[SMTP] 连接测试：${connection.ok ? "成功" : "失败"} — ${connection.message}`,
+			);
+		}
+		const sendStatus = this.getSendStatus();
+		lines.push(
+			`[发送] 待发送 ${sendStatus.pending} 封；无可用发送时间 ${sendStatus.unsendable} 封；自动发送：${this.settings.autoSendEnabled ? "已开启" : "已关闭"}`,
+		);
+		if (sendStatus.nextAt) {
+			lines.push(
+				`[发送] 下一封到期时间（本机时区）：${sendStatus.nextAt.toLocaleString()}`,
+			);
+		}
 
 		return lines.join("\n");
 	}

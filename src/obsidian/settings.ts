@@ -1,6 +1,7 @@
 import type { FilterConfig } from "../core/filters";
 import type { GenerationFilter } from "../core/generation";
 import type { TableColumnWidths } from "../core/column-widths";
+import type { SmtpSecurity } from "../core/smtp";
 import {
 	DEFAULT_EMAIL_SYSTEM_PROMPT,
 	DEFAULT_RULE_SYSTEM_PROMPT,
@@ -61,6 +62,28 @@ export interface Settings {
 	emailSystemPrompt: string;
 	ruleSystemPrompt: string;
 
+	// SMTP 发送
+	smtpHost: string;
+	smtpPort: number;
+	smtpSecurity: SmtpSecurity;
+	smtpUsername: string;
+	/** 实际保存在 Obsidian secretStorage；data.json 里始终留空。 */
+	smtpPassword: string;
+	smtpFromName: string;
+	smtpFromEmail: string;
+	smtpReplyTo: string;
+	smtpTimeoutMs: number;
+	/** 开：到点的已验收邮件自动发出；关：只能在列表/弹窗里手动发。 */
+	autoSendEnabled: boolean;
+	defaultCc: string;
+	defaultBcc: string;
+	/** 默认附件目录（目录下所有文件随邮件发出）。 */
+	attachmentsDir: string;
+	/** 额外默认附件（文件或目录，逗号分隔）。 */
+	defaultAttachments: string;
+	maxAttachments: number;
+	maxAttachmentMb: number;
+
 	// Session-ish state that must survive restarts
 	selectedCustomers: string[];
 }
@@ -100,6 +123,23 @@ export const DEFAULT_SETTINGS: Settings = {
 
 	emailSystemPrompt: DEFAULT_EMAIL_SYSTEM_PROMPT,
 	ruleSystemPrompt: DEFAULT_RULE_SYSTEM_PROMPT,
+
+	smtpHost: "",
+	smtpPort: 587,
+	smtpSecurity: "starttls",
+	smtpUsername: "",
+	smtpPassword: "",
+	smtpFromName: "",
+	smtpFromEmail: "",
+	smtpReplyTo: "",
+	smtpTimeoutMs: 20000,
+	autoSendEnabled: false,
+	defaultCc: "",
+	defaultBcc: "",
+	attachmentsDir: "",
+	defaultAttachments: "",
+	maxAttachments: 10,
+	maxAttachmentMb: 20,
 
 	selectedCustomers: [],
 };
@@ -161,4 +201,111 @@ export function getConfigProblems(
 
 export function isConfigured(settings: Settings): boolean {
 	return getConfigProblems(settings).length === 0;
+}
+
+const SMTP_SECURITY_VALUES: SmtpSecurity[] = ["starttls", "tls", "none"];
+
+function clampNumber(
+	value: unknown,
+	fallback: number,
+	min: number,
+	max: number,
+): number {
+	const parsed = Number(value);
+	if (!Number.isFinite(parsed)) return fallback;
+	return Math.min(max, Math.max(min, Math.round(parsed)));
+}
+
+/**
+ * 手改坏的 data.json 不能把 SMTP 配置搞成 NaN：端口、超时、附件上限都夹到合理区间，
+ * 加密方式非法时回落 STARTTLS。
+ */
+export function normalizeSmtpSettings(settings: Settings): void {
+	settings.smtpPort = clampNumber(settings.smtpPort, 587, 1, 65535);
+	settings.smtpTimeoutMs = clampNumber(
+		settings.smtpTimeoutMs,
+		DEFAULT_SETTINGS.smtpTimeoutMs,
+		3000,
+		120000,
+	);
+	settings.maxAttachments = clampNumber(
+		settings.maxAttachments,
+		DEFAULT_SETTINGS.maxAttachments,
+		0,
+		50,
+	);
+	settings.maxAttachmentMb = clampNumber(
+		settings.maxAttachmentMb,
+		DEFAULT_SETTINGS.maxAttachmentMb,
+		0,
+		100,
+	);
+	if (!SMTP_SECURITY_VALUES.includes(settings.smtpSecurity)) {
+		settings.smtpSecurity = DEFAULT_SETTINGS.smtpSecurity;
+	}
+	for (const key of [
+		"smtpHost",
+		"smtpUsername",
+		"smtpFromName",
+		"smtpFromEmail",
+		"smtpReplyTo",
+		"defaultCc",
+		"defaultBcc",
+		"attachmentsDir",
+		"defaultAttachments",
+	] as const) {
+		if (typeof settings[key] !== "string") settings[key] = "";
+	}
+}
+
+/**
+ * SMTP 就绪检查。**不**并入 `getConfigProblems`：没配邮箱时生成流程照旧可用，
+ * 但发送按钮/自检会提示缺什么。
+ */
+export function getSmtpProblems(settings: Settings): ConfigProblem[] {
+	const problems: ConfigProblem[] = [];
+	if (!settings.smtpHost.trim()) {
+		problems.push({
+			key: "smtpHost",
+			label: "SMTP 服务器",
+			message: "未填写 SMTP 主机地址",
+		});
+	}
+	if (!settings.smtpFromEmail.trim()) {
+		problems.push({
+			key: "smtpFromEmail",
+			label: "发件邮箱",
+			message: "未填写发件邮箱（收件人看到的 From）",
+		});
+	} else if (!/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(settings.smtpFromEmail.trim())) {
+		problems.push({
+			key: "smtpFromEmail",
+			label: "发件邮箱",
+			message: "发件邮箱格式不正确",
+		});
+	}
+	if (!settings.smtpUsername.trim() && !settings.smtpPassword) {
+		// 空用户名 + 空密码 = 不认证的中继（少数自建服务器）；不在此报错，
+		// 真需要认证时服务器会在 MAIL FROM 阶段给 5xx，错误信息更准确。
+		return problems;
+	}
+	if (!settings.smtpUsername.trim()) {
+		problems.push({
+			key: "smtpUsername",
+			label: "SMTP 用户名",
+			message: "填了密码但没填用户名",
+		});
+	}
+	if (!settings.smtpPassword.trim()) {
+		problems.push({
+			key: "smtpPassword",
+			label: "SMTP 密码",
+			message: "填了用户名但没填密码 / 授权码",
+		});
+	}
+	return problems;
+}
+
+export function isSmtpConfigured(settings: Settings): boolean {
+	return getSmtpProblems(settings).length === 0;
 }

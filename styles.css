@@ -1298,3 +1298,63 @@ a.eo-dev-cell:focus-visible {
 	color: var(--text-accent);
 	white-space: nowrap;
 }
+
+/* ---------------------------------------------------------------- 发送（SMTP） */
+
+.eo-send-banner {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	margin: 8px 0;
+	padding: 8px 10px;
+	border-radius: 6px;
+	font-size: var(--font-ui-smaller);
+	color: var(--text-muted);
+	background: var(--background-secondary);
+	border-left: 3px solid var(--text-accent);
+}
+
+.eo-send-banner button {
+	margin-left: auto;
+}
+
+.eo-send-cell {
+	white-space: nowrap;
+}
+
+.eo-send-sent {
+	display: inline-block;
+	padding: 1px 8px;
+	border-radius: 10px;
+	font-size: 11px;
+	color: var(--text-success);
+	border: 1px solid var(--text-success);
+}
+
+.eo-send-button {
+	font-size: var(--font-ui-smaller);
+	padding: 1px 8px;
+	height: auto;
+	line-height: 1.6;
+}
+
+.eo-send-button.is-error {
+	color: var(--text-error);
+	border-color: var(--text-error);
+}
+
+.eo-detail-meta-inputs {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	align-items: center;
+}
+
+.eo-detail-meta-inputs input {
+	flex: 1 1 160px;
+	min-width: 120px;
+}
+
+.eo-detail-meta-inputs button {
+	flex: 0 0 auto;
+}

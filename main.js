@@ -31,11 +31,14 @@ const reminder_1 = require("src/core/reminder.ts");
 const run_status_1 = require("src/core/run-status.ts");
 const schema_1 = require("src/core/schema.ts");
 const selection_1 = require("src/core/selection.ts");
+const send_queue_1 = require("src/core/send-queue.ts");
 const send_time_1 = require("src/core/send-time.ts");
 const types_1 = require("src/core/types.ts");
 const wikilinks_1 = require("src/core/wikilinks.ts");
 const ai_client_1 = require("src/obsidian/ai-client.ts");
 const ai_log_store_1 = require("src/obsidian/ai-log-store.ts");
+const mail_sender_1 = require("src/obsidian/mail-sender.ts");
+const send_scheduler_1 = require("src/obsidian/send-scheduler.ts");
 const bases_view_1 = require("src/obsidian/bases-view.ts");
 const customer_repo_1 = require("src/obsidian/customer-repo.ts");
 const email_store_1 = require("src/obsidian/email-store.ts");
@@ -59,6 +62,7 @@ const self_check_1 = require("src/obsidian/modals/self-check.ts");
 const WORKBENCH_VIEW_TYPE = "email-outreach-workbench";
 const EMAIL_LIST_VIEW_TYPE = "email-outreach-emails";
 const SECRET_KEY = "email-outreach-api-key";
+const SMTP_SECRET_KEY = "email-outreach-smtp-password";
 const FEEDBACK_HEADER = [
     "# 开发邮件经验规则",
     "",
@@ -122,9 +126,23 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
                 this.refreshWorkbenchViews();
             },
         });
+        this.addCommand({
+            id: "send-due-emails",
+            name: "发送到期的开发邮件",
+            callback: () => void this.sendDueEmails(),
+        });
+        this.addCommand({
+            id: "test-smtp",
+            name: "测试 SMTP 连接",
+            callback: () => void this.testSmtp().then((message) => new obsidian_1.Notice(message, 9000)),
+        });
         this.addSettingTab(new settings_tab_1.EmailOutreachSettingTab(this.app, this));
         this.registerEvents();
         await this.loadViewsOnce();
+        // 定时发送：布局就绪后先补发一次（覆盖关机错过的发送时间），之后每 60 秒一轮。
+        this.sendScheduler.start((id) => this.registerInterval(id));
+        this.app.workspace.onLayoutReady(() => this.sendScheduler.trigger());
+        this.registerDomEvent(window, "focus", () => this.sendScheduler.trigger());
         if (this.settings.workbenchMode !== "builtin") {
             this.basesAvailable = (0, bases_view_1.registerBasesView)(this);
             if (!this.basesAvailable) {
@@ -133,6 +151,8 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         }
     }
     onunload() {
+        var _a;
+        (_a = this.sendScheduler) === null || _a === void 0 ? void 0 : _a.stop();
         if (this.refreshTimer !== null) {
             window.clearTimeout(this.refreshTimer);
         }
@@ -173,6 +193,31 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         this.knowledgeLoader = new knowledge_loader_1.KnowledgeLoader(this.app, () => this.settings);
         this.state = new state_store_1.StateStore(this.adapter, () => this.settings.outputDir);
         this.emailStore = new email_store_1.EmailStore(this.app, () => this.settings.outputDir, this.adapter);
+        this.mailSender = new mail_sender_1.MailSender({
+            getSettings: () => this.settings,
+            adapter: this.adapter,
+            emailStore: this.emailStore,
+            resolveCustomerPath: async (aiFilePath, customerLink) => {
+                var _a;
+                const customer = await this.resolveCustomer(aiFilePath, customerLink);
+                return (_a = customer === null || customer === void 0 ? void 0 : customer.path) !== null && _a !== void 0 ? _a : null;
+            },
+            notify: (message, timeout) => new obsidian_1.Notice(message, timeout),
+            onFinished: () => {
+                this.repo.invalidate();
+                this.refreshWorkbenchViews();
+                void this.refreshEmailList();
+            },
+        });
+        this.sendScheduler = new send_scheduler_1.SendScheduler({
+            autoSendEnabled: () => this.settings.autoSendEnabled,
+            // 生成任务运行中 / SMTP 没配好时不发，避免每分钟白试一遍。
+            canTick: () => !this.running && (0, settings_1.getSmtpProblems)(this.settings).length === 0,
+            listRows: () => this.emailStore.refresh(),
+            sendScheduled: (row) => this.mailSender.send(row, "scheduled"),
+            blockedKeys: (now) => this.mailSender.blockedKeys(now),
+            notify: (message, timeout) => new obsidian_1.Notice(message, timeout),
+        });
     }
     async loadDevStatus() {
         var _a;
@@ -303,6 +348,8 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             Number.isFinite(cooldown) && cooldown >= 0 && cooldown <= 720
                 ? Math.round(cooldown)
                 : settings_1.DEFAULT_SETTINGS.generateCooldownHours;
+        // SMTP 字段容错：手改坏的 data.json 不能把端口/上限搞成 NaN。
+        (0, settings_1.normalizeSmtpSettings)(merged);
         this.settings = merged;
         const secret = this.secretStorage();
         if (secret) {
@@ -310,6 +357,9 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
                 const key = secret.getSecret(SECRET_KEY);
                 if (key)
                     this.settings.apiKey = key;
+                const smtpPassword = secret.getSecret(SMTP_SECRET_KEY);
+                if (smtpPassword)
+                    this.settings.smtpPassword = smtpPassword;
             }
             catch (error) {
                 console.error("[email-outreach] 读取 secretStorage 失败", error);
@@ -328,6 +378,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         return null;
     }
     async saveSettings() {
+        var _a, _b;
         this.saveChain = this.saveChain.then(async () => {
             const payload = { ...this.settings };
             const secret = this.secretStorage();
@@ -339,7 +390,14 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
                     else if (secret.deleteSecret) {
                         secret.deleteSecret(SECRET_KEY);
                     }
+                    if (this.settings.smtpPassword) {
+                        secret.setSecret(SMTP_SECRET_KEY, this.settings.smtpPassword);
+                    }
+                    else if (secret.deleteSecret) {
+                        secret.deleteSecret(SMTP_SECRET_KEY);
+                    }
                     payload.apiKey = "";
+                    payload.smtpPassword = "";
                 }
                 catch (error) {
                     console.error("[email-outreach] 写入 secretStorage 失败", error);
@@ -348,6 +406,23 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             await this.saveData(payload);
         });
         await this.saveChain;
+        // 设置变了（服务器/退避原因都变了），清掉发送退避，立刻可重试。
+        (_a = this.mailSender) === null || _a === void 0 ? void 0 : _a.resetFailures();
+        // 刚打开自动发送 / 刚填好 SMTP 时不必等下一轮轮询。
+        (_b = this.sendScheduler) === null || _b === void 0 ? void 0 : _b.trigger();
+    }
+    async clearSmtpPassword() {
+        this.settings.smtpPassword = "";
+        const secret = this.secretStorage();
+        if (secret === null || secret === void 0 ? void 0 : secret.deleteSecret) {
+            try {
+                secret.deleteSecret(SMTP_SECRET_KEY);
+            }
+            catch (_a) {
+                // ignore
+            }
+        }
+        await this.saveSettings();
     }
     async clearApiKey() {
         this.settings.apiKey = "";
@@ -938,7 +1013,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         return true;
     }
     async acceptEmail(row) {
-        var _a, _b, _c, _d;
+        var _a, _b, _c, _d, _e;
         const propertyName = this.settings.linkPropertyName || "AI开发信息";
         const aiFile = await this.reloadAIFile(row.filePath);
         const link = (_a = aiFile === null || aiFile === void 0 ? void 0 : aiFile.customerLink) !== null && _a !== void 0 ? _a : row.customerLink;
@@ -1084,6 +1159,95 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         this.repo.invalidate();
         this.refreshWorkbenchViews();
         await this.refreshEmailList();
+        // 验收后如果时间已到，可以立即进入发送队列。
+        (_e = this.sendScheduler) === null || _e === void 0 ? void 0 : _e.trigger();
+    }
+    // ---------------------------------------------------------------- 发送
+    /** 手动发送一封（列表行 / 审核弹窗）。 */
+    async sendEmail(row) {
+        var _a;
+        const outcome = await this.mailSender.send(row, "manual");
+        if (outcome.ok) {
+            new obsidian_1.Notice(outcome.skipped
+                ? "这封邮件已经发送过，未重复发送"
+                : `已发送给 ${row.record.email}`);
+        }
+        else {
+            new obsidian_1.Notice(`发送失败：${(_a = outcome.reason) !== null && _a !== void 0 ? _a : "未知错误"}`, 9000);
+        }
+        await this.refreshEmailList();
+        this.refreshWorkbenchViews();
+        return outcome;
+    }
+    /** 手动把当前到期的邮件发出去（关掉自动发送时也能用）。 */
+    async sendDueEmails() {
+        var _a;
+        const rows = await this.emailStore.refresh();
+        const now = new Date();
+        const due = (0, send_queue_1.selectDueEmails)(rows, {
+            now,
+            excludeKeys: this.mailSender.blockedKeys(now),
+        });
+        if (due.length === 0) {
+            new obsidian_1.Notice("没有到期的开发邮件（已验收且建议发送时间已到的邮件才会出现在这里）");
+            return;
+        }
+        let sent = 0;
+        const errors = [];
+        for (let index = 0; index < due.length; index++) {
+            const outcome = await this.mailSender.send(due[index].row, "manual");
+            if (outcome.ok)
+                sent++;
+            else if (!outcome.skipped)
+                errors.push((_a = outcome.reason) !== null && _a !== void 0 ? _a : "未知错误");
+            if (index < due.length - 1) {
+                await new Promise((resolve) => window.setTimeout(resolve, 2000));
+            }
+        }
+        new obsidian_1.Notice(errors.length === 0
+            ? `已发送 ${sent} 封开发邮件`
+            : `已发送 ${sent} 封；${errors.length} 封失败：${errors[0]}`, errors.length > 0 ? 10000 : undefined);
+        await this.refreshEmailList();
+        this.refreshWorkbenchViews();
+    }
+    /** 保存抄送 / 密送 / 附件元数据（审核弹窗用）。 */
+    async saveEmailMeta(row, patch) {
+        await this.emailStore.saveRecord(row.filePath, (0, ai_file_1.setEmailMeta)(row.record, patch));
+        new obsidian_1.Notice("已保存抄送 / 附件设置");
+        await this.refreshEmailList();
+    }
+    /** 测试 SMTP 连接，返回一句话结果。 */
+    async testSmtp() {
+        const result = await this.mailSender.testConnection();
+        return result.message;
+    }
+    /** 发送测试邮件（设置页用）。 */
+    async sendTestEmail() {
+        var _a;
+        const outcome = await this.mailSender.sendTestEmail();
+        return outcome.ok
+            ? `测试邮件已发送到 ${this.settings.smtpFromEmail}`
+            : `测试邮件发送失败：${(_a = outcome.reason) !== null && _a !== void 0 ? _a : "未知错误"}`;
+    }
+    getSendStatus() {
+        var _a, _b, _c, _d;
+        const rows = this.emailStore.getRows();
+        const blocked = (_b = (_a = this.mailSender) === null || _a === void 0 ? void 0 : _a.blockedKeys()) !== null && _b !== void 0 ? _b : new Set();
+        return {
+            pending: (0, send_queue_1.countPendingSends)(rows),
+            unsendable: (0, send_queue_1.countUnsendableAccepted)(rows),
+            nextAt: (0, send_queue_1.nextDueAt)(rows, blocked),
+            sending: (_d = (_c = this.mailSender) === null || _c === void 0 ? void 0 : _c.sendingKeys()) !== null && _d !== void 0 ? _d : new Set(),
+        };
+    }
+    isEmailSendable(row) {
+        return (0, send_queue_1.isSendable)(row) && !this.mailSender.sendingKeys().has(row.key);
+    }
+    isEmailDue(row) {
+        return (0, send_queue_1.isDue)(row, new Date());
+    }
+    getSendFailure(key) {
+        return this.mailSender.failureMessage(key);
     }
     /**
      * 把升级前已生成、仍未勾选的旧格式提醒转换为新格式，并清掉上一版误写
@@ -1556,6 +1720,24 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         lines.push("");
         lines.push(`[Bases] 自定义视图 API：${this.basesAvailable ? "可用" : "不可用（使用内置工作台）"}`);
         lines.push(`[邮件] 已识别 AI 开发信息文件：${this.emailStore.getRows().length} 封邮件`);
+        lines.push("");
+        lines.push("[SMTP 发送]");
+        const smtpProblems = (0, settings_1.getSmtpProblems)(this.settings);
+        lines.push(`[SMTP] 配置：${smtpProblems.length === 0 ? "完整" : `缺失 ${smtpProblems.length} 项`}`);
+        for (const problem of smtpProblems) {
+            lines.push(`  - ${problem.label}：${problem.message}`);
+        }
+        const desktopSocket = typeof require === "function" && typeof window !== "undefined";
+        lines.push(`[SMTP] 桌面版 socket：${desktopSocket ? "可用" : "不可用（移动端不能发送）"}`);
+        if (smtpProblems.length === 0) {
+            const connection = await this.mailSender.testConnection();
+            lines.push(`[SMTP] 连接测试：${connection.ok ? "成功" : "失败"} — ${connection.message}`);
+        }
+        const sendStatus = this.getSendStatus();
+        lines.push(`[发送] 待发送 ${sendStatus.pending} 封；无可用发送时间 ${sendStatus.unsendable} 封；自动发送：${this.settings.autoSendEnabled ? "已开启" : "已关闭"}`);
+        if (sendStatus.nextAt) {
+            lines.push(`[发送] 下一封到期时间（本机时区）：${sendStatus.nextAt.toLocaleString()}`);
+        }
         return lines.join("\n");
     }
     reloadBasesView() {
@@ -1576,6 +1758,8 @@ exports.renderEmailBlock = renderEmailBlock;
 exports.renderCustomerAIFile = renderCustomerAIFile;
 exports.analysisRecordToResult = analysisRecordToResult;
 exports.setEmailStatus = setEmailStatus;
+exports.setEmailSent = setEmailSent;
+exports.setEmailMeta = setEmailMeta;
 exports.nextEmailId = nextEmailId;
 exports.makeEmailVersion = makeEmailVersion;
 exports.createEmailRecord = createEmailRecord;
@@ -2273,6 +2457,39 @@ function setEmailStatus(record, status, now = new Date()) {
         updatedAt: (0, filenames_1.isoNow)(now),
     };
 }
+/**
+ * 标记「已发送」。只允许在 SMTP 服务器真的接受这封邮件后调用；
+ * 失败时绝不能改动记录，否则会导致漏发或重发。
+ */
+function setEmailSent(record, at = new Date()) {
+    const stamp = (0, filenames_1.isoNow)(at);
+    return {
+        ...record,
+        sent: true,
+        sentAt: stamp,
+        updatedAt: stamp,
+    };
+}
+/**
+ * 修改抄送 / 密送 / 附件这几个可选的邮件元数据。
+ *
+ * 走 `extraMeta`：不新增必填字段，旧文件不受影响；空字符串表示删除该键，
+ * 让渲染结果回到「没有这一行」。
+ */
+function setEmailMeta(record, patch) {
+    const extraMeta = { ...record.extraMeta };
+    for (const key of ["cc", "bcc", "attachments"]) {
+        const value = patch[key];
+        if (value === undefined)
+            continue;
+        const trimmed = value.trim();
+        if (trimmed)
+            extraMeta[key] = trimmed;
+        else
+            delete extraMeta[key];
+    }
+    return { ...record, extraMeta };
+}
 function nextEmailId(emails) {
     let max = 0;
     for (const email of emails) {
@@ -2780,6 +2997,169 @@ function formatAILogEntries(entries) {
         .map((entry, index) => `#${index + 1}\n${formatAILogEntry(entry)}`)
         .join(`\n\n${"=".repeat(64)}\n\n`);
     return `${header}\n\n${body}`;
+}
+
+};
+__modules["src/core/base64.ts"] = function(module, exports, require) {
+"use strict";
+/**
+ * 零依赖的 UTF-8 / Base64 编解码。
+ *
+ * `src/core/**` 不允许 import "obsidian"，也不依赖 Node 的 Buffer：
+ * 插件 bundle 要同时能跑在 Obsidian 桌面版和自研测试 runner 里，
+ * 所以这里手写实现，行为稳定且可单测。
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.utf8Encode = utf8Encode;
+exports.utf8Decode = utf8Decode;
+exports.base64Encode = base64Encode;
+exports.base64Decode = base64Decode;
+exports.base64OfUtf8 = base64OfUtf8;
+const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const BASE64_LOOKUP = (() => {
+    const table = {};
+    for (let i = 0; i < BASE64_ALPHABET.length; i++) {
+        table[BASE64_ALPHABET[i]] = i;
+    }
+    table["-"] = 62;
+    table["_"] = 63;
+    return table;
+})();
+/** 字符串 → UTF-8 字节。代理对（emoji 等）会编码成 4 字节。 */
+function utf8Encode(text) {
+    const bytes = [];
+    for (let i = 0; i < text.length; i++) {
+        let code = text.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+            const low = text.charCodeAt(i + 1);
+            if (low >= 0xdc00 && low <= 0xdfff) {
+                code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+                i++;
+            }
+        }
+        if (code < 0x80) {
+            bytes.push(code);
+        }
+        else if (code < 0x800) {
+            bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+        }
+        else if (code < 0x10000) {
+            bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+        }
+        else {
+            bytes.push(0xf0 | (code >> 18), 0x80 | ((code >> 12) & 0x3f), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+        }
+    }
+    return new Uint8Array(bytes);
+}
+/** UTF-8 字节 → 字符串；非法字节按替换字符处理，不抛错。 */
+function utf8Decode(bytes) {
+    let out = "";
+    let i = 0;
+    while (i < bytes.length) {
+        const first = bytes[i];
+        let code;
+        let extra;
+        if (first < 0x80) {
+            code = first;
+            extra = 0;
+        }
+        else if ((first & 0xe0) === 0xc0) {
+            code = first & 0x1f;
+            extra = 1;
+        }
+        else if ((first & 0xf0) === 0xe0) {
+            code = first & 0x0f;
+            extra = 2;
+        }
+        else if ((first & 0xf8) === 0xf0) {
+            code = first & 0x07;
+            extra = 3;
+        }
+        else {
+            out += "\ufffd";
+            i++;
+            continue;
+        }
+        if (i + extra >= bytes.length) {
+            out += "\ufffd";
+            break;
+        }
+        let valid = true;
+        for (let k = 1; k <= extra; k++) {
+            const next = bytes[i + k];
+            if ((next & 0xc0) !== 0x80) {
+                valid = false;
+                break;
+            }
+            code = (code << 6) | (next & 0x3f);
+        }
+        i += extra + 1;
+        if (!valid) {
+            out += "\ufffd";
+            continue;
+        }
+        if (code > 0xffff) {
+            const offset = code - 0x10000;
+            out += String.fromCharCode(0xd800 + (offset >> 10), 0xdc00 + (offset & 0x3ff));
+        }
+        else {
+            out += String.fromCharCode(code);
+        }
+    }
+    return out;
+}
+/** 字节 → Base64；lineWidth > 0 时按 CRLF 折行（MIME 默认 76 列）。 */
+function base64Encode(bytes, lineWidth = 0) {
+    let out = "";
+    let i = 0;
+    for (; i + 2 < bytes.length; i += 3) {
+        const chunk = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+        out +=
+            BASE64_ALPHABET[(chunk >> 18) & 63] +
+                BASE64_ALPHABET[(chunk >> 12) & 63] +
+                BASE64_ALPHABET[(chunk >> 6) & 63] +
+                BASE64_ALPHABET[chunk & 63];
+    }
+    if (i < bytes.length) {
+        const remaining = bytes.length - i;
+        const chunk = (bytes[i] << 16) | ((remaining > 1 ? bytes[i + 1] : 0) << 8);
+        out +=
+            BASE64_ALPHABET[(chunk >> 18) & 63] +
+                BASE64_ALPHABET[(chunk >> 12) & 63] +
+                (remaining > 1 ? BASE64_ALPHABET[(chunk >> 6) & 63] : "=") +
+                "=";
+    }
+    if (lineWidth <= 0)
+        return out;
+    const lines = [];
+    for (let offset = 0; offset < out.length; offset += lineWidth) {
+        lines.push(out.slice(offset, offset + lineWidth));
+    }
+    return lines.join("\r\n");
+}
+/** Base64 → 字节；忽略换行与空白，非法字符跳过。 */
+function base64Decode(text) {
+    const cleaned = text.replace(/[\s\r\n]/g, "").replace(/=+$/, "");
+    const bytes = [];
+    let buffer = 0;
+    let bits = 0;
+    for (const char of cleaned) {
+        const value = BASE64_LOOKUP[char];
+        if (value === undefined)
+            continue;
+        buffer = (buffer << 6) | value;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            bytes.push((buffer >> bits) & 0xff);
+        }
+    }
+    return new Uint8Array(bytes);
+}
+/** 便捷：字符串 → 单行 Base64（SMTP AUTH 用）。 */
+function base64OfUtf8(text) {
+    return base64Encode(utf8Encode(text), 0);
 }
 
 };
@@ -4943,6 +5323,830 @@ function languageOptions() {
 }
 
 };
+__modules["src/core/mail-compose.ts"] = function(module, exports, require) {
+"use strict";
+/**
+ * 把一封 `EmailRecord` 组装成「可发送的邮件」：收件人、抄送/密送、附件清单、
+ * 纯文本与 HTML 正文。
+ *
+ * 纯函数：vault 相关的读取（文件是否存在、附件大小、图片路径解析）都由
+ * 调用方通过回调注入，方便单测，也保证 `src/core/**` 不碰 Obsidian。
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.isValidEmail = isValidEmail;
+exports.extractEmail = extractEmail;
+exports.parseEmailList = parseEmailList;
+exports.parseAttachmentPaths = parseAttachmentPaths;
+exports.normalizeVaultPath = normalizeVaultPath;
+exports.composeMail = composeMail;
+exports.envelopeRecipients = envelopeRecipients;
+const markdown_html_1 = require("src/core/markdown-html.ts");
+const mime_types_1 = require("src/core/mime-types.ts");
+const EMAIL_RE = /^[^\s@<>()",;:]+@[^\s@<>()",;:]+\.[^\s@<>()",;:]+$/;
+const LIST_SPLIT_RE = /[,;，；\n]/;
+function isValidEmail(value) {
+    return EMAIL_RE.test(value.trim());
+}
+/** 从 `Name <a@b>` / `<a@b>` / `a@b` 里取出地址。 */
+function extractEmail(value) {
+    var _a;
+    const trimmed = value.trim();
+    if (!trimmed)
+        return null;
+    const angle = /<([^<>]+)>/.exec(trimmed);
+    const candidate = ((_a = angle === null || angle === void 0 ? void 0 : angle[1]) !== null && _a !== void 0 ? _a : trimmed).trim().replace(/^mailto:/i, "");
+    return isValidEmail(candidate) ? candidate : null;
+}
+/** 解析逗号/分号/换行分隔的邮箱列表；非法项丢弃。 */
+function parseEmailList(raw) {
+    const out = [];
+    for (const item of (raw !== null && raw !== void 0 ? raw : "").split(LIST_SPLIT_RE)) {
+        const email = extractEmail(item);
+        if (email)
+            out.push(email);
+    }
+    return out;
+}
+/** 解析附件路径列表：支持裸路径、`[[path]]`、`![[path|别名]]`、`![](path)`。 */
+function parseAttachmentPaths(raw) {
+    var _a, _b;
+    const out = [];
+    for (const item of (raw !== null && raw !== void 0 ? raw : "").split(LIST_SPLIT_RE)) {
+        let value = item.trim();
+        if (!value)
+            continue;
+        const wiki = /^!?\[\[([^\]|]+)(?:\|[^\]]*)?\]\]$/.exec(value);
+        if (wiki) {
+            value = (_a = wiki[1]) !== null && _a !== void 0 ? _a : "";
+        }
+        else {
+            const md = /^!?\[[^\]]*\]\(([^)\s]+)\)$/.exec(value);
+            if (md)
+                value = (_b = md[1]) !== null && _b !== void 0 ? _b : "";
+        }
+        value = value.trim().replace(/^["']|["']$/g, "");
+        if (value)
+            out.push(normalizeVaultPath(value));
+    }
+    return out;
+}
+function normalizeVaultPath(path) {
+    return path
+        .trim()
+        .replace(/\\/g, "/")
+        .replace(/^\.\//, "")
+        .replace(/\/{2,}/g, "/")
+        .replace(/\/+$/, "");
+}
+function dedupeEmails(values, exclude) {
+    const blocked = new Set(exclude.map((item) => item.toLowerCase()));
+    const seen = new Set();
+    const out = [];
+    for (const value of values) {
+        const key = value.toLowerCase();
+        if (blocked.has(key) || seen.has(key))
+            continue;
+        seen.add(key);
+        out.push(value);
+    }
+    return out;
+}
+function dedupePaths(values) {
+    const seen = new Set();
+    const out = [];
+    for (const value of values) {
+        const normalized = normalizeVaultPath(value);
+        if (!normalized)
+            continue;
+        const key = normalized.toLowerCase();
+        if (seen.has(key))
+            continue;
+        seen.add(key);
+        out.push(normalized);
+    }
+    return out;
+}
+function baseName(path) {
+    var _a;
+    return (_a = path.split("/").pop()) !== null && _a !== void 0 ? _a : path;
+}
+/**
+ * 收集正文里的图片引用。
+ * 只有「能解析成 vault 路径 + 扩展名像图片」的引用才当内嵌图；
+ * `![[某篇笔记]]` 这类嵌入保持纯文本。
+ */
+function collectBodyImages(body, resolveImagePath, statFile) {
+    const images = [];
+    const missing = [];
+    const seen = new Map();
+    const targets = [];
+    for (const match of body.matchAll(/!\[\[([^\]|]+)(?:\|[^\]]*)?\]\]/g)) {
+        if (match[1])
+            targets.push(match[1].trim());
+    }
+    for (const match of body.matchAll(/!\[[^\]]*\]\(([^)\s]+)\)/g)) {
+        if (match[1])
+            targets.push(match[1].trim());
+    }
+    for (const target of targets) {
+        if (seen.has(target))
+            continue;
+        const resolved = resolveImagePath(target);
+        if (!resolved) {
+            if ((0, mime_types_1.isImagePath)(target))
+                missing.push(target);
+            continue;
+        }
+        const path = normalizeVaultPath(resolved);
+        if (!(0, mime_types_1.isImagePath)(path))
+            continue;
+        if (statFile && statFile(path) === null) {
+            missing.push(path);
+            continue;
+        }
+        const ref = {
+            target,
+            path,
+            cid: `eo-image-${images.length + 1}`,
+            name: baseName(path),
+        };
+        images.push(ref);
+        seen.set(target, ref);
+    }
+    return { images, missing };
+}
+/**
+ * 主入口。任一校验失败都返回 `ok: false` 并且**不发送**：
+ * 少发比发错安全，尤其是抄送与附件。
+ */
+function composeMail(input) {
+    var _a, _b, _c;
+    const { record, defaults } = input;
+    const warnings = [];
+    const toEmail = extractEmail(record.email);
+    if (!toEmail) {
+        return {
+            ok: false,
+            reason: record.email.trim()
+                ? `收件邮箱格式无效：${record.email}`
+                : "这封邮件没有收件邮箱",
+        };
+    }
+    const subject = record.subject.trim();
+    if (!subject)
+        return { ok: false, reason: "Subject 为空" };
+    const body = (_a = record.body) !== null && _a !== void 0 ? _a : "";
+    if (!body.trim())
+        return { ok: false, reason: "Body 为空" };
+    const exclude = defaults.fromEmail ? [defaults.fromEmail] : [];
+    const metaCc = parseEmailList(record.extraMeta["cc"]);
+    const metaBcc = parseEmailList(record.extraMeta["bcc"]);
+    const cc = dedupeEmails([...metaCc, ...parseEmailList(defaults.cc)], [toEmail, ...exclude]);
+    const bcc = dedupeEmails([...metaBcc, ...parseEmailList(defaults.bcc)], [toEmail, ...cc, ...exclude]);
+    const attachmentPaths = dedupePaths([
+        ...parseAttachmentPaths(record.extraMeta["attachments"]),
+        ...((_b = input.dirFiles) !== null && _b !== void 0 ? _b : []).map(normalizeVaultPath),
+        ...parseAttachmentPaths(defaults.defaultAttachments),
+    ]);
+    const { images, missing } = collectBodyImages(body, (_c = input.resolveImagePath) !== null && _c !== void 0 ? _c : (() => null), input.statFile);
+    if (missing.length > 0) {
+        return {
+            ok: false,
+            reason: `正文引用的图片找不到：${missing.join("、")}`,
+        };
+    }
+    // 正文里已经内嵌的图片不再重复作为普通附件。
+    const inlinePaths = new Set(images.map((image) => image.path.toLowerCase()));
+    const files = attachmentPaths.filter((path) => !inlinePaths.has(path.toLowerCase()));
+    const maxAttachments = Math.max(0, defaults.maxAttachments);
+    if (files.length + images.length > maxAttachments) {
+        return {
+            ok: false,
+            reason: `附件数量超过上限（${files.length + images.length}/${maxAttachments}），请在设置或邮件里减少附件`,
+        };
+    }
+    if (input.statFile) {
+        let totalBytes = 0;
+        for (const path of [...files, ...images.map((image) => image.path)]) {
+            const size = input.statFile(path);
+            if (size === null) {
+                return { ok: false, reason: `附件不存在：${path}` };
+            }
+            totalBytes += size;
+            if (size === 0)
+                warnings.push(`附件是空文件：${path}`);
+        }
+        const limitBytes = Math.max(0, defaults.maxAttachmentMb) * 1024 * 1024;
+        if (limitBytes > 0 && totalBytes > limitBytes) {
+            return {
+                ok: false,
+                reason: `附件总大小 ${(totalBytes / 1024 / 1024).toFixed(1)} MB 超过上限 ${defaults.maxAttachmentMb} MB`,
+            };
+        }
+    }
+    const imageByTarget = new Map(images.map((image) => [image.target, image]));
+    const htmlBody = (0, markdown_html_1.markdownToEmailHtml)(body, (target) => {
+        const image = imageByTarget.get(target);
+        if (!image)
+            return null;
+        return { src: `cid:${image.cid}`, alt: image.name };
+    });
+    return {
+        ok: true,
+        to: [toEmail],
+        cc,
+        bcc,
+        subject,
+        textBody: (0, markdown_html_1.stripImageEmbeds)(body),
+        htmlBody,
+        attachments: files,
+        inlineImages: images.map((image) => ({
+            path: image.path,
+            name: image.name,
+            cid: image.cid,
+        })),
+        warnings,
+    };
+}
+/** 发送前的信封收件人（To + Cc + Bcc，去重）。 */
+function envelopeRecipients(draft) {
+    const seen = new Set();
+    const out = [];
+    for (const value of [...draft.to, ...draft.cc, ...draft.bcc]) {
+        const key = value.toLowerCase();
+        if (seen.has(key))
+            continue;
+        seen.add(key);
+        out.push(value);
+    }
+    return out;
+}
+
+};
+__modules["src/core/markdown-html.ts"] = function(module, exports, require) {
+"use strict";
+/**
+ * 极简 Markdown → 邮件 HTML。
+ *
+ * 只覆盖开发邮件实际会用的写法：段落、段内换行、粗体、斜体、行内代码、
+ * 删除线、链接、裸链接、无序/有序列表、引用、标题、图片（`![[…]]` /
+ * `![alt](path)`，由调用方解析成 cid）。
+ *
+ * 刻意不支持：表格、嵌套列表、HTML 直通、脚注。宁可少渲染，也不要把
+ * 客户笔记里的奇怪语法原样塞进邮件。
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.escapeHtml = escapeHtml;
+exports.markdownToEmailHtml = markdownToEmailHtml;
+exports.stripImageEmbeds = stripImageEmbeds;
+const SAFE_URL_RE = /^(https?:\/\/|mailto:)/i;
+const HEADING_RE = /^(#{1,6})\s+(.*)$/;
+const HR_RE = /^(-{3,}|\*{3,}|_{3,})$/;
+const QUOTE_RE = /^>\s?/;
+const UL_RE = /^[-*+]\s+/;
+const OL_RE = /^\d+[.)]\s+/;
+const FENCE_RE = /^```/;
+const BODY_STYLE = "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;" +
+    "font-size:14px;line-height:1.6;color:#222;";
+function escapeHtml(text) {
+    return text
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+}
+function safeHref(raw) {
+    const trimmed = raw.trim();
+    return SAFE_URL_RE.test(trimmed) ? trimmed : null;
+}
+function renderImage(options) {
+    var _a, _b;
+    const resolved = (_b = (_a = options.resolveImage) === null || _a === void 0 ? void 0 : _a.call(options, options.target)) !== null && _b !== void 0 ? _b : null;
+    if (!resolved)
+        return escapeHtml(options.alt || options.target);
+    return `<img src="${escapeHtml(resolved.src)}" alt="${escapeHtml(resolved.alt || options.alt || "")}" style="max-width:100%;height:auto;border:0;">`;
+}
+function renderInline(raw, resolveImage) {
+    var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o;
+    let out = "";
+    let index = 0;
+    while (index < raw.length) {
+        const rest = raw.slice(index);
+        // 行内代码优先，避免代码里的 `*` 被当成强调。
+        const code = /^`([^`]+)`/.exec(rest);
+        if (code) {
+            out += `<code style="background:#f4f4f4;padding:1px 4px;border-radius:3px;">${escapeHtml((_a = code[1]) !== null && _a !== void 0 ? _a : "")}</code>`;
+            index += code[0].length;
+            continue;
+        }
+        const mdImage = /^!\[([^\]]*)\]\(([^)\s]+)\)/.exec(rest);
+        if (mdImage) {
+            out += renderImage({
+                target: (_b = mdImage[2]) !== null && _b !== void 0 ? _b : "",
+                alt: (_c = mdImage[1]) !== null && _c !== void 0 ? _c : "",
+                resolveImage,
+            });
+            index += mdImage[0].length;
+            continue;
+        }
+        const wikiImage = /^!\[\[([^\]|]+)(?:\|([^\]]*))?\]\]/.exec(rest);
+        if (wikiImage) {
+            out += renderImage({
+                target: (_d = wikiImage[1]) !== null && _d !== void 0 ? _d : "",
+                alt: (_e = wikiImage[2]) !== null && _e !== void 0 ? _e : "",
+                resolveImage,
+            });
+            index += wikiImage[0].length;
+            continue;
+        }
+        const link = /^\[([^\]]+)\]\(([^)\s]+)\)/.exec(rest);
+        if (link) {
+            const href = safeHref((_f = link[2]) !== null && _f !== void 0 ? _f : "");
+            const label = renderInline((_g = link[1]) !== null && _g !== void 0 ? _g : "", resolveImage);
+            out += href
+                ? `<a href="${escapeHtml(href)}">${label}</a>`
+                : label;
+            index += link[0].length;
+            continue;
+        }
+        // 普通 wikilink：邮件里没有 vault，退化成它的显示文本。
+        const wiki = /^\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/.exec(rest);
+        if (wiki) {
+            out += escapeHtml((_j = (_h = wiki[2]) !== null && _h !== void 0 ? _h : wiki[1]) !== null && _j !== void 0 ? _j : "");
+            index += wiki[0].length;
+            continue;
+        }
+        const bold = /^(\*\*|__)([\s\S]+?)\1/.exec(rest);
+        if (bold) {
+            out += `<strong>${renderInline((_k = bold[2]) !== null && _k !== void 0 ? _k : "", resolveImage)}</strong>`;
+            index += bold[0].length;
+            continue;
+        }
+        const strike = /^~~([\s\S]+?)~~/.exec(rest);
+        if (strike) {
+            out += `<del>${renderInline((_l = strike[1]) !== null && _l !== void 0 ? _l : "", resolveImage)}</del>`;
+            index += strike[0].length;
+            continue;
+        }
+        // 斜体要求分隔符后不是空格，避免把 `* 项目` 当成斜体。
+        const italic = /^(\*|_)([^\s*_][\s\S]*?)\1/.exec(rest);
+        if (italic) {
+            out += `<em>${renderInline((_m = italic[2]) !== null && _m !== void 0 ? _m : "", resolveImage)}</em>`;
+            index += italic[0].length;
+            continue;
+        }
+        const url = /^https?:\/\/[^\s<>"'）)，。；]+/i.exec(rest);
+        if (url) {
+            out += `<a href="${escapeHtml(url[0])}">${escapeHtml(url[0])}</a>`;
+            index += url[0].length;
+            continue;
+        }
+        out += escapeHtml((_o = raw[index]) !== null && _o !== void 0 ? _o : "");
+        index++;
+    }
+    return out;
+}
+function renderListItem(text, resolveImage) {
+    return `<li>${renderInline(text, resolveImage)}</li>`;
+}
+/**
+ * 渲染成完整 HTML 文档片段（不含 `<html>` 外壳）。
+ * 邮件客户端对裸片段容忍度更高，Gmail 也会自动补全。
+ */
+function markdownToEmailHtml(markdown, resolveImage) {
+    var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l;
+    const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
+    const blocks = [];
+    let paragraph = [];
+    const flushParagraph = () => {
+        if (paragraph.length === 0)
+            return;
+        const html = paragraph
+            .map((line) => renderInline(line, resolveImage))
+            .join("<br>");
+        blocks.push(`<p style="margin:0 0 12px;">${html}</p>`);
+        paragraph = [];
+    };
+    let index = 0;
+    while (index < lines.length) {
+        const line = (_a = lines[index]) !== null && _a !== void 0 ? _a : "";
+        const trimmed = line.trim();
+        if (!trimmed) {
+            flushParagraph();
+            index++;
+            continue;
+        }
+        if (FENCE_RE.test(trimmed)) {
+            flushParagraph();
+            index++;
+            const code = [];
+            while (index < lines.length && !FENCE_RE.test(((_b = lines[index]) !== null && _b !== void 0 ? _b : "").trim())) {
+                code.push((_c = lines[index]) !== null && _c !== void 0 ? _c : "");
+                index++;
+            }
+            index++;
+            blocks.push(`<pre style="background:#f6f6f6;padding:8px;border-radius:4px;overflow-x:auto;margin:0 0 12px;"><code>${escapeHtml(code.join("\n"))}</code></pre>`);
+            continue;
+        }
+        const heading = HEADING_RE.exec(trimmed);
+        if (heading) {
+            flushParagraph();
+            const level = Math.min(3, Math.max(1, ((_d = heading[1]) !== null && _d !== void 0 ? _d : "#").length));
+            const margin = level === 1 ? "0 0 12px" : "0 0 8px";
+            blocks.push(`<h${level} style="margin:${margin};font-size:${level === 1 ? 18 : level === 2 ? 16 : 15}px;">${renderInline((_e = heading[2]) !== null && _e !== void 0 ? _e : "", resolveImage)}</h${level}>`);
+            index++;
+            continue;
+        }
+        if (HR_RE.test(trimmed)) {
+            flushParagraph();
+            blocks.push('<hr style="border:0;border-top:1px solid #e5e5e5;margin:16px 0;">');
+            index++;
+            continue;
+        }
+        if (QUOTE_RE.test(trimmed)) {
+            flushParagraph();
+            const quote = [];
+            while (index < lines.length && QUOTE_RE.test(((_f = lines[index]) !== null && _f !== void 0 ? _f : "").trim())) {
+                quote.push(((_g = lines[index]) !== null && _g !== void 0 ? _g : "").trim().replace(QUOTE_RE, ""));
+                index++;
+            }
+            blocks.push(`<blockquote style="margin:0 0 12px;padding-left:12px;border-left:3px solid #ddd;color:#555;">${quote
+                .map((item) => renderInline(item, resolveImage))
+                .join("<br>")}</blockquote>`);
+            continue;
+        }
+        if (UL_RE.test(trimmed)) {
+            flushParagraph();
+            const items = [];
+            while (index < lines.length && UL_RE.test(((_h = lines[index]) !== null && _h !== void 0 ? _h : "").trim())) {
+                items.push(((_j = lines[index]) !== null && _j !== void 0 ? _j : "").trim().replace(UL_RE, ""));
+                index++;
+            }
+            blocks.push(`<ul style="margin:0 0 12px;padding-left:22px;">${items
+                .map((item) => renderListItem(item, resolveImage))
+                .join("")}</ul>`);
+            continue;
+        }
+        if (OL_RE.test(trimmed)) {
+            flushParagraph();
+            const items = [];
+            while (index < lines.length && OL_RE.test(((_k = lines[index]) !== null && _k !== void 0 ? _k : "").trim())) {
+                items.push(((_l = lines[index]) !== null && _l !== void 0 ? _l : "").trim().replace(OL_RE, ""));
+                index++;
+            }
+            blocks.push(`<ol style="margin:0 0 12px;padding-left:22px;">${items
+                .map((item) => renderListItem(item, resolveImage))
+                .join("")}</ol>`);
+            continue;
+        }
+        paragraph.push(trimmed);
+        index++;
+    }
+    flushParagraph();
+    return `<div style="${BODY_STYLE}">${blocks.join("\n")}</div>`;
+}
+/**
+ * 纯文本 part：保留原始 Markdown，只去掉图片嵌入。
+ * 这样纯文本客户端看到的内容与作者写的一致（粗体星号还在），不会丢文字。
+ */
+function stripImageEmbeds(markdown) {
+    const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
+    const kept = [];
+    for (const line of lines) {
+        const trimmed = line.trim();
+        if (/^!\[\[[^\]]+\]\]$/.test(trimmed) || /^!\[[^\]]*\]\([^)\s]+\)$/.test(trimmed)) {
+            continue;
+        }
+        kept.push(line
+            .replace(/!\[\[[^\]]+\]\]/g, "")
+            .replace(/!\[[^\]]*\]\([^)\s]+\)/g, ""));
+    }
+    return kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+};
+__modules["src/core/mime-types.ts"] = function(module, exports, require) {
+"use strict";
+/**
+ * 扩展名 → MIME 类型。附件头（`Content-Type`）全靠它，
+ * 不做内容探测（vault 里读到的只是字节，猜错反而更糟）。
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.mimeTypeForPath = mimeTypeForPath;
+exports.isImageMimeType = isImageMimeType;
+exports.isImagePath = isImagePath;
+const MIME_BY_EXTENSION = {
+    png: "image/png",
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    gif: "image/gif",
+    webp: "image/webp",
+    bmp: "image/bmp",
+    svg: "image/svg+xml",
+    tif: "image/tiff",
+    tiff: "image/tiff",
+    heic: "image/heic",
+    pdf: "application/pdf",
+    txt: "text/plain",
+    csv: "text/csv",
+    md: "text/markdown",
+    json: "application/json",
+    xml: "application/xml",
+    html: "text/html",
+    htm: "text/html",
+    doc: "application/msword",
+    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    xls: "application/vnd.ms-excel",
+    xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ppt: "application/vnd.ms-powerpoint",
+    pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    zip: "application/zip",
+    rar: "application/vnd.rar",
+    "7z": "application/x-7z-compressed",
+    rar5: "application/vnd.rar",
+    dwg: "image/vnd.dwg",
+    step: "application/step",
+    stp: "application/step",
+    igs: "model/iges",
+    iges: "model/iges",
+};
+/** 按扩展名取 MIME；未知或没有扩展名回落二进制流。 */
+function mimeTypeForPath(path) {
+    var _a, _b;
+    const name = (_a = path.split(/[\\/]/).pop()) !== null && _a !== void 0 ? _a : path;
+    const dot = name.lastIndexOf(".");
+    if (dot <= 0 || dot === name.length - 1)
+        return "application/octet-stream";
+    const extension = name.slice(dot + 1).toLowerCase();
+    return (_b = MIME_BY_EXTENSION[extension]) !== null && _b !== void 0 ? _b : "application/octet-stream";
+}
+/** 是否图片（决定能不能作为内嵌图放进 HTML 正文）。 */
+function isImageMimeType(mimeType) {
+    return /^image\//i.test(mimeType) && !/svg/i.test(mimeType);
+}
+/** 声明为图片、但扩展名不认识时，用来判断「正文里引用的是不是图片」。 */
+function isImagePath(path) {
+    return isImageMimeType(mimeTypeForPath(path));
+}
+
+};
+__modules["src/core/mime.ts"] = function(module, exports, require) {
+"use strict";
+/**
+ * MIME 报文构建（零依赖）。
+ *
+ * 结构规则：
+ * - 无附件无内嵌图 → `multipart/alternative`(text, html)
+ * - 仅内嵌图 → `multipart/related`(alternative, inline 图)
+ * - 仅附件 → `multipart/mixed`(alternative, 附件)
+ * - 两者都有 → `multipart/mixed`(related, 附件)
+ *
+ * 全部 CRLF；正文与附件都用 base64（76 列折行），避免 quoted-printable
+ * 在西语长段落上产生软换行，也避免 8bit 内容被老服务器改写。
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.formatRfc5322Date = formatRfc5322Date;
+exports.encodeHeaderText = encodeHeaderText;
+exports.formatAddress = formatAddress;
+exports.rfc2231Encode = rfc2231Encode;
+exports.buildMimeMessage = buildMimeMessage;
+exports.listInlineCids = listInlineCids;
+const base64_1 = require("src/core/base64.ts");
+const CRLF = "\r\n";
+const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTH_NAMES = [
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+];
+function pad2(value) {
+    return String(value).padStart(2, "0");
+}
+/** RFC 5322 日期；时区用本机偏移。 */
+function formatRfc5322Date(date) {
+    const offsetMinutes = -date.getTimezoneOffset();
+    const sign = offsetMinutes >= 0 ? "+" : "-";
+    const absolute = Math.abs(offsetMinutes);
+    const zone = `${sign}${pad2(Math.floor(absolute / 60))}${pad2(absolute % 60)}`;
+    return `${DAY_NAMES[date.getDay()]}, ${pad2(date.getDate())} ${MONTH_NAMES[date.getMonth()]} ${date.getFullYear()} ${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())} ${zone}`;
+}
+function isAsciiPrintable(value) {
+    return /^[\x20-\x7e]*$/.test(value);
+}
+/**
+ * RFC 2047 编码。按码点切片，保证每个 encoded-word 都能独立解码；
+ * 双字节字符不会被劈成两半。
+ */
+function encodeHeaderText(value) {
+    const singleLine = value.replace(/[\r\n]+/g, " ").trim();
+    if (isAsciiPrintable(singleLine))
+        return singleLine;
+    const chunks = [];
+    let current = "";
+    let bytes = 0;
+    for (const char of singleLine) {
+        const charBytes = (0, base64_1.utf8Encode)(char).length;
+        if (bytes + charBytes > 45 && current) {
+            chunks.push(current);
+            current = "";
+            bytes = 0;
+        }
+        current += char;
+        bytes += charBytes;
+    }
+    if (current)
+        chunks.push(current);
+    return chunks
+        .map((chunk) => `=?UTF-8?B?${(0, base64_1.base64Encode)((0, base64_1.utf8Encode)(chunk), 0)}?=`)
+        .join(`${CRLF} `);
+}
+function quoteIfNeeded(name) {
+    const trimmed = name.trim();
+    if (!trimmed)
+        return "";
+    if (!isAsciiPrintable(trimmed))
+        return `"${encodeHeaderText(trimmed)}"`;
+    if (/[",;:<>@\\]/.test(trimmed)) {
+        return `"${trimmed.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+    }
+    return trimmed;
+}
+function formatAddress(address) {
+    const email = address.email.trim();
+    const name = quoteIfNeeded(address.name);
+    return name ? `${name} <${email}>` : `<${email}>`;
+}
+/** 逗号列表折行：每行尽量不超过 78 字符。 */
+function foldAddressList(values) {
+    const lines = [];
+    let current = "";
+    for (const value of values) {
+        if (!current) {
+            current = value;
+            continue;
+        }
+        if (current.length + 2 + value.length > 78) {
+            lines.push(`${current},`);
+            current = value;
+            continue;
+        }
+        current = `${current}, ${value}`;
+    }
+    if (current)
+        lines.push(current);
+    return lines.join(`${CRLF} `);
+}
+/** RFC 2231 参数编码（`filename*=UTF-8''…`）。 */
+function rfc2231Encode(value) {
+    const bytes = (0, base64_1.utf8Encode)(value);
+    let out = "";
+    for (const byte of bytes) {
+        const char = String.fromCharCode(byte);
+        if (/[A-Za-z0-9!#$&+\-.^_`|~]/.test(char)) {
+            out += char;
+        }
+        else {
+            out += `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
+        }
+    }
+    return out;
+}
+function asciiFallbackName(name) {
+    const replaced = name
+        .replace(/[^\x20-\x7e]/g, "_")
+        .replace(/["\\]/g, "_")
+        .trim();
+    return replaced || "attachment";
+}
+function base64EntityBody(bytes) {
+    return (0, base64_1.base64Encode)(bytes, 76);
+}
+function textEntity(text, subtype) {
+    return {
+        headers: [
+            `Content-Type: text/${subtype}; charset=UTF-8`,
+            "Content-Transfer-Encoding: base64",
+        ],
+        body: base64EntityBody((0, base64_1.utf8Encode)(text)),
+    };
+}
+function attachmentEntity(attachment) {
+    var _a;
+    const name = attachment.name.trim() || "attachment";
+    const cid = ((_a = attachment.cid) !== null && _a !== void 0 ? _a : "").trim();
+    const headers = [
+        `Content-Type: ${attachment.mimeType}; name="${asciiFallbackName(name)}"`,
+        "Content-Transfer-Encoding: base64",
+    ];
+    if (cid) {
+        headers.push(`Content-ID: <${cid}>`);
+        headers.push(`Content-Disposition: inline; filename="${asciiFallbackName(name)}"; filename*=UTF-8''${rfc2231Encode(name)}`);
+    }
+    else {
+        headers.push(`Content-Disposition: attachment; filename="${asciiFallbackName(name)}"; filename*=UTF-8''${rfc2231Encode(name)}`);
+    }
+    return { headers, body: base64EntityBody(attachment.bytes) };
+}
+function serializeEntity(entity) {
+    return `${entity.headers.join(CRLF)}${CRLF}${CRLF}${entity.body}`;
+}
+function multipartEntity(subtype, boundary, children) {
+    const parts = children.map((child) => `--${boundary}${CRLF}${serializeEntity(child)}`);
+    const body = `${parts.join(CRLF)}${CRLF}--${boundary}--`;
+    const contentType = subtype === "related"
+        ? `multipart/related; boundary="${boundary}"; type="text/html"`
+        : `multipart/${subtype}; boundary="${boundary}"`;
+    return { headers: [`Content-Type: ${contentType}`], body };
+}
+function defaultBoundary() {
+    return `----eo-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+function defaultId() {
+    return `${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 10)}`;
+}
+/** 组装完整邮件报文（含头与全部 part）。 */
+function buildMimeMessage(input) {
+    var _a, _b, _c, _d, _e, _f, _g, _h, _j;
+    const makeBoundary = (_a = input.makeBoundary) !== null && _a !== void 0 ? _a : defaultBoundary;
+    const used = new Set();
+    const boundary = () => {
+        let candidate = makeBoundary();
+        let attempt = 1;
+        while (used.has(candidate))
+            candidate = `${makeBoundary()}-${attempt++}`;
+        used.add(candidate);
+        return candidate;
+    };
+    const attachments = (_b = input.attachments) !== null && _b !== void 0 ? _b : [];
+    const inline = attachments.filter((item) => { var _a; return ((_a = item.cid) !== null && _a !== void 0 ? _a : "").trim() !== ""; });
+    const regular = attachments.filter((item) => { var _a; return ((_a = item.cid) !== null && _a !== void 0 ? _a : "").trim() === ""; });
+    const html = ((_c = input.html) !== null && _c !== void 0 ? _c : "").trim();
+    const text = (_d = input.text) !== null && _d !== void 0 ? _d : "";
+    const textPart = textEntity(text, "plain");
+    let root;
+    if (html) {
+        const htmlPart = textEntity(html, "html");
+        root = multipartEntity("alternative", boundary(), [textPart, htmlPart]);
+        if (inline.length > 0) {
+            root = multipartEntity("related", boundary(), [
+                root,
+                ...inline.map(attachmentEntity),
+            ]);
+        }
+    }
+    else {
+        root = textPart;
+        if (inline.length > 0) {
+            // 没有 HTML 时内嵌图退化成普通附件，避免出现没人引用的 cid。
+            regular.push(...inline.map((item) => ({ ...item, cid: null })));
+        }
+    }
+    if (regular.length > 0) {
+        root = multipartEntity("mixed", boundary(), [
+            root,
+            ...regular.map(attachmentEntity),
+        ]);
+    }
+    const domain = ((_e = input.from.email.split("@")[1]) === null || _e === void 0 ? void 0 : _e.trim()) || "localhost";
+    const messageId = ((_f = input.messageId) === null || _f === void 0 ? void 0 : _f.trim()) ||
+        `<${((_g = input.makeId) !== null && _g !== void 0 ? _g : defaultId)()}@${domain}>`;
+    const headers = [
+        `From: ${formatAddress(input.from)}`,
+        `To: ${foldAddressList(input.to)}`,
+    ];
+    if (input.cc && input.cc.length > 0) {
+        headers.push(`Cc: ${foldAddressList(input.cc)}`);
+    }
+    const replyTo = (_h = input.replyTo) === null || _h === void 0 ? void 0 : _h.trim();
+    if (replyTo)
+        headers.push(`Reply-To: <${replyTo}>`);
+    headers.push(`Subject: ${encodeHeaderText(input.subject)}`);
+    headers.push(`Date: ${formatRfc5322Date((_j = input.date) !== null && _j !== void 0 ? _j : new Date())}`);
+    headers.push(`Message-ID: ${messageId}`);
+    headers.push("MIME-Version: 1.0");
+    headers.push(...root.headers);
+    return `${headers.join(CRLF)}${CRLF}${CRLF}${root.body}${CRLF}`;
+}
+/** 供调试/测试：把 HTML 正文里的 `cid:` 引用列出来。 */
+function listInlineCids(html) {
+    const found = new Set();
+    for (const match of html.matchAll(/src="cid:([^"]+)"/g)) {
+        if (match[1])
+            found.add(match[1]);
+    }
+    return [...found];
+}
+
+};
 __modules["src/core/models.ts"] = function(module, exports, require) {
 "use strict";
 /**
@@ -6291,6 +7495,205 @@ function selectionSummary(visibleKeys, selected) {
 }
 
 };
+__modules["src/core/send-log.ts"] = function(module, exports, require) {
+"use strict";
+/**
+ * 发送日志（`.state/send-log.jsonl`）。
+ *
+ * 只记「发没发出去、卡在哪一步、服务器怎么答」，**不记密码、不记附件内容**，
+ * 方便事后排查 535 认证失败、550 收件人不存在这类问题。
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.SEND_LOG_MAX_ENTRIES = exports.SEND_LOG_FILE_NAME = exports.SEND_LOG_STATE_DIR = void 0;
+exports.truncateReply = truncateReply;
+exports.serializeSendLogEntry = serializeSendLogEntry;
+exports.parseSendLog = parseSendLog;
+exports.trimSendLog = trimSendLog;
+exports.latestFailureFor = latestFailureFor;
+exports.SEND_LOG_STATE_DIR = ".state";
+exports.SEND_LOG_FILE_NAME = "send-log.jsonl";
+exports.SEND_LOG_MAX_ENTRIES = 200;
+const REPLY_LIMIT = 300;
+function truncateReply(value) {
+    const text = (value !== null && value !== void 0 ? value : "").replace(/\s+/g, " ").trim();
+    if (!text)
+        return null;
+    return text.length > REPLY_LIMIT ? `${text.slice(0, REPLY_LIMIT)}…` : text;
+}
+function serializeSendLogEntry(entry) {
+    return `${JSON.stringify({ ...entry, reply: truncateReply(entry.reply) })}\n`;
+}
+function asString(value, fallback = "") {
+    return typeof value === "string" ? value : fallback;
+}
+function asNumber(value, fallback = 0) {
+    return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+function asStringArray(value) {
+    if (!Array.isArray(value))
+        return [];
+    return value.filter((item) => typeof item === "string");
+}
+/** 解析 jsonl；坏行直接跳过，不让一条脏数据挡住整个日志。 */
+function parseSendLog(raw) {
+    const entries = [];
+    for (const line of raw.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed)
+            continue;
+        let parsed;
+        try {
+            parsed = JSON.parse(trimmed);
+        }
+        catch (_a) {
+            continue;
+        }
+        if (!parsed || typeof parsed !== "object")
+            continue;
+        const record = parsed;
+        const trigger = asString(record.trigger);
+        entries.push({
+            at: asString(record.at),
+            trigger: trigger === "manual" || trigger === "scheduled" || trigger === "test"
+                ? trigger
+                : "manual",
+            filePath: asString(record.filePath),
+            emailId: asString(record.emailId),
+            to: asStringArray(record.to),
+            ccCount: asNumber(record.ccCount),
+            bccCount: asNumber(record.bccCount),
+            attachmentCount: asNumber(record.attachmentCount),
+            ok: record.ok === true,
+            stage: typeof record.stage === "string" ? record.stage : null,
+            reply: typeof record.reply === "string" ? record.reply : null,
+            durationMs: asNumber(record.durationMs),
+            error: typeof record.error === "string" ? record.error : null,
+        });
+    }
+    return entries;
+}
+/** 只保留最近 max 条，返回可直接写盘的内容。 */
+function trimSendLog(raw, max = exports.SEND_LOG_MAX_ENTRIES) {
+    const lines = raw
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+    const kept = lines.slice(Math.max(0, lines.length - Math.max(1, max)));
+    return kept.length > 0 ? `${kept.join("\n")}\n` : "";
+}
+/** 某封邮件最近一次失败记录，用于弹窗里显示「上次为什么没发出去」。 */
+function latestFailureFor(raw, filePath, emailId) {
+    var _a;
+    const entries = parseSendLog(raw).filter((entry) => !entry.ok && entry.filePath === filePath && entry.emailId === emailId);
+    return entries.length > 0 ? ((_a = entries[entries.length - 1]) !== null && _a !== void 0 ? _a : null) : null;
+}
+
+};
+__modules["src/core/send-queue.ts"] = function(module, exports, require) {
+"use strict";
+/**
+ * 到点发送的候选筛选（纯函数）。
+ *
+ * 规则只有一条主线：**已验收 + 未发送 + 有有效收件邮箱 + 建议时间已到**。
+ * 建议时间来自 `send-time.ts`，用的是客户 IANA 时区换算出的 UTC 瞬时，
+ * 所以「客户当地 09:30」不会因为运行机器时区不同而漂移。
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.MAX_SENDS_PER_TICK = void 0;
+exports.selectDueEmails = selectDueEmails;
+exports.nextDueAt = nextDueAt;
+exports.countPendingSends = countPendingSends;
+exports.countUnsendableAccepted = countUnsendableAccepted;
+exports.isDue = isDue;
+exports.isSendable = isSendable;
+const mail_compose_1 = require("src/core/mail-compose.ts");
+const send_time_1 = require("src/core/send-time.ts");
+/** 单次 tick 最多发几封，避免开机补发时一次轰炸一堆客户。 */
+exports.MAX_SENDS_PER_TICK = 5;
+function dueAtFor(row) {
+    const record = row.record;
+    if (record.status !== "Accepted")
+        return null;
+    if (record.sent)
+        return null;
+    if (!(0, mail_compose_1.isValidEmail)(record.email))
+        return null;
+    return (0, send_time_1.suggestedTimeUtc)(record.suggestedTime, record.timezone);
+}
+/** 取出此刻应该发送的邮件，按到期时间升序（同客户先发早的那封）。 */
+function selectDueEmails(rows, options) {
+    var _a, _b;
+    const nowMs = options.now.getTime();
+    const exclude = (_a = options.excludeKeys) !== null && _a !== void 0 ? _a : new Set();
+    const limit = (_b = options.limit) !== null && _b !== void 0 ? _b : exports.MAX_SENDS_PER_TICK;
+    const candidates = [];
+    for (const row of rows) {
+        if (exclude.has(row.key))
+            continue;
+        const due = dueAtFor(row);
+        if (!due)
+            continue;
+        if (due.getTime() > nowMs)
+            continue;
+        candidates.push({
+            key: row.key,
+            filePath: row.filePath,
+            emailId: row.record.id,
+            dueAt: due,
+            row,
+        });
+    }
+    candidates.sort((a, b) => a.dueAt.getTime() - b.dueAt.getTime() || a.key.localeCompare(b.key));
+    return candidates.slice(0, Math.max(0, limit));
+}
+/** 下一封未来才到期的邮件时间；只用于界面提示，不影响发送。 */
+function nextDueAt(rows, excludeKeys) {
+    const exclude = excludeKeys !== null && excludeKeys !== void 0 ? excludeKeys : new Set();
+    let next = null;
+    for (const row of rows) {
+        if (exclude.has(row.key))
+            continue;
+        const due = dueAtFor(row);
+        if (!due)
+            continue;
+        if (!next || due.getTime() < next.getTime())
+            next = due;
+    }
+    return next;
+}
+/** 全部「已验收但还没发出去」的邮件数（含还没到时间的）。 */
+function countPendingSends(rows) {
+    return rows.filter((row) => {
+        const record = row.record;
+        return (record.status === "Accepted" &&
+            !record.sent &&
+            (0, mail_compose_1.isValidEmail)(record.email) &&
+            (0, send_time_1.suggestedTimeUtc)(record.suggestedTime, record.timezone) !== null);
+    }).length;
+}
+/** 已验收但建议时间不可解析（永远不会自动发送），用于界面提醒。 */
+function countUnsendableAccepted(rows) {
+    return rows.filter((row) => {
+        const record = row.record;
+        return (record.status === "Accepted" &&
+            !record.sent &&
+            (0, send_time_1.suggestedTimeUtc)(record.suggestedTime, record.timezone) === null);
+    }).length;
+}
+/** 是否已到期（用于「可手动发送」判断）。 */
+function isDue(row, now) {
+    const due = dueAtFor(row);
+    return due !== null && due.getTime() <= now.getTime();
+}
+/** 是否可以被发送（不看时间）：已验收、未发送、邮箱有效。 */
+function isSendable(row) {
+    const record = row.record;
+    return (record.status === "Accepted" &&
+        !record.sent &&
+        (0, mail_compose_1.isValidEmail)(record.email));
+}
+
+};
 __modules["src/core/send-time.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -6688,6 +8091,384 @@ function planSendTime(input) {
         timeReason: reasons.join("；"),
         utcIso: target.toISOString(),
     };
+}
+
+};
+__modules["src/core/smtp.ts"] = function(module, exports, require) {
+"use strict";
+/**
+ * 自研 SMTP 会话（协议层）。
+ *
+ * 设计约束：
+ * - 纯 TS，不 import "obsidian"，也不 import "net"/"tls"：socket 由
+ *   `src/obsidian/smtp-transport.ts` 注入，测试用脚本化假传输层驱动。
+ * - 只实现发送开发邮件真正用到的子集：EHLO/HELO、STARTTLS、AUTH PLAIN/LOGIN、
+ *   MAIL/RCPT/DATA、QUIT。不做管道化、不做 ETRN/DSN。
+ * - 所有失败都包成 `SmtpError`，带上阶段、服务器应答和「是否值得重试」。
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.SmtpError = void 0;
+exports.parseReply = parseReply;
+exports.parseCapabilities = parseCapabilities;
+exports.dotEncode = dotEncode;
+exports.sendMail = sendMail;
+exports.testSmtpConnection = testSmtpConnection;
+exports.smtpStageLabel = smtpStageLabel;
+exports.describeSmtpFailure = describeSmtpFailure;
+const base64_1 = require("src/core/base64.ts");
+const CRLF = "\r\n";
+const REPLY_LINE_RE = /^(\d{3})([ -])/;
+class SmtpError extends Error {
+    constructor(stage, code, response, permanent) {
+        super(`SMTP ${stage} 失败${code ? `（${code}）` : ""}：${response}`);
+        this.name = "SmtpError";
+        this.stage = stage;
+        this.code = code;
+        this.response = response;
+        this.permanent = permanent;
+    }
+}
+exports.SmtpError = SmtpError;
+/** 单行解析：取第一行状态码；多行应答（`250-` 续行）合并成 `text`。 */
+function parseReply(raw) {
+    const lines = raw
+        .split(/\r\n|\n/)
+        .filter((line) => line.trim().length > 0);
+    let code = 0;
+    for (const line of lines) {
+        const match = REPLY_LINE_RE.exec(line);
+        if (!match)
+            continue;
+        code = Number(match[1]);
+        break;
+    }
+    return { code, lines, text: lines.map((line) => line.trim()).join(" ") };
+}
+function parseCapabilities(reply) {
+    var _a, _b;
+    let size = null;
+    const auth = [];
+    let starttls = false;
+    for (const line of reply.lines) {
+        const match = /^\d{3}[- ]?(.*)$/.exec(line.trim());
+        const body = ((_a = match === null || match === void 0 ? void 0 : match[1]) !== null && _a !== void 0 ? _a : "").trim();
+        if (!body)
+            continue;
+        const [keyword, ...rest] = body.split(/\s+/);
+        const upper = (keyword !== null && keyword !== void 0 ? keyword : "").toUpperCase();
+        if (upper === "SIZE") {
+            const value = Number.parseInt((_b = rest[0]) !== null && _b !== void 0 ? _b : "", 10);
+            size = Number.isFinite(value) && value > 0 ? value : null;
+            continue;
+        }
+        if (upper === "AUTH") {
+            for (const mechanism of rest) {
+                const name = mechanism.toUpperCase();
+                if (name && !auth.includes(name))
+                    auth.push(name);
+            }
+            continue;
+        }
+        if (upper === "STARTTLS")
+            starttls = true;
+    }
+    return { size, auth, starttls };
+}
+/**
+ * DATA 前的正文转义：统一 CRLF、行首 `.` 加倍、结尾补一个 CRLF。
+ * 终止用的单独一行 `.` 由会话层写，不在这里拼，避免正文里的 `.` 行混淆。
+ */
+function dotEncode(message) {
+    const normalized = message.replace(/\r\n?/g, "\n").replace(/\n+$/, "");
+    const lines = normalized
+        .split("\n")
+        .map((line) => (line.startsWith(".") ? `.${line}` : line));
+    return `${lines.join(CRLF)}${CRLF}`;
+}
+function withTimeout(promise, ms, label) {
+    if (!Number.isFinite(ms) || ms <= 0)
+        return promise;
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+            reject(new Error(`SMTP ${label} 超时（${ms}ms）`));
+        }, ms);
+        promise.then((value) => {
+            clearTimeout(timer);
+            resolve(value);
+        }, (error) => {
+            clearTimeout(timer);
+            reject(error);
+        });
+    });
+}
+function errorFromReply(stage, reply) {
+    const permanent = reply.code <= 0 || reply.code >= 500;
+    return new SmtpError(stage, reply.code || null, reply.text, permanent);
+}
+function uniqueRecipients(recipients) {
+    const seen = new Set();
+    const out = [];
+    for (const raw of recipients) {
+        const value = raw.trim();
+        if (!value)
+            continue;
+        const key = value.toLowerCase();
+        if (seen.has(key))
+            continue;
+        seen.add(key);
+        out.push(value);
+    }
+    return out;
+}
+class SmtpSession {
+    constructor(transport, config, onTrace) {
+        this.transport = transport;
+        this.config = config;
+        this.onTrace = onTrace;
+        this.capabilities = {
+            size: null,
+            auth: [],
+            starttls: false,
+        };
+        /** AUTH 之后连续的 base64 参数行也要打码。 */
+        this.maskCommands = 0;
+    }
+    clientName() {
+        var _a;
+        const name = this.config.clientName.trim();
+        if (name)
+            return name;
+        const domain = (_a = this.config.username.split("@")[1]) === null || _a === void 0 ? void 0 : _a.trim();
+        return domain || "localhost";
+    }
+    async readReply() {
+        var _a;
+        const raw = await withTimeout(this.transport.read(), this.config.timeoutMs, "读取应答");
+        const reply = parseReply(raw);
+        (_a = this.onTrace) === null || _a === void 0 ? void 0 : _a.call(this, `< ${reply.text}`);
+        return reply;
+    }
+    async writeLine(line) {
+        var _a;
+        const masked = this.maskCommands > 0 ? "****" : line;
+        (_a = this.onTrace) === null || _a === void 0 ? void 0 : _a.call(this, `> ${masked}`);
+        if (this.maskCommands > 0)
+            this.maskCommands--;
+        await this.transport.write(`${line}${CRLF}`);
+    }
+    /** 发一条命令并读应答；`expected` 为空表示调用方自己判断状态码。 */
+    async command(line, expected) {
+        await this.writeLine(line);
+        const reply = await this.readReply();
+        if (expected && expected.length > 0 && !expected.includes(reply.code)) {
+            throw errorFromReply(this.stageForCommand(line), reply);
+        }
+        return reply;
+    }
+    stageForCommand(line) {
+        var _a, _b;
+        const verb = (_b = (_a = line.split(/\s+/)[0]) === null || _a === void 0 ? void 0 : _a.toUpperCase()) !== null && _b !== void 0 ? _b : "";
+        if (verb === "EHLO" || verb === "HELO")
+            return "ehlo";
+        if (verb === "STARTTLS")
+            return "starttls";
+        if (verb === "AUTH")
+            return "auth";
+        if (verb === "MAIL")
+            return "mail";
+        if (verb === "RCPT")
+            return "rcpt";
+        if (verb === "DATA")
+            return "data";
+        if (verb === "QUIT")
+            return "quit";
+        return "ehlo";
+    }
+    async open() {
+        const greeting = await this.readReply();
+        // 220 = 就绪；25x 是老服务器的「暂时可以继续」，按就绪处理。
+        if (greeting.code !== 220 && !(greeting.code >= 220 && greeting.code < 300)) {
+            throw new SmtpError("greeting", greeting.code || null, greeting.text, greeting.code >= 500 && greeting.code < 600);
+        }
+        const ehlo = await this.command(`EHLO ${this.clientName()}`, null);
+        if (ehlo.code === 250) {
+            this.capabilities = parseCapabilities(ehlo);
+            if (this.config.security === "starttls") {
+                if (!this.capabilities.starttls) {
+                    throw new SmtpError("starttls", null, "服务器没有提供 STARTTLS，请改用 SSL（465）或换成支持 STARTTLS 的端口", true);
+                }
+                await this.command("STARTTLS", [220]);
+                await withTimeout(this.transport.startTls(), this.config.timeoutMs, "STARTTLS 握手");
+                const again = await this.command(`EHLO ${this.clientName()}`, [250]);
+                this.capabilities = parseCapabilities(again);
+            }
+            return;
+        }
+        // 老服务器可能只认 HELO：500/502/504 时降级，其它状态码照常报错。
+        if ([500, 502, 504].includes(ehlo.code)) {
+            await this.command(`HELO ${this.clientName()}`, [250]);
+            this.capabilities = { size: null, auth: [], starttls: false };
+            if (this.config.security === "starttls") {
+                throw new SmtpError("starttls", ehlo.code, "服务器不支持 EHLO/STARTTLS", true);
+            }
+            return;
+        }
+        throw errorFromReply("ehlo", ehlo);
+    }
+    async authenticate() {
+        const { username, password } = this.config;
+        if (!username.trim()) {
+            if (password.trim()) {
+                throw new SmtpError("auth", null, "配置了 SMTP 密码但没填用户名", true);
+            }
+            return;
+        }
+        const mechanisms = this.capabilities.auth;
+        const has = (name) => mechanisms.some((item) => item.toUpperCase() === name);
+        if (mechanisms.length === 0) {
+            throw new SmtpError("auth", null, "服务器没有提供 AUTH 机制，请检查端口/加密方式（常见：587 + STARTTLS 或 465 + SSL）", true);
+        }
+        if (has("PLAIN")) {
+            await this.authPlain(username, password);
+            return;
+        }
+        if (has("LOGIN")) {
+            await this.authLogin(username, password);
+            return;
+        }
+        throw new SmtpError("auth", null, `服务器只支持这些认证方式：${mechanisms.join("、")}（本插件支持 PLAIN / LOGIN）`, true);
+    }
+    async authPlain(username, password) {
+        const payload = (0, base64_1.base64OfUtf8)(`\u0000${username}\u0000${password}`);
+        this.maskCommands++;
+        const first = await this.command(`AUTH PLAIN ${payload}`, null);
+        if (first.code === 235)
+            return;
+        if (first.code === 334) {
+            this.maskCommands++;
+            await this.command(payload, [235]);
+            return;
+        }
+        // 有的服务器不接受 SASL-IR：退回「先 AUTH PLAIN，再发凭据」。
+        if ([500, 501, 503, 504].includes(first.code)) {
+            this.maskCommands++;
+            await this.command("AUTH PLAIN", [334]);
+            this.maskCommands++;
+            await this.command(payload, [235]);
+            return;
+        }
+        throw errorFromReply("auth", first);
+    }
+    async authLogin(username, password) {
+        await this.command("AUTH LOGIN", [334]);
+        this.maskCommands++;
+        await this.command((0, base64_1.base64OfUtf8)(username), [334]);
+        this.maskCommands++;
+        await this.command((0, base64_1.base64OfUtf8)(password), [235]);
+    }
+    async mailFrom(from, message) {
+        const size = this.capabilities.size;
+        const sizeArg = size ? ` SIZE=${(0, base64_1.utf8Encode)(message).length}` : "";
+        await this.command(`MAIL FROM:<${from}>${sizeArg}`, [250]);
+    }
+    async rcptTo(recipient) {
+        await this.command(`RCPT TO:<${recipient}>`, [250, 251]);
+    }
+    async data(message) {
+        var _a;
+        await this.command("DATA", [354]);
+        const encoded = dotEncode(message);
+        (_a = this.onTrace) === null || _a === void 0 ? void 0 : _a.call(this, `> <正文 ${encoded.length} 字符>`);
+        await withTimeout(this.transport.write(encoded), this.config.timeoutMs, "写入正文");
+        await this.transport.write(`.${CRLF}`);
+        const reply = await this.readReply();
+        if (reply.code !== 250)
+            throw errorFromReply("data", reply);
+        return reply;
+    }
+    async quit() {
+        try {
+            await this.command("QUIT", [221, 250]);
+        }
+        catch (_a) {
+            // QUIT 失败不影响「邮件已被接受」的结论。
+        }
+    }
+    capabilitiesSnapshot() {
+        return this.capabilities;
+    }
+}
+/** 发一封邮件。传输层由调用方创建，这里负责关闭。 */
+async function sendMail(transport, options) {
+    const recipients = uniqueRecipients(options.envelope.recipients);
+    if (recipients.length === 0) {
+        await transport.close();
+        throw new SmtpError("rcpt", null, "没有收件人", true);
+    }
+    const session = new SmtpSession(transport, options.config, options.onTrace);
+    try {
+        await session.open();
+        await session.authenticate();
+        await session.mailFrom(options.envelope.from, options.message);
+        for (const recipient of recipients)
+            await session.rcptTo(recipient);
+        const reply = await session.data(options.message);
+        await session.quit();
+        return { reply, recipients };
+    }
+    finally {
+        await transport.close();
+    }
+}
+/** 只测连通性：连接 → EHLO → STARTTLS → AUTH → QUIT，不投递。 */
+async function testSmtpConnection(transport, config, onTrace) {
+    const session = new SmtpSession(transport, config, onTrace);
+    try {
+        await session.open();
+        await session.authenticate();
+        await session.quit();
+        const capabilities = session.capabilitiesSnapshot();
+        return { capabilities, authMechanisms: capabilities.auth };
+    }
+    finally {
+        await transport.close();
+    }
+}
+/** 中文阶段名，用于 Notice / 自检 / 发送日志。 */
+function smtpStageLabel(stage) {
+    switch (stage) {
+        case "greeting":
+            return "连接握手";
+        case "ehlo":
+            return "EHLO";
+        case "starttls":
+            return "STARTTLS";
+        case "auth":
+            return "登录认证";
+        case "mail":
+            return "发件人";
+        case "rcpt":
+            return "收件人";
+        case "data":
+            return "正文投递";
+        case "quit":
+            return "断开";
+        default:
+            return stage;
+    }
+}
+/** 把任意异常整理成「是否值得重试 + 一句人话」。 */
+function describeSmtpFailure(error) {
+    if (error instanceof SmtpError) {
+        return {
+            stage: error.stage,
+            code: error.code,
+            message: `${smtpStageLabel(error.stage)}失败：${error.response}`,
+            permanent: error.permanent,
+        };
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    return { stage: "network", code: null, message, permanent: false };
 }
 
 };
@@ -8410,9 +10191,63 @@ class EmailListView extends obsidian_1.ItemView {
                 .addEventListener("click", () => this.setCustomerFilter(null));
         }
         this.renderRunBanner(container);
+        this.renderSendBanner(container);
         this.countEl = container.createDiv({ cls: "eo-muted eo-list-count" });
         this.tableContainer = container.createDiv({ cls: "eo-table-wrap" });
         this.renderBody();
+    }
+    renderSendBanner(container) {
+        const status = this.plugin.getSendStatus();
+        if (status.pending === 0 && status.unsendable === 0)
+            return;
+        const banner = container.createDiv({ cls: "eo-send-banner" });
+        const parts = [`待发送 ${status.pending} 封`];
+        if (status.nextAt) {
+            parts.push(`下一封到期：${status.nextAt.toLocaleString()}`);
+        }
+        if (status.unsendable > 0) {
+            parts.push(`${status.unsendable} 封缺可换算的发送时间，不会自动发`);
+        }
+        banner.createSpan({ text: parts.join(" · ") });
+        const due = banner.createEl("button", { text: "发送到期邮件" });
+        due.setAttr("title", "把已验收且时间已到的邮件发出去（不受自动发送开关限制）");
+        due.addEventListener("click", () => {
+            due.disabled = true;
+            void this.plugin
+                .sendDueEmails()
+                .catch((error) => new obsidian_1.Notice(`发送失败：${error instanceof Error ? error.message : String(error)}`))
+                .finally(() => {
+                due.disabled = false;
+            });
+        });
+    }
+    /** 行内发送：先确认收件人/抄送/附件情况，再走真实发送路径。 */
+    async sendRow(row) {
+        var _a, _b;
+        const record = row.record;
+        const cc = ((_a = record.extraMeta["cc"]) !== null && _a !== void 0 ? _a : "").trim();
+        const attachments = ((_b = record.extraMeta["attachments"]) !== null && _b !== void 0 ? _b : "").trim();
+        const confirmed = await (0, confirm_1.confirm)(this.app, {
+            title: "发送开发邮件",
+            confirmText: "立即发送",
+            build: (el) => {
+                el.createEl("p", { text: `收件人：${record.email}` });
+                el.createEl("p", { text: `主题：${record.subject}` });
+                if (cc)
+                    el.createEl("p", { text: `抄送：${cc}` });
+                if (attachments) {
+                    el.createEl("p", { text: `附件：${attachments}` });
+                }
+                el.createEl("p", {
+                    cls: "eo-muted",
+                    text: "发送成功后会把邮件标记为已发送，并更新客户「最近联系时间」。",
+                });
+            },
+        });
+        if (!confirmed)
+            return;
+        await this.plugin.sendEmail(row);
+        await this.refresh();
     }
     renderRunBanner(container) {
         const run = this.plugin.getLastRunStatus();
@@ -8434,7 +10269,7 @@ class EmailListView extends obsidian_1.ItemView {
         button.addEventListener("click", () => this.plugin.openWorkbench());
     }
     renderBody() {
-        var _a, _b, _c;
+        var _a, _b, _c, _d;
         this.preview.hide();
         (_a = this.tableResizer) === null || _a === void 0 ? void 0 : _a.destroy();
         this.tableResizer = null;
@@ -8584,6 +10419,39 @@ class EmailListView extends obsidian_1.ItemView {
                 cls: `eo-status eo-status-${row.record.status.toLowerCase()}`,
                 text: STATUS_LABELS[row.record.status],
             });
+            // 发送状态：已发送显示时间；可发的给行内发送按钮。
+            const sendCell = tr.createEl("td", { cls: "eo-send-cell" });
+            sendCell.addEventListener("click", (event) => event.stopPropagation());
+            if (row.record.sent) {
+                const sentAt = (0, ai_file_1.formatEmailTime)((_d = row.record.sentAt) !== null && _d !== void 0 ? _d : row.record.updatedAt);
+                const badge = sendCell.createSpan({
+                    cls: "eo-send-sent",
+                    text: sentAt ? `已发 ${sentAt}` : "已发送",
+                });
+                if (row.record.sentAt) {
+                    badge.setAttr("title", `发送时间：${row.record.sentAt}`);
+                }
+            }
+            else if (this.plugin.isEmailSendable(row)) {
+                const failure = this.plugin.getSendFailure(row.key);
+                const due = this.plugin.isEmailDue(row);
+                const button = sendCell.createEl("button", {
+                    text: failure ? "重试" : due ? "发送" : "提前发送",
+                    cls: failure ? "eo-send-button is-error" : "eo-send-button",
+                });
+                button.setAttr("title", failure
+                    ? `上次发送失败：${failure}`
+                    : due
+                        ? "立即发送这封邮件"
+                        : "建议发送时间还没到，仍可手动先发");
+                button.addEventListener("click", () => void this.sendRow(row));
+            }
+            else {
+                sendCell.createSpan({
+                    cls: "eo-muted",
+                    text: row.record.status === "Accepted" ? "不可发" : "—",
+                });
+            }
             const updatedAt = (0, ai_file_1.emailUpdatedAt)(row.record);
             const updatedCell = tr.createEl("td", {
                 cls: "eo-updated-cell",
@@ -9029,6 +10897,495 @@ class KnowledgeLoader {
 exports.KnowledgeLoader = KnowledgeLoader;
 
 };
+__modules["src/obsidian/mail-sender.ts"] = function(module, exports, require) {
+"use strict";
+/**
+ * 发送编排：把一封邮件从「文件里的记录」变成「SMTP 服务器真的收下了」。
+ *
+ * 几条硬性规则：
+ * - 发送前重新读文件，不复用列表快照，避免发出已被改状态/已发过的邮件；
+ * - 同一封邮件不会并发发送（`sending` 集合）；
+ * - 只有服务器返回 250 才写回 `sent: true` + 勾选提醒 + 最近联系时间；
+ * - 任何失败都不改文件，只写 `.state/send-log.jsonl` 并按退避重试；
+ * - 5xx / 配置错误判为永久失败，不再自动重试（手动发送仍可试）。
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.MailSender = void 0;
+const ai_file_1 = require("src/core/ai-file.ts");
+const contact_log_1 = require("src/core/contact-log.ts");
+const filenames_1 = require("src/core/filenames.ts");
+const mail_compose_1 = require("src/core/mail-compose.ts");
+const markdown_html_1 = require("src/core/markdown-html.ts");
+const mime_1 = require("src/core/mime.ts");
+const mime_types_1 = require("src/core/mime-types.ts");
+const reminder_1 = require("src/core/reminder.ts");
+const send_log_1 = require("src/core/send-log.ts");
+const smtp_1 = require("src/core/smtp.ts");
+const settings_1 = require("src/obsidian/settings.ts");
+const smtp_transport_1 = require("src/obsidian/smtp-transport.ts");
+/** 失败后的重试节奏：1 分钟 → 5 分钟 → 15 分钟 → 60 分钟，之后停手。 */
+const RETRY_DELAYS_MS = [60000, 300000, 900000, 3600000];
+function baseNameOf(path) {
+    var _a;
+    return (_a = path.split("/").pop()) !== null && _a !== void 0 ? _a : path;
+}
+class MailSender {
+    constructor(host) {
+        this.host = host;
+        this.sending = new Set();
+        this.failures = new Map();
+    }
+    sendingKeys() {
+        return new Set(this.sending);
+    }
+    /** 正在发送 / 退避中 / 永久失败的邮件键；调度与手动发送都靠它去重。 */
+    blockedKeys(now = new Date()) {
+        const blocked = new Set(this.sending);
+        for (const [key, state] of this.failures) {
+            if (state.permanent || state.nextAt > now.getTime())
+                blocked.add(key);
+        }
+        return blocked;
+    }
+    failureMessage(key) {
+        var _a, _b;
+        return (_b = (_a = this.failures.get(key)) === null || _a === void 0 ? void 0 : _a.message) !== null && _b !== void 0 ? _b : null;
+    }
+    /** 改设置后清掉退避状态，让用户改完能立刻重试。 */
+    resetFailures() {
+        this.failures.clear();
+    }
+    registerFailure(key, permanent, message) {
+        var _a;
+        const previous = this.failures.get(key);
+        const count = ((_a = previous === null || previous === void 0 ? void 0 : previous.count) !== null && _a !== void 0 ? _a : 0) + 1;
+        const delay = RETRY_DELAYS_MS[count - 1];
+        const stop = permanent || delay === undefined;
+        this.failures.set(key, {
+            count,
+            nextAt: stop ? Number.POSITIVE_INFINITY : Date.now() + delay,
+            permanent: stop,
+            message,
+        });
+    }
+    clearFailure(key) {
+        this.failures.delete(key);
+    }
+    smtpConfig(settings = this.host.getSettings()) {
+        var _a, _b;
+        const fromEmail = settings.smtpFromEmail.trim();
+        const domain = (_b = (_a = fromEmail.split("@")[1]) === null || _a === void 0 ? void 0 : _a.trim()) !== null && _b !== void 0 ? _b : "";
+        return {
+            host: settings.smtpHost.trim(),
+            port: settings.smtpPort,
+            security: settings.smtpSecurity,
+            username: settings.smtpUsername.trim(),
+            password: settings.smtpPassword,
+            timeoutMs: settings.smtpTimeoutMs,
+            clientName: domain,
+        };
+    }
+    composeDefaults(settings) {
+        return {
+            cc: settings.defaultCc,
+            bcc: settings.defaultBcc,
+            attachmentsDir: settings.attachmentsDir,
+            defaultAttachments: settings.defaultAttachments,
+            maxAttachments: settings.maxAttachments,
+            maxAttachmentMb: settings.maxAttachmentMb,
+            fromEmail: settings.smtpFromEmail.trim(),
+        };
+    }
+    defaultAttachmentFiles(settings) {
+        const dir = settings.attachmentsDir.trim();
+        if (!dir)
+            return [];
+        return this.host.adapter.listFiles(dir).map((file) => file.path);
+    }
+    async readBytes(path) {
+        const buffer = await this.host.adapter.readBinary(path);
+        return new Uint8Array(buffer);
+    }
+    /** 检查配置，缺项时返回一句可以直接展示的原因。 */
+    configProblem(settings) {
+        const problems = (0, settings_1.getSmtpProblems)(settings);
+        if (problems.length === 0)
+            return null;
+        return `SMTP 尚未配置完整：${problems.map((item) => item.label).join("、")}`;
+    }
+    /**
+     * 发送一封邮件。`scheduled` 用于到点自动发送，`manual` 用于列表/弹窗手动发送，
+     * 两者走同一条路径，唯一区别是日志里的来源标记。
+     */
+    async send(row, trigger = "manual") {
+        const settings = this.host.getSettings();
+        const key = row.key;
+        const emailId = row.record.id;
+        if (this.sending.has(key)) {
+            return { ok: false, reason: "这封邮件正在发送中", permanent: false };
+        }
+        const configProblem = this.configProblem(settings);
+        if (configProblem) {
+            return { ok: false, reason: configProblem, permanent: true };
+        }
+        this.sending.add(key);
+        const startedAt = Date.now();
+        try {
+            // 1. 以文件为准重新解析，别信列表快照。
+            const content = await this.host.adapter.read(row.filePath);
+            const parsed = (0, ai_file_1.parseCustomerAIFile)(content);
+            const record = parsed.file.emails.find((item) => item.id === emailId);
+            if (!record) {
+                return await this.fail(row, trigger, "compose", startedAt, {
+                    reason: `AI 文件里找不到邮件 ${emailId}`,
+                    permanent: true,
+                });
+            }
+            if (record.sent) {
+                this.clearFailure(key);
+                return { ok: true, reason: null, permanent: false, skipped: true };
+            }
+            if (record.status !== "Accepted") {
+                return await this.fail(row, trigger, "compose", startedAt, {
+                    reason: `邮件状态是 ${record.status}，只有已验收的邮件才能发送`,
+                    permanent: true,
+                });
+            }
+            // 2. 组装内容（附件/抄送/正文图片都在这里校验）。
+            const draft = (0, mail_compose_1.composeMail)({
+                record,
+                defaults: this.composeDefaults(settings),
+                dirFiles: this.defaultAttachmentFiles(settings),
+                resolveImagePath: (target) => this.host.adapter.resolveLinkPath(target, row.filePath),
+                statFile: (path) => this.host.adapter.fileSize(path),
+            });
+            if (!draft.ok) {
+                return await this.fail(row, trigger, "compose", startedAt, {
+                    reason: draft.reason,
+                    permanent: true,
+                });
+            }
+            for (const warning of draft.warnings) {
+                console.warn("[email-outreach] 发送提醒", warning);
+            }
+            const attachments = [];
+            for (const path of draft.attachments) {
+                attachments.push({
+                    name: baseNameOf(path),
+                    mimeType: (0, mime_types_1.mimeTypeForPath)(path),
+                    bytes: await this.readBytes(path),
+                });
+            }
+            for (const image of draft.inlineImages) {
+                attachments.push({
+                    name: image.name,
+                    mimeType: (0, mime_types_1.mimeTypeForPath)(image.path),
+                    bytes: await this.readBytes(image.path),
+                    cid: image.cid,
+                });
+            }
+            const config = this.smtpConfig(settings);
+            const fromEmail = settings.smtpFromEmail.trim();
+            const message = (0, mime_1.buildMimeMessage)({
+                from: {
+                    name: settings.smtpFromName.trim() || settings.smtpUsername.trim(),
+                    email: fromEmail,
+                },
+                to: draft.to,
+                cc: draft.cc,
+                bcc: draft.bcc,
+                replyTo: settings.smtpReplyTo.trim() || null,
+                subject: draft.subject,
+                text: draft.textBody,
+                html: draft.htmlBody,
+                attachments,
+                date: new Date(),
+            });
+            const transport = await (0, smtp_transport_1.createSmtpTransport)(config);
+            const result = await (0, smtp_1.sendMail)(transport, {
+                config,
+                envelope: {
+                    from: fromEmail,
+                    recipients: (0, mail_compose_1.envelopeRecipients)(draft),
+                },
+                message,
+            });
+            const at = new Date();
+            await this.markSent(row.filePath, record, at, parsed.file.customerLink);
+            this.clearFailure(key);
+            await this.appendLog({
+                at: (0, filenames_1.isoNow)(at),
+                trigger,
+                filePath: row.filePath,
+                emailId,
+                to: draft.to,
+                ccCount: draft.cc.length,
+                bccCount: draft.bcc.length,
+                attachmentCount: draft.attachments.length + draft.inlineImages.length,
+                ok: true,
+                stage: null,
+                reply: result.reply.text,
+                durationMs: Date.now() - startedAt,
+                error: null,
+            });
+            this.host.onFinished(row.filePath);
+            return { ok: true, reason: null, permanent: false };
+        }
+        catch (error) {
+            const failure = (0, smtp_1.describeSmtpFailure)(error);
+            console.error("[email-outreach] 发送邮件失败", row.filePath, error);
+            return await this.fail(row, trigger, failure.stage, startedAt, {
+                reason: failure.message,
+                permanent: failure.permanent,
+            });
+        }
+        finally {
+            this.sending.delete(key);
+        }
+    }
+    async fail(row, trigger, stage, startedAt, detail) {
+        this.registerFailure(row.key, detail.permanent, detail.reason);
+        await this.appendLog({
+            at: (0, filenames_1.isoNow)(),
+            trigger,
+            filePath: row.filePath,
+            emailId: row.record.id,
+            to: [row.record.email],
+            ccCount: 0,
+            bccCount: 0,
+            attachmentCount: 0,
+            ok: false,
+            stage,
+            reply: null,
+            durationMs: Date.now() - startedAt,
+            error: detail.reason,
+        });
+        return { ok: false, reason: detail.reason, permanent: detail.permanent };
+    }
+    /**
+     * 写回：邮件记录 `sent/sent_at` + 提醒勾选与 sent 标记一次写盘，
+     * 再更新客户 `最近联系时间`。后者失败只提示，不回退已发送状态。
+     */
+    async markSent(filePath, record, at, customerLink) {
+        // 重新读一次文件：发送期间用户可能刚保存了新版本，别用旧快照覆盖。
+        const latestContent = await this.host.adapter.read(filePath);
+        const latest = (0, ai_file_1.parseCustomerAIFile)(latestContent).file.emails.find((item) => item.id === record.id);
+        if (!latest) {
+            this.host.notify(`邮件已发出，但文件里已找不到邮件 ${record.id}，未写回发送状态`, 9000);
+            return;
+        }
+        if (!latest.sent) {
+            await this.host.emailStore.saveRecord(filePath, (0, ai_file_1.setEmailSent)(latest, at), (content) => (0, reminder_1.markEmailReminderSentInContent)(content, latest.id));
+        }
+        const customerPath = await this.host.resolveCustomerPath(filePath, customerLink);
+        if (!customerPath) {
+            this.host.notify(`邮件已发出，但找不到客户文件，未更新最近联系时间（邮件 ${record.id}）`, 9000);
+            return;
+        }
+        try {
+            await this.host.adapter.updateFrontmatter(customerPath, (frontmatter) => {
+                frontmatter[contact_log_1.CONTACT_LOG_LAST_CONTACT_KEY] = (0, contact_log_1.formatContactLogDate)(at);
+            });
+        }
+        catch (error) {
+            console.error("[email-outreach] 发送后更新最近联系时间失败", error);
+            this.host.notify(`邮件已发出，但写客户「最近联系时间」失败：${error instanceof Error ? error.message : String(error)}`, 9000);
+        }
+    }
+    // ------------------------------------------------------------------ 日志
+    sendLogPath() {
+        const dir = this.host.getSettings().outputDir.trim();
+        if (!dir)
+            return null;
+        return (0, filenames_1.joinPath)(dir, send_log_1.SEND_LOG_STATE_DIR, send_log_1.SEND_LOG_FILE_NAME);
+    }
+    async appendLog(entry) {
+        var _a;
+        const path = this.sendLogPath();
+        if (!path)
+            return;
+        try {
+            const existing = (_a = (await this.host.adapter.readStateFile(path))) !== null && _a !== void 0 ? _a : "";
+            const next = (0, send_log_1.trimSendLog)(existing + (0, send_log_1.serializeSendLogEntry)(entry));
+            await this.host.adapter.writeStateFile(path, next);
+        }
+        catch (error) {
+            console.error("[email-outreach] 写发送日志失败", error);
+        }
+    }
+    async loadLog() {
+        var _a;
+        const path = this.sendLogPath();
+        if (!path)
+            return [];
+        try {
+            const raw = (_a = (await this.host.adapter.readStateFile(path))) !== null && _a !== void 0 ? _a : "";
+            return (0, send_log_1.parseSendLog)(raw).reverse();
+        }
+        catch (error) {
+            console.error("[email-outreach] 读发送日志失败", error);
+            return [];
+        }
+    }
+    async lastFailure(filePath, emailId) {
+        var _a;
+        const path = this.sendLogPath();
+        if (!path)
+            return null;
+        try {
+            const raw = (_a = (await this.host.adapter.readStateFile(path))) !== null && _a !== void 0 ? _a : "";
+            return (0, send_log_1.latestFailureFor)(raw, filePath, emailId);
+        }
+        catch (_b) {
+            return null;
+        }
+    }
+    // ------------------------------------------------------------------ 测试
+    /** 设置页「测试连接」：连上 → EHLO → STARTTLS → AUTH → QUIT。 */
+    async testConnection() {
+        const settings = this.host.getSettings();
+        if (!settings.smtpHost.trim()) {
+            return { ok: false, message: "请先填写 SMTP 服务器地址" };
+        }
+        const config = this.smtpConfig(settings);
+        try {
+            const transport = await (0, smtp_transport_1.createSmtpTransport)(config);
+            const result = await (0, smtp_1.testSmtpConnection)(transport, config);
+            const security = config.security === "tls"
+                ? "SSL"
+                : config.security === "starttls"
+                    ? "STARTTLS"
+                    : "明文";
+            const size = result.capabilities.size
+                ? `，服务器上限 ${(result.capabilities.size / 1024 / 1024).toFixed(1)} MB`
+                : "";
+            return {
+                ok: true,
+                message: `连接成功（${security}${config.username ? "，已认证" : "，未认证"}${size}）`,
+            };
+        }
+        catch (error) {
+            const failure = (0, smtp_1.describeSmtpFailure)(error);
+            return { ok: false, message: failure.message };
+        }
+    }
+    /** 设置页「发送测试邮件」：走真实发送路径（含默认附件与内嵌图）。 */
+    async sendTestEmail() {
+        const settings = this.host.getSettings();
+        const configProblem = this.configProblem(settings);
+        if (configProblem)
+            return { ok: false, reason: configProblem, permanent: true };
+        const fromEmail = settings.smtpFromEmail.trim();
+        const startedAt = Date.now();
+        const body = [
+            "This is a test email from the Obsidian plugin **Email Outreach**.",
+            "",
+            `Sent at ${(0, filenames_1.isoNow)()}.`,
+            "",
+            "- Markdown bold / list rendering check",
+            `- Reply-To: ${settings.smtpReplyTo.trim() || "(none)"}`,
+        ].join("\n");
+        const record = (0, ai_file_1.createEmailRecord)({
+            contactRaw: "Test",
+            email: fromEmail,
+            language: "en",
+            languageLabel: "英语",
+            summaryZh: "SMTP 测试邮件",
+            subject: `Email Outreach 测试邮件 · ${(0, filenames_1.isoNow)()}`,
+            body,
+            suggestedTime: null,
+            timezone: null,
+            timeReason: null,
+        });
+        try {
+            const draft = (0, mail_compose_1.composeMail)({
+                record,
+                defaults: this.composeDefaults(settings),
+                dirFiles: this.defaultAttachmentFiles(settings),
+                resolveImagePath: (target) => this.host.adapter.resolveLinkPath(target, ""),
+                statFile: (path) => this.host.adapter.fileSize(path),
+            });
+            if (!draft.ok)
+                return { ok: false, reason: draft.reason, permanent: true };
+            const attachments = [];
+            for (const path of draft.attachments) {
+                attachments.push({
+                    name: baseNameOf(path),
+                    mimeType: (0, mime_types_1.mimeTypeForPath)(path),
+                    bytes: await this.readBytes(path),
+                });
+            }
+            for (const image of draft.inlineImages) {
+                attachments.push({
+                    name: image.name,
+                    mimeType: (0, mime_types_1.mimeTypeForPath)(image.path),
+                    bytes: await this.readBytes(image.path),
+                    cid: image.cid,
+                });
+            }
+            const config = this.smtpConfig(settings);
+            const message = (0, mime_1.buildMimeMessage)({
+                from: {
+                    name: settings.smtpFromName.trim() || settings.smtpUsername.trim(),
+                    email: fromEmail,
+                },
+                to: [fromEmail],
+                cc: draft.cc,
+                bcc: draft.bcc,
+                replyTo: settings.smtpReplyTo.trim() || null,
+                subject: draft.subject,
+                text: draft.textBody,
+                html: (0, markdown_html_1.markdownToEmailHtml)(body),
+                attachments,
+                date: new Date(),
+            });
+            const transport = await (0, smtp_transport_1.createSmtpTransport)(config);
+            const result = await (0, smtp_1.sendMail)(transport, {
+                config,
+                envelope: { from: fromEmail, recipients: [fromEmail] },
+                message,
+            });
+            await this.appendLog({
+                at: (0, filenames_1.isoNow)(),
+                trigger: "test",
+                filePath: "",
+                emailId: "",
+                to: [fromEmail],
+                ccCount: draft.cc.length,
+                bccCount: draft.bcc.length,
+                attachmentCount: draft.attachments.length + draft.inlineImages.length,
+                ok: true,
+                stage: null,
+                reply: result.reply.text,
+                durationMs: Date.now() - startedAt,
+                error: null,
+            });
+            return { ok: true, reason: null, permanent: false };
+        }
+        catch (error) {
+            const failure = (0, smtp_1.describeSmtpFailure)(error);
+            await this.appendLog({
+                at: (0, filenames_1.isoNow)(),
+                trigger: "test",
+                filePath: "",
+                emailId: "",
+                to: [fromEmail],
+                ccCount: 0,
+                bccCount: 0,
+                attachmentCount: 0,
+                ok: false,
+                stage: failure.stage,
+                reply: null,
+                durationMs: Date.now() - startedAt,
+                error: failure.message,
+            });
+            return { ok: false, reason: failure.message, permanent: failure.permanent };
+        }
+    }
+}
+exports.MailSender = MailSender;
+
+};
 __modules["src/obsidian/modals/base-starter.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -9447,6 +11804,9 @@ class EmailDetailModal extends obsidian_1.Modal {
         this.subjectInput = null;
         this.bodyInput = null;
         this.commentInput = null;
+        this.ccInput = null;
+        this.bccInput = null;
+        this.attachmentsInput = null;
         this.actionButton = null;
         this.dirtyEl = null;
         this.progressEl = null;
@@ -9577,11 +11937,14 @@ class EmailDetailModal extends obsidian_1.Modal {
     }
     // ----------------------------------------------------------------- render
     render() {
-        var _a, _b, _c, _d, _e, _f, _g;
+        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p;
         const { contentEl } = this;
         this.subjectInput = null;
         this.bodyInput = null;
         this.commentInput = null;
+        this.ccInput = null;
+        this.bccInput = null;
+        this.attachmentsInput = null;
         this.actionButton = null;
         this.dirtyEl = null;
         this.progressEl = null;
@@ -9621,6 +11984,19 @@ class EmailDetailModal extends obsidian_1.Modal {
         }
         addMeta("时间理由", (_b = record.timeReason) !== null && _b !== void 0 ? _b : "");
         addMeta("中文摘要", record.summaryZh);
+        // 抄送 / 密送 / 附件：值来自邮件块元数据，下面可以改。
+        addMeta("抄送", (_c = record.extraMeta["cc"]) !== null && _c !== void 0 ? _c : "");
+        addMeta("密送", (_d = record.extraMeta["bcc"]) !== null && _d !== void 0 ? _d : "");
+        addMeta("附件", (_e = record.extraMeta["attachments"]) !== null && _e !== void 0 ? _e : "");
+        if (record.sent) {
+            addMeta("发送状态", `已发送 ${(_f = record.sentAt) !== null && _f !== void 0 ? _f : ""}`);
+        }
+        else if (record.status === "Accepted") {
+            addMeta("发送状态", "待发送");
+        }
+        const sendFailure = this.host.getSendFailure(this.row.key);
+        if (sendFailure)
+            addMeta("上次发送失败", sendFailure);
         // 只有一个「更新时间」：首次生成时是创建时间，之后每次改动都会刷新。
         addMeta("更新时间", (0, ai_file_1.emailUpdatedAt)(record));
         const subjectGroup = contentEl.createDiv({ cls: "eo-detail-field" });
@@ -9636,6 +12012,48 @@ class EmailDetailModal extends obsidian_1.Modal {
         });
         this.bodyInput.value = record.body;
         this.bodyInput.rows = 14;
+        // 抄送 / 密送 / 附件：直接写在邮件块元数据里，发送时读取。
+        const metaGroup = contentEl.createDiv({ cls: "eo-detail-field" });
+        metaGroup.createEl("label", {
+            text: "抄送 / 密送 / 附件（逗号分隔，可留空；附件写 vault 内路径）",
+        });
+        const metaRow = metaGroup.createDiv({ cls: "eo-detail-meta-inputs" });
+        this.ccInput = metaRow.createEl("input", {
+            type: "text",
+            attr: { placeholder: "抄送 cc@example.com" },
+        });
+        this.ccInput.value = (_g = record.extraMeta["cc"]) !== null && _g !== void 0 ? _g : "";
+        this.bccInput = metaRow.createEl("input", {
+            type: "text",
+            attr: { placeholder: "密送 bcc@example.com" },
+        });
+        this.bccInput.value = (_h = record.extraMeta["bcc"]) !== null && _h !== void 0 ? _h : "";
+        this.attachmentsInput = metaRow.createEl("input", {
+            type: "text",
+            attr: { placeholder: "附件/产品目录.pdf, 附件/报价单.xlsx" },
+        });
+        this.attachmentsInput.value = (_j = record.extraMeta["attachments"]) !== null && _j !== void 0 ? _j : "";
+        const saveMetaButton = metaRow.createEl("button", { text: "保存" });
+        saveMetaButton.addEventListener("click", () => {
+            void (async () => {
+                var _a, _b, _c, _d, _e, _f;
+                try {
+                    await this.host.saveEmailMeta(this.row, {
+                        cc: (_b = (_a = this.ccInput) === null || _a === void 0 ? void 0 : _a.value) !== null && _b !== void 0 ? _b : "",
+                        bcc: (_d = (_c = this.bccInput) === null || _c === void 0 ? void 0 : _c.value) !== null && _d !== void 0 ? _d : "",
+                        attachments: (_f = (_e = this.attachmentsInput) === null || _e === void 0 ? void 0 : _e.value) !== null && _f !== void 0 ? _f : "",
+                    });
+                    await this.afterAction();
+                }
+                catch (error) {
+                    new obsidian_1.Notice(error instanceof Error ? error.message : String(error));
+                }
+            })();
+        });
+        metaGroup.createDiv({
+            cls: "eo-muted",
+            text: "正文支持 Markdown（**粗**、*斜*、列表、链接）；发送时自动转 HTML，图片用 ![[图片路径]] 会作为内嵌图。",
+        });
         this.dirtyEl = contentEl.createDiv({
             cls: "eo-warning-box eo-detail-dirty",
         });
@@ -9705,6 +12123,9 @@ class EmailDetailModal extends obsidian_1.Modal {
             await this.host.saveRuleFromEmail(this.row, comment);
             await this.afterAction();
         });
+        if (record.status === "Accepted") {
+            addButton(record.sent ? "已发送" : "立即发送", async () => this.sendNow(), "mod-cta", record.sent || !this.host.isEmailSendable(this.row));
+        }
         addButton("打开 AI 文件", () => {
             this.host.openFile(this.row.filePath);
         });
@@ -9715,10 +12136,10 @@ class EmailDetailModal extends obsidian_1.Modal {
             analysis.createEl("h3", { text: "客户分析" });
             const list = analysis.createEl("ul");
             list.createEl("li", {
-                text: `客户类型：${(_c = aiFile.analysis.customerType) !== null && _c !== void 0 ? _c : "未知"}`,
+                text: `客户类型：${(_k = aiFile.analysis.customerType) !== null && _k !== void 0 ? _k : "未知"}`,
             });
             list.createEl("li", {
-                text: `Fit ${(_d = aiFile.analysis.fit) !== null && _d !== void 0 ? _d : "—"} · Intent ${(_e = aiFile.analysis.intent) !== null && _e !== void 0 ? _e : "—"} · Potential ${(_f = aiFile.analysis.potential) !== null && _f !== void 0 ? _f : "—"} · Risk ${(_g = aiFile.analysis.risk) !== null && _g !== void 0 ? _g : "—"}`,
+                text: `Fit ${(_l = aiFile.analysis.fit) !== null && _l !== void 0 ? _l : "—"} · Intent ${(_m = aiFile.analysis.intent) !== null && _m !== void 0 ? _m : "—"} · Potential ${(_o = aiFile.analysis.potential) !== null && _o !== void 0 ? _o : "—"} · Risk ${(_p = aiFile.analysis.risk) !== null && _p !== void 0 ? _p : "—"}`,
             });
             for (const note of aiFile.analysis.riskNotes) {
                 list.createEl("li", { text: `风险：${note}` });
@@ -9737,6 +12158,72 @@ class EmailDetailModal extends obsidian_1.Modal {
         footer
             .createEl("button", { text: "关闭" })
             .addEventListener("click", () => this.close());
+    }
+    /** 立即发送：先确认收件人/抄送/附件，再走真实发送路径。 */
+    async sendNow() {
+        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r, _s, _t, _u, _v;
+        if (this.busy)
+            return;
+        // 先落盘弹窗里的抄送/密送/附件，否则确认框显示的内容与实际发出的不一致。
+        const current = this.row.record;
+        const editedCc = (_c = (_b = (_a = this.ccInput) === null || _a === void 0 ? void 0 : _a.value) !== null && _b !== void 0 ? _b : current.extraMeta["cc"]) !== null && _c !== void 0 ? _c : "";
+        const editedBcc = (_f = (_e = (_d = this.bccInput) === null || _d === void 0 ? void 0 : _d.value) !== null && _e !== void 0 ? _e : current.extraMeta["bcc"]) !== null && _f !== void 0 ? _f : "";
+        const editedAttachments = (_j = (_h = (_g = this.attachmentsInput) === null || _g === void 0 ? void 0 : _g.value) !== null && _h !== void 0 ? _h : current.extraMeta["attachments"]) !== null && _j !== void 0 ? _j : "";
+        if (editedCc !== ((_k = current.extraMeta["cc"]) !== null && _k !== void 0 ? _k : "") ||
+            editedBcc !== ((_l = current.extraMeta["bcc"]) !== null && _l !== void 0 ? _l : "") ||
+            editedAttachments !== ((_m = current.extraMeta["attachments"]) !== null && _m !== void 0 ? _m : "")) {
+            await this.host.saveEmailMeta(this.row, {
+                cc: editedCc,
+                bcc: editedBcc,
+                attachments: editedAttachments,
+            });
+            const refreshed = this.host.getRow(this.row.key);
+            if (refreshed)
+                this.row = refreshed;
+        }
+        const record = this.row.record;
+        const cc = ((_q = (_p = (_o = this.ccInput) === null || _o === void 0 ? void 0 : _o.value) !== null && _p !== void 0 ? _p : record.extraMeta["cc"]) !== null && _q !== void 0 ? _q : "").trim();
+        const attachments = ((_t = (_s = (_r = this.attachmentsInput) === null || _r === void 0 ? void 0 : _r.value) !== null && _s !== void 0 ? _s : record.extraMeta["attachments"]) !== null && _t !== void 0 ? _t : "").trim();
+        const confirmed = await (0, confirm_1.confirm)(this.app, {
+            title: "发送开发邮件",
+            confirmText: "立即发送",
+            build: (el) => {
+                el.createEl("p", { text: `收件人：${record.email}` });
+                el.createEl("p", { text: `主题：${record.subject}` });
+                if (cc)
+                    el.createEl("p", { text: `抄送：${cc}` });
+                if (attachments)
+                    el.createEl("p", { text: `附件：${attachments}` });
+                el.createEl("p", {
+                    cls: "eo-muted",
+                    text: "发送成功后会把邮件标记为已发送，并更新客户「最近联系时间」。",
+                });
+            },
+        });
+        if (!confirmed)
+            return;
+        this.setBusy(true);
+        this.showProgress("正在发送邮件…", record.email);
+        this.startElapsedTimer();
+        try {
+            const outcome = await this.host.sendEmail(this.row);
+            this.stopElapsedTimer();
+            if (!outcome.ok) {
+                this.showProgressError((_u = outcome.reason) !== null && _u !== void 0 ? _u : "未知错误", "发送失败");
+                this.setBusy(false);
+                new obsidian_1.Notice(`发送失败：${(_v = outcome.reason) !== null && _v !== void 0 ? _v : "未知错误"}`, 9000);
+                return;
+            }
+            this.showProgress("已发送", "正在刷新…", 1);
+            await this.afterAction();
+        }
+        catch (error) {
+            this.stopElapsedTimer();
+            const message = error instanceof Error ? error.message : String(error);
+            this.showProgressError(message, "发送失败");
+            this.setBusy(false);
+            new obsidian_1.Notice(message, 9000);
+        }
     }
     /**
      * 合并入口：
@@ -10512,6 +12999,117 @@ function restoreViewScroll(root, state) {
 }
 
 };
+__modules["src/obsidian/send-scheduler.ts"] = function(module, exports, require) {
+"use strict";
+/**
+ * 定时发送调度器。
+ *
+ * 触发时机：
+ * - 插件布局就绪后立刻跑一次（补发关掉 Obsidian 期间错过的邮件）；
+ * - 之后每 60 秒一次；
+ * - 窗口重新获得焦点、验收/删除邮件后、SMTP 设置变更后额外触发一次。
+ *
+ * 发送本身由 `MailSender` 负责；这里只管「什么时候发、一次发几封、发完怎么报」。
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.SCHEDULER_BATCH_SIZE = exports.SendScheduler = exports.SEND_GAP_MS = exports.SEND_POLL_INTERVAL_MS = void 0;
+const send_queue_1 = require("src/core/send-queue.ts");
+exports.SEND_POLL_INTERVAL_MS = 60000;
+/** 两封之间停一下，避免同一台 SMTP 服务器被连续轰炸。 */
+exports.SEND_GAP_MS = 3000;
+function delay(ms) {
+    return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+class SendScheduler {
+    constructor(host) {
+        this.host = host;
+        this.running = false;
+        this.queued = false;
+        this.timer = null;
+    }
+    /** `register` 传 `plugin.registerInterval`，卸载时自动清理。 */
+    start(register) {
+        if (this.timer !== null)
+            return;
+        const id = window.setInterval(() => {
+            void this.tick();
+        }, exports.SEND_POLL_INTERVAL_MS);
+        this.timer = register ? register(id) : id;
+    }
+    stop() {
+        if (this.timer === null)
+            return;
+        window.clearInterval(this.timer);
+        this.timer = null;
+    }
+    /** 事件驱动触发：正在跑就排到下一轮，不叠加。 */
+    trigger() {
+        void this.tick();
+    }
+    /** 跑一轮；返回本轮成功发出的邮件数。 */
+    async tick() {
+        if (this.running) {
+            this.queued = true;
+            return 0;
+        }
+        if (!this.host.autoSendEnabled())
+            return 0;
+        if (!this.host.canTick())
+            return 0;
+        this.running = true;
+        try {
+            const rows = await this.host.listRows();
+            const now = new Date();
+            const due = (0, send_queue_1.selectDueEmails)(rows, {
+                now,
+                excludeKeys: this.host.blockedKeys(now),
+            });
+            if (due.length === 0)
+                return 0;
+            let sent = 0;
+            let failed = 0;
+            let lastError = null;
+            for (let index = 0; index < due.length; index++) {
+                const candidate = due[index];
+                const outcome = await this.host.sendScheduled(candidate.row);
+                if (outcome.ok)
+                    sent++;
+                else if (!outcome.skipped) {
+                    failed++;
+                    lastError = outcome.reason;
+                }
+                if (index < due.length - 1)
+                    await delay(exports.SEND_GAP_MS);
+            }
+            if (sent > 0) {
+                this.host.notify(`已自动发送 ${sent} 封开发邮件`, 6000);
+            }
+            if (failed > 0) {
+                this.host.notify(`${failed} 封邮件发送失败${lastError ? `：${lastError}` : ""}（详见 .state/send-log.jsonl）`, 10000);
+            }
+            return sent;
+        }
+        catch (error) {
+            console.error("[email-outreach] 定时发送失败", error);
+            return 0;
+        }
+        finally {
+            this.running = false;
+            if (this.queued) {
+                this.queued = false;
+                window.setTimeout(() => this.trigger(), 0);
+            }
+        }
+    }
+    get isRunning() {
+        return this.running;
+    }
+}
+exports.SendScheduler = SendScheduler;
+/** 单次 tick 的上限，界面上用来解释「为什么一次只发了几封」。 */
+exports.SCHEDULER_BATCH_SIZE = send_queue_1.MAX_SENDS_PER_TICK;
+
+};
 __modules["src/obsidian/settings-tab.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -10891,6 +13489,7 @@ class EmailOutreachSettingTab extends obsidian_1.PluginSettingTab {
             this.host.settings.knowledgeDepth = value;
             await this.host.saveSettings();
         }));
+        this.renderSmtpSection(containerEl);
         new obsidian_1.Setting(containerEl).setName("系统提示词").setHeading();
         containerEl.createDiv({
             cls: "eo-muted",
@@ -10959,6 +13558,236 @@ class EmailOutreachSettingTab extends obsidian_1.PluginSettingTab {
             this.display();
         }));
         this.renderAILogSection(containerEl);
+    }
+    /** 设置页「SMTP 发送」区段。 */
+    renderSmtpSection(containerEl) {
+        new obsidian_1.Setting(containerEl).setName("SMTP 发送").setHeading();
+        const problems = (0, settings_1.getSmtpProblems)(this.host.settings);
+        if (problems.length > 0) {
+            const box = containerEl.createDiv({ cls: "eo-warning-box" });
+            box.createEl("strong", { text: "还不能发送：" });
+            const list = box.createEl("ul");
+            for (const problem of problems) {
+                list.createEl("li", { text: `${problem.label} — ${problem.message}` });
+            }
+        }
+        else {
+            containerEl.createDiv({
+                cls: "eo-success-box",
+                text: "SMTP 配置完整，可以发送。",
+            });
+        }
+        new obsidian_1.Setting(containerEl)
+            .setName("SMTP 服务器")
+            .setDesc("例如 smtp.qq.com、smtp.exmail.qq.com、smtp.gmail.com")
+            .addText((text) => text
+            .setPlaceholder("smtp.example.com")
+            .setValue(this.host.settings.smtpHost)
+            .onChange(async (value) => {
+            this.host.settings.smtpHost = value.trim();
+            await this.host.saveSettings();
+        }));
+        new obsidian_1.Setting(containerEl)
+            .setName("端口与加密方式")
+            .setDesc("587 用 STARTTLS；465 用 SSL/TLS；25 基本已被服务商禁用，只在自建服务器上使用。")
+            .addText((text) => {
+            text.inputEl.type = "number";
+            text
+                .setValue(String(this.host.settings.smtpPort))
+                .onChange(async (value) => {
+                const port = Number.parseInt(value, 10);
+                if (Number.isFinite(port) && port > 0 && port <= 65535) {
+                    this.host.settings.smtpPort = port;
+                    await this.host.saveSettings();
+                }
+            });
+        })
+            .addDropdown((dropdown) => dropdown
+            .addOption("starttls", "STARTTLS")
+            .addOption("tls", "SSL / TLS")
+            .addOption("none", "不加密（不推荐）")
+            .setValue(this.host.settings.smtpSecurity)
+            .onChange(async (value) => {
+            this.host.settings.smtpSecurity =
+                value === "tls" || value === "none" ? value : "starttls";
+            await this.host.saveSettings();
+        }));
+        new obsidian_1.Setting(containerEl)
+            .setName("SMTP 用户名")
+            .setDesc("多数邮箱就是完整邮箱地址。")
+            .addText((text) => text
+            .setValue(this.host.settings.smtpUsername)
+            .onChange(async (value) => {
+            this.host.settings.smtpUsername = value.trim();
+            await this.host.saveSettings();
+        }));
+        new obsidian_1.Setting(containerEl)
+            .setName("SMTP 密码 / 授权码")
+            .setDesc("保存在 Obsidian secretStorage；不可用时回退插件 data.json（明文），请勿提交到 Git。QQ/163 等需用「授权码」而不是登录密码。")
+            .addText((text) => {
+            text.inputEl.type = "password";
+            text
+                .setValue(this.host.settings.smtpPassword)
+                .onChange(async (value) => {
+                this.host.settings.smtpPassword = value;
+                await this.host.saveSettings();
+            });
+        })
+            .addButton((button) => button.setButtonText("清除").onClick(async () => {
+            await this.host.clearSmtpPassword();
+            new obsidian_1.Notice("SMTP 密码已清除");
+            this.display();
+        }));
+        new obsidian_1.Setting(containerEl)
+            .setName("发件邮箱")
+            .setDesc("收件人看到的 From 地址（多数服务器要求与登录邮箱一致）。")
+            .addText((text) => text
+            .setPlaceholder("zoe@example.com")
+            .setValue(this.host.settings.smtpFromEmail)
+            .onChange(async (value) => {
+            this.host.settings.smtpFromEmail = value.trim();
+            await this.host.saveSettings();
+        }))
+            .addText((text) => text
+            .setPlaceholder("发件人显示名（可选）")
+            .setValue(this.host.settings.smtpFromName)
+            .onChange(async (value) => {
+            this.host.settings.smtpFromName = value.trim();
+            await this.host.saveSettings();
+        }));
+        new obsidian_1.Setting(containerEl)
+            .setName("回信地址（Reply-To）")
+            .setDesc("留空则不写 Reply-To，收件人直接回复发件邮箱。")
+            .addText((text) => text
+            .setPlaceholder("可留空")
+            .setValue(this.host.settings.smtpReplyTo)
+            .onChange(async (value) => {
+            this.host.settings.smtpReplyTo = value.trim();
+            await this.host.saveSettings();
+        }));
+        new obsidian_1.Setting(containerEl)
+            .setName("连接与应答超时")
+            .setDesc("毫秒。国内邮箱建议不低于 15000。")
+            .addText((text) => {
+            text.inputEl.type = "number";
+            text
+                .setValue(String(this.host.settings.smtpTimeoutMs))
+                .onChange(async (value) => {
+                const ms = Number.parseInt(value, 10);
+                if (Number.isFinite(ms) && ms >= 3000 && ms <= 120000) {
+                    this.host.settings.smtpTimeoutMs = ms;
+                    await this.host.saveSettings();
+                }
+            });
+        });
+        new obsidian_1.Setting(containerEl)
+            .setName("测试连接")
+            .setDesc("连接 → EHLO → STARTTLS → 登录 → 断开，不投递邮件。")
+            .addButton((button) => button.setButtonText("测试").onClick(async () => {
+            button.setDisabled(true);
+            try {
+                const message = await this.host.testSmtp();
+                new obsidian_1.Notice(message, 10000);
+            }
+            finally {
+                button.setDisabled(false);
+            }
+        }))
+            .addButton((button) => button.setButtonText("发送测试邮件").onClick(async () => {
+            button.setDisabled(true);
+            try {
+                const message = await this.host.sendTestEmail();
+                new obsidian_1.Notice(message, 12000);
+            }
+            finally {
+                button.setDisabled(false);
+            }
+        }));
+        new obsidian_1.Setting(containerEl)
+            .setName("启用自动发送")
+            .setDesc("开启后：已验收、未发送且建议发送时间已到的邮件会自动发出（包括关闭 Obsidian 期间错过的，重新打开后立即补发）。关掉后只能在邮件列表/审核弹窗里手动发送。")
+            .addToggle((toggle) => toggle.setValue(this.host.settings.autoSendEnabled).onChange(async (value) => {
+            this.host.settings.autoSendEnabled = value;
+            await this.host.saveSettings();
+            new obsidian_1.Notice(value ? "已开启自动发送" : "已关闭自动发送");
+        }));
+        const sendStatus = this.host.getSendStatus();
+        containerEl.createDiv({
+            cls: "eo-muted",
+            text: `当前待发送 ${sendStatus.pending} 封${sendStatus.unsendable > 0
+                ? `；${sendStatus.unsendable} 封已验收但没有可换算的发送时间，不会自动发`
+                : ""}${sendStatus.nextAt
+                ? `；下一封到期：${sendStatus.nextAt.toLocaleString()}`
+                : ""}`,
+        });
+        new obsidian_1.Setting(containerEl)
+            .setName("默认抄送 / 密送")
+            .setDesc("每封邮件都会带上；邮件块里的 - cc: / - bcc: 会与这里合并并去重。逗号分隔。")
+            .addText((text) => text
+            .setPlaceholder("默认抄送")
+            .setValue(this.host.settings.defaultCc)
+            .onChange(async (value) => {
+            this.host.settings.defaultCc = value.trim();
+            await this.host.saveSettings();
+        }))
+            .addText((text) => text
+            .setPlaceholder("默认密送")
+            .setValue(this.host.settings.defaultBcc)
+            .onChange(async (value) => {
+            this.host.settings.defaultBcc = value.trim();
+            await this.host.saveSettings();
+        }));
+        new obsidian_1.Setting(containerEl)
+            .setName("默认附件目录")
+            .setDesc("该目录下的所有文件都会随每封邮件发出；留空表示不扫描目录。")
+            .addText((text) => text
+            .setPlaceholder("例如 附件")
+            .setValue(this.host.settings.attachmentsDir)
+            .onChange(async (value) => {
+            this.host.settings.attachmentsDir = value.trim();
+            await this.host.saveSettings();
+        }));
+        new obsidian_1.Setting(containerEl)
+            .setName("额外默认附件")
+            .setDesc("文件路径，逗号分隔；每封邮件都会带上。邮件块里的 - attachments: 会与这里合并并去重。")
+            .addText((text) => text
+            .setPlaceholder("附件/报价单.pdf, 附件/产品目录.pdf")
+            .setValue(this.host.settings.defaultAttachments)
+            .onChange(async (value) => {
+            this.host.settings.defaultAttachments = value.trim();
+            await this.host.saveSettings();
+        }));
+        new obsidian_1.Setting(containerEl)
+            .setName("附件上限")
+            .setDesc("超过任一上限就整封拒发（不会静默截断）。")
+            .addText((text) => {
+            text.inputEl.type = "number";
+            text
+                .setValue(String(this.host.settings.maxAttachments))
+                .onChange(async (value) => {
+                const count = Number.parseInt(value, 10);
+                if (Number.isFinite(count) && count >= 0 && count <= 50) {
+                    this.host.settings.maxAttachments = count;
+                    await this.host.saveSettings();
+                }
+            });
+        })
+            .addText((text) => {
+            text.inputEl.type = "number";
+            text
+                .setValue(String(this.host.settings.maxAttachmentMb))
+                .onChange(async (value) => {
+                const mb = Number.parseInt(value, 10);
+                if (Number.isFinite(mb) && mb >= 0 && mb <= 100) {
+                    this.host.settings.maxAttachmentMb = mb;
+                    await this.host.saveSettings();
+                }
+            });
+        });
+        containerEl.createDiv({
+            cls: "eo-muted",
+            text: "上面两个数字：最多附件个数、单封邮件附件总大小（MB）。",
+        });
     }
     /** 设置页最底部：AI 请求日志。 */
     renderAILogSection(containerEl) {
@@ -11154,6 +13983,9 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.DEFAULT_SETTINGS = void 0;
 exports.getConfigProblems = getConfigProblems;
 exports.isConfigured = isConfigured;
+exports.normalizeSmtpSettings = normalizeSmtpSettings;
+exports.getSmtpProblems = getSmtpProblems;
+exports.isSmtpConfigured = isSmtpConfigured;
 const prompt_1 = require("src/core/prompt.ts");
 exports.DEFAULT_SETTINGS = {
     apiBaseUrl: "https://api.deepseek.com",
@@ -11184,6 +14016,22 @@ exports.DEFAULT_SETTINGS = {
     knowledgeDepth: 2,
     emailSystemPrompt: prompt_1.DEFAULT_EMAIL_SYSTEM_PROMPT,
     ruleSystemPrompt: prompt_1.DEFAULT_RULE_SYSTEM_PROMPT,
+    smtpHost: "",
+    smtpPort: 587,
+    smtpSecurity: "starttls",
+    smtpUsername: "",
+    smtpPassword: "",
+    smtpFromName: "",
+    smtpFromEmail: "",
+    smtpReplyTo: "",
+    smtpTimeoutMs: 20000,
+    autoSendEnabled: false,
+    defaultCc: "",
+    defaultBcc: "",
+    attachmentsDir: "",
+    defaultAttachments: "",
+    maxAttachments: 10,
+    maxAttachmentMb: 20,
     selectedCustomers: [],
 };
 function getConfigProblems(settings) {
@@ -11234,6 +14082,363 @@ function getConfigProblems(settings) {
 }
 function isConfigured(settings) {
     return getConfigProblems(settings).length === 0;
+}
+const SMTP_SECURITY_VALUES = ["starttls", "tls", "none"];
+function clampNumber(value, fallback, min, max) {
+    const parsed = Number(value);
+    if (!Number.isFinite(parsed))
+        return fallback;
+    return Math.min(max, Math.max(min, Math.round(parsed)));
+}
+/**
+ * 手改坏的 data.json 不能把 SMTP 配置搞成 NaN：端口、超时、附件上限都夹到合理区间，
+ * 加密方式非法时回落 STARTTLS。
+ */
+function normalizeSmtpSettings(settings) {
+    settings.smtpPort = clampNumber(settings.smtpPort, 587, 1, 65535);
+    settings.smtpTimeoutMs = clampNumber(settings.smtpTimeoutMs, exports.DEFAULT_SETTINGS.smtpTimeoutMs, 3000, 120000);
+    settings.maxAttachments = clampNumber(settings.maxAttachments, exports.DEFAULT_SETTINGS.maxAttachments, 0, 50);
+    settings.maxAttachmentMb = clampNumber(settings.maxAttachmentMb, exports.DEFAULT_SETTINGS.maxAttachmentMb, 0, 100);
+    if (!SMTP_SECURITY_VALUES.includes(settings.smtpSecurity)) {
+        settings.smtpSecurity = exports.DEFAULT_SETTINGS.smtpSecurity;
+    }
+    for (const key of [
+        "smtpHost",
+        "smtpUsername",
+        "smtpFromName",
+        "smtpFromEmail",
+        "smtpReplyTo",
+        "defaultCc",
+        "defaultBcc",
+        "attachmentsDir",
+        "defaultAttachments",
+    ]) {
+        if (typeof settings[key] !== "string")
+            settings[key] = "";
+    }
+}
+/**
+ * SMTP 就绪检查。**不**并入 `getConfigProblems`：没配邮箱时生成流程照旧可用，
+ * 但发送按钮/自检会提示缺什么。
+ */
+function getSmtpProblems(settings) {
+    const problems = [];
+    if (!settings.smtpHost.trim()) {
+        problems.push({
+            key: "smtpHost",
+            label: "SMTP 服务器",
+            message: "未填写 SMTP 主机地址",
+        });
+    }
+    if (!settings.smtpFromEmail.trim()) {
+        problems.push({
+            key: "smtpFromEmail",
+            label: "发件邮箱",
+            message: "未填写发件邮箱（收件人看到的 From）",
+        });
+    }
+    else if (!/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(settings.smtpFromEmail.trim())) {
+        problems.push({
+            key: "smtpFromEmail",
+            label: "发件邮箱",
+            message: "发件邮箱格式不正确",
+        });
+    }
+    if (!settings.smtpUsername.trim() && !settings.smtpPassword) {
+        // 空用户名 + 空密码 = 不认证的中继（少数自建服务器）；不在此报错，
+        // 真需要认证时服务器会在 MAIL FROM 阶段给 5xx，错误信息更准确。
+        return problems;
+    }
+    if (!settings.smtpUsername.trim()) {
+        problems.push({
+            key: "smtpUsername",
+            label: "SMTP 用户名",
+            message: "填了密码但没填用户名",
+        });
+    }
+    if (!settings.smtpPassword.trim()) {
+        problems.push({
+            key: "smtpPassword",
+            label: "SMTP 密码",
+            message: "填了用户名但没填密码 / 授权码",
+        });
+    }
+    return problems;
+}
+function isSmtpConfigured(settings) {
+    return getSmtpProblems(settings).length === 0;
+}
+
+};
+__modules["src/obsidian/smtp-transport.ts"] = function(module, exports, require) {
+"use strict";
+/**
+ * Node socket 版 SMTP 传输层（只在 Obsidian 桌面版可用）。
+ *
+ * Obsidian 桌面版把插件跑在带 Node 的渲染进程里，`require("net")` / `require("tls")`
+ * 可以直接用；移动端没有 socket，这里会抛出明确的中文错误而不是静默失败。
+ *
+ * 协议本身在 `src/core/smtp.ts`，这里只负责：建连接、TLS 升级、把字节流
+ * 拆成「一条完整应答」、以及把网络错误翻译成人话。
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.NodeSmtpTransport = void 0;
+exports.describeNetworkError = describeNetworkError;
+exports.findReplyEnd = findReplyEnd;
+exports.createSmtpTransport = createSmtpTransport;
+const DEFAULT_TIMEOUT_MS = 20000;
+function requireModule(name) {
+    if (typeof require !== "function") {
+        throw new Error("SMTP 发送需要 Obsidian 桌面版：移动端没有原始网络 socket。");
+    }
+    try {
+        return require(name);
+    }
+    catch (error) {
+        throw new Error(`无法加载 Node 模块 ${name}：${error instanceof Error ? error.message : String(error)}`);
+    }
+}
+/** 把 Node 的网络错误翻译成能指导用户操作的句子。 */
+function describeNetworkError(error, host, port) {
+    var _a;
+    const code = typeof error === "object" && error !== null
+        ? String((_a = error.code) !== null && _a !== void 0 ? _a : "")
+        : "";
+    const raw = error instanceof Error ? error.message : String(error);
+    if (code === "ECONNREFUSED") {
+        return `连接被拒绝：${host}:${port}（检查端口，或服务器未开 SMTP）`;
+    }
+    if (code === "ENOTFOUND" || code === "EAI_AGAIN") {
+        return `域名解析失败：${host}`;
+    }
+    if (code === "ETIMEDOUT" || code === "ESOCKETTIMEDOUT") {
+        return `连接超时：${host}:${port}（可能被防火墙拦截）`;
+    }
+    if (code === "ECONNRESET") {
+        return `连接被重置：${host}:${port}`;
+    }
+    if (code === "DEPTH_ZERO_SELF_SIGNED_CERT" ||
+        code === "SELF_SIGNED_CERT_IN_CHAIN" ||
+        code === "UNABLE_TO_VERIFY_LEAF_SIGNATURE" ||
+        code === "ERR_TLS_CERT_ALTNAME_INVALID") {
+        return `TLS 证书校验失败：${host}（${code}）`;
+    }
+    if (/certificate/i.test(raw))
+        return `TLS 证书校验失败：${raw}`;
+    return `${host}:${port} 连接失败：${raw}`;
+}
+/** 找到「一条完整 SMTP 应答」的结束位置（多行应答的最后一行以 `ddd ` 开头）。 */
+function findReplyEnd(buffer) {
+    let index = 0;
+    while (index < buffer.length) {
+        const lineEnd = buffer.indexOf("\r\n", index);
+        if (lineEnd < 0)
+            return -1;
+        const line = buffer.slice(index, lineEnd);
+        const match = /^(\d{3})([ -])/.exec(line);
+        index = lineEnd + 2;
+        if (!match)
+            continue;
+        if (match[2] === " ")
+            return index;
+    }
+    return -1;
+}
+class NodeSmtpTransport {
+    constructor(config) {
+        this.config = config;
+        this.socket = null;
+        this.buffer = "";
+        this.closed = false;
+        this.pending = null;
+        this.dataHandler = null;
+        this.errorHandler = null;
+        this.closeHandler = null;
+    }
+    /** 建立连接：`tls` 模式直接 TLS 握手，其它模式先明文。 */
+    static async connect(config) {
+        const transport = new NodeSmtpTransport(config);
+        await transport.openSocket();
+        return transport;
+    }
+    requireModule(name) {
+        return requireModule(name);
+    }
+    async openSocket() {
+        const host = this.config.host.trim();
+        const port = this.config.port;
+        if (!host)
+            throw new Error("SMTP 主机地址为空");
+        const net = this.requireModule("net");
+        if (this.config.security === "tls") {
+            const tls = this.requireModule("tls");
+            const socket = tls.connect({
+                host,
+                port,
+                servername: host,
+                rejectUnauthorized: true,
+                minVersion: "TLSv1.2",
+            });
+            this.socket = socket;
+            this.attach(socket);
+            await this.waitFor(socket, "secureConnect", host, port);
+            return;
+        }
+        const socket = net.connect({ host, port });
+        this.socket = socket;
+        this.attach(socket);
+        await this.waitFor(socket, "connect", host, port);
+    }
+    waitFor(socket, event, host, port) {
+        return new Promise((resolve, reject) => {
+            const timeoutMs = this.config.timeoutMs > 0 ? this.config.timeoutMs : DEFAULT_TIMEOUT_MS;
+            let settled = false;
+            const onReady = () => {
+                if (settled)
+                    return;
+                settled = true;
+                clearTimeout(timer);
+                resolve();
+            };
+            const onError = (error) => {
+                if (settled)
+                    return;
+                settled = true;
+                clearTimeout(timer);
+                reject(new Error(describeNetworkError(error, host, port)));
+            };
+            const timer = setTimeout(() => {
+                onError(Object.assign(new Error("timeout"), { code: "ETIMEDOUT" }));
+            }, timeoutMs);
+            socket.once(event, onReady);
+            socket.once("error", onError);
+        });
+    }
+    attach(socket) {
+        socket.setEncoding("utf8");
+        this.dataHandler = (chunk) => this.onData(String(chunk));
+        this.errorHandler = (error) => {
+            this.failPending(new Error(describeNetworkError(error, this.config.host.trim(), this.config.port)));
+        };
+        this.closeHandler = () => {
+            if (this.closed)
+                return;
+            this.closed = true;
+            this.failPending(new Error("SMTP 连接在应答完成前被关闭"));
+        };
+        socket.on("data", this.dataHandler);
+        socket.on("error", this.errorHandler);
+        socket.on("close", this.closeHandler);
+    }
+    detach(socket) {
+        if (this.dataHandler && socket.removeListener) {
+            socket.removeListener("data", this.dataHandler);
+        }
+        if (this.errorHandler && socket.removeListener) {
+            socket.removeListener("error", this.errorHandler);
+        }
+        if (this.closeHandler && socket.removeListener) {
+            socket.removeListener("close", this.closeHandler);
+        }
+        this.dataHandler = null;
+        this.errorHandler = null;
+        this.closeHandler = null;
+    }
+    onData(chunk) {
+        this.buffer += chunk;
+        if (!this.pending)
+            return;
+        const end = findReplyEnd(this.buffer);
+        if (end <= 0)
+            return;
+        const text = this.buffer.slice(0, end);
+        this.buffer = this.buffer.slice(end);
+        const { resolve, timer } = this.pending;
+        this.pending = null;
+        if (timer)
+            clearTimeout(timer);
+        resolve(text);
+    }
+    failPending(error) {
+        const pending = this.pending;
+        if (!pending)
+            return;
+        this.pending = null;
+        if (pending.timer)
+            clearTimeout(pending.timer);
+        pending.reject(error);
+    }
+    async write(text) {
+        const socket = this.socket;
+        if (!socket || this.closed)
+            throw new Error("SMTP 连接已关闭");
+        socket.write(text);
+    }
+    async read() {
+        if (this.closed)
+            throw new Error("SMTP 连接已关闭");
+        const end = findReplyEnd(this.buffer);
+        if (end > 0) {
+            const text = this.buffer.slice(0, end);
+            this.buffer = this.buffer.slice(end);
+            return text;
+        }
+        const timeoutMs = this.config.timeoutMs > 0 ? this.config.timeoutMs : DEFAULT_TIMEOUT_MS;
+        return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+                this.pending = null;
+                reject(new Error(`等待服务器应答超时（${timeoutMs}ms）`));
+            }, timeoutMs);
+            this.pending = { resolve, reject, timer };
+        });
+    }
+    /** STARTTLS：把已有明文连接升级成 TLS。 */
+    async startTls() {
+        var _a;
+        const socket = this.socket;
+        if (!socket)
+            throw new Error("SMTP 连接尚未建立");
+        const tls = this.requireModule("tls");
+        const host = this.config.host.trim();
+        const leftover = this.buffer;
+        this.detach(socket);
+        // 明文 socket 上的 data 监听必须摘掉，否则会把密文当应答喂进来。
+        (_a = socket.removeAllListeners) === null || _a === void 0 ? void 0 : _a.call(socket, "data");
+        const secured = tls.connect({
+            socket,
+            servername: host,
+            rejectUnauthorized: true,
+            minVersion: "TLSv1.2",
+        });
+        this.socket = secured;
+        this.buffer = leftover;
+        this.attach(secured);
+        await this.waitFor(secured, "secureConnect", host, this.config.port);
+    }
+    async close() {
+        var _a;
+        if (this.closed)
+            return;
+        this.closed = true;
+        this.failPending(new Error("SMTP 连接已关闭"));
+        const socket = this.socket;
+        this.socket = null;
+        if (!socket)
+            return;
+        this.detach(socket);
+        try {
+            (_a = socket.end) === null || _a === void 0 ? void 0 : _a.call(socket);
+            socket.destroy();
+        }
+        catch (_b) {
+            // 关闭失败没有补救价值。
+        }
+    }
+}
+exports.NodeSmtpTransport = NodeSmtpTransport;
+/** 按设置建立传输层；失败时抛出可直接展示给用户的中文错误。 */
+function createSmtpTransport(config) {
+    return NodeSmtpTransport.connect(config);
 }
 
 };
@@ -11600,6 +14805,51 @@ class VaultAdapter {
             .getMarkdownFiles()
             .filter((file) => file.path.startsWith(prefix))
             .sort((a, b) => a.path.localeCompare(b.path, "zh-CN"));
+    }
+    /** 目录下的全部文件（含非 Markdown），默认附件目录用。 */
+    listFiles(dir) {
+        const normalized = (0, obsidian_1.normalizePath)(dir).replace(/\/+$/, "");
+        if (!normalized)
+            return [];
+        const prefix = `${normalized}/`;
+        return this.app.vault
+            .getFiles()
+            .filter((file) => file.path.startsWith(prefix))
+            .sort((a, b) => a.path.localeCompare(b.path, "zh-CN"));
+    }
+    /** 读取二进制内容（附件/图片）。 */
+    async readBinary(path) {
+        const file = this.getFile(path);
+        if (!file)
+            throw new Error(`文件不存在：${path}`);
+        return this.app.vault.readBinary(file);
+    }
+    /**
+     * 把一个可能不完整的链接（`文件名.png`、`附件/x.png`、`[[x]]`）解析成 vault 路径。
+     * 先按路径直取，再交给 Obsidian 的链接解析（与 wikilink 语义一致）。
+     */
+    resolveLinkPath(target, sourcePath) {
+        const trimmed = target.trim();
+        if (!trimmed)
+            return null;
+        try {
+            const normalized = (0, obsidian_1.normalizePath)(trimmed.replace(/\\/g, "/"));
+            if (this.getFile(normalized))
+                return normalized;
+        }
+        catch (_a) {
+            // 非法路径直接走链接解析。
+        }
+        const resolved = this.app.metadataCache.getFirstLinkpathDest(trimmed, sourcePath);
+        return resolved ? resolved.path : null;
+    }
+    /** 文件字节数；不存在返回 null。 */
+    fileSize(path) {
+        var _a;
+        const file = this.getFile(path);
+        if (!file)
+            return null;
+        return typeof ((_a = file.stat) === null || _a === void 0 ? void 0 : _a.size) === "number" ? file.stat.size : null;
     }
     getFrontmatter(path) {
         const file = this.getFile(path);

@@ -79,6 +79,51 @@ export class VaultAdapter {
 			.sort((a, b) => a.path.localeCompare(b.path, "zh-CN"));
 	}
 
+	/** 目录下的全部文件（含非 Markdown），默认附件目录用。 */
+	listFiles(dir: string): TFile[] {
+		const normalized = normalizePath(dir).replace(/\/+$/, "");
+		if (!normalized) return [];
+		const prefix = `${normalized}/`;
+		return this.app.vault
+			.getFiles()
+			.filter((file) => file.path.startsWith(prefix))
+			.sort((a, b) => a.path.localeCompare(b.path, "zh-CN"));
+	}
+
+	/** 读取二进制内容（附件/图片）。 */
+	async readBinary(path: string): Promise<ArrayBuffer> {
+		const file = this.getFile(path);
+		if (!file) throw new Error(`文件不存在：${path}`);
+		return this.app.vault.readBinary(file);
+	}
+
+	/**
+	 * 把一个可能不完整的链接（`文件名.png`、`附件/x.png`、`[[x]]`）解析成 vault 路径。
+	 * 先按路径直取，再交给 Obsidian 的链接解析（与 wikilink 语义一致）。
+	 */
+	resolveLinkPath(target: string, sourcePath: string): string | null {
+		const trimmed = target.trim();
+		if (!trimmed) return null;
+		try {
+			const normalized = normalizePath(trimmed.replace(/\\/g, "/"));
+			if (this.getFile(normalized)) return normalized;
+		} catch {
+			// 非法路径直接走链接解析。
+		}
+		const resolved = this.app.metadataCache.getFirstLinkpathDest(
+			trimmed,
+			sourcePath,
+		);
+		return resolved ? resolved.path : null;
+	}
+
+	/** 文件字节数；不存在返回 null。 */
+	fileSize(path: string): number | null {
+		const file = this.getFile(path);
+		if (!file) return null;
+		return typeof file.stat?.size === "number" ? file.stat.size : null;
+	}
+
 	getFrontmatter(path: string): FrontmatterRecord | null {
 		const file = this.getFile(path);
 		if (!file) return null;

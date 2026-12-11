@@ -4,12 +4,12 @@
 
 ## 定位与边界
 
-- 插件只做：筛选客户、解析联系人、调用 AI 生成开发邮件、审核、把邮件写回 Markdown。
-- **不发送邮件**，不监控回复，不抓客户网站。
+- 插件做：筛选客户、解析联系人、调用 AI 生成开发邮件、审核、把邮件写回 Markdown，并按提醒时间通过**用户自备的 SMTP 账号**把已验收邮件发出去（支持附件、内嵌图、抄送/密送）。
+- 不收信（无 IMAP）、不监控回复、不抓客户网站、不走第三方邮件服务商中转。
 - 一个客户可以针对多位适合的联系人各生成一封邮件（每客户每次最多 5 封）；本地没有带邮箱联系人不调用 AI，AI 判断没有合适联系人时只标记提醒。
-- 客户原始笔记只允许写：`AI开发信息`，以及用户勾选发送提醒后更新的 `最近联系时间`。
+- 客户原始笔记只允许写：`AI开发信息`，以及用户勾选发送提醒 / 邮件发送成功后更新的 `最近联系时间`。
   - `AI开发信息` 只在验收通过时写入一个双链。
-  - `最近联系时间` 只写日期 `YYYY-MM-DD`，在用户勾选发送提醒主任务后立即写入；`跟进次数` 只读，不自动加 1。验收本身不写。
+  - `最近联系时间` 只写日期 `YYYY-MM-DD`，在用户勾选发送提醒主任务或邮件真的发出后写入；`跟进次数` 只读，不自动加 1。验收本身不写。
   - 验收提醒写入 AI 开发信息文件的 `## 发送提醒` 区段，不写客户笔记正文。
 - 旧 AI 文件里的 `## AI 分析` 区段仍会解析，作为写邮件的参考上下文；新生成不再产生分析结果，也不再自动写客户分析字段。
 - AI 输出结构由插件定义（`src/core/schema.ts`），指令文件只能提供业务知识，不能改变字段。
@@ -42,18 +42,24 @@ node scripts/smoke-load.cjs
 1. `src/core/**` 不得 `import "obsidian"`；所有 Obsidian API 只能在 `src/obsidian/**`。
 2. AI 返回必须先 `parseJsonLoose` → `validateAIResult` → 才能落盘。禁止跳过校验。
 3. 收件邮箱只能来自本地联系人解析结果；AI 返回的邮箱仅用于比对。
-4. 写客户 frontmatter 只能经 `adapter.updateFrontmatter`：验收时只写 `AI开发信息` 双链；`最近联系时间` 只能在用户勾选发送提醒后写入，`跟进次数` 不写。
+4. 写客户 frontmatter 只能经 `adapter.updateFrontmatter`：验收时只写 `AI开发信息` 双链；`最近联系时间` 只能在用户勾选发送提醒或邮件发送成功后写入，`跟进次数` 不写。
 5. 修改邮件只能在原邮件块上追加版本（`addEmailVersion`），不新建「副本文件」。
 6. 一个客户 = 一个 `{客户名} - AI开发信息.md`；客户属性只放一个双链（默认 `AI开发信息`）。
 7. API 失败/取消不得删除已生成内容；失败原始响应写 `{输出目录}/.state/`；已有 AI 文件无法解析时不得覆盖。
+8. MIME 构建与 SMTP 协议只在 `src/core`（`mime.ts` / `smtp.ts` / `mail-compose.ts`）；`net` / `tls` 只在 `src/obsidian/smtp-transport.ts` 出现，且必须懒加载并做 `typeof require !== "function"` 守卫。
+9. 发送失败（网络、认证、收件人被拒、附件缺失、超限）**一律不修改任何本地文件**，只追加 `.state/send-log.jsonl`；`sent` / `sent_at` / 提醒勾选 / `最近联系时间` 只能由「服务器返回 250」这条路径写入。
+10. 同一封邮件不得并发发送（inFlight 键 `filePath#emailId`）；自动发送在 AI 生成任务运行期间暂停，避免同文件整篇写入互相覆盖。
+11. 附件/图片缺失、附件数量或体积超限、收件邮箱非法时整封拒发（fail-closed），不静默截断、不发半成品。
 
 ## 数据契约不变式
 
 - AI 开发信息文件：`src/core/ai-file.ts` 的 `renderCustomerAIFile` / `parseCustomerAIFile` 必须保持往返一致（`tests/ai-file.test.ts`）。
 - 邮件块标题格式：`### 邮件 NNN · 联系人 · 状态`；元数据为 `- key: value`；版本用动态加长反引号围栏。
+- 邮件块的可选发送元数据 `cc` / `bcc` / `attachments` 存在 `record.extraMeta`，渲染与解析必须往返一致（`tests/email-send-state.test.ts`）。
+- `.state/send-log.jsonl` 由 `src/core/send-log.ts` 维护，最多 200 条，不含密码与附件内容。
 - 一个客户可以有多封邮件（多位适合联系人），全部追加在同一个 AI 开发信息文件里，ID 连续。
 - 发送时间由 `src/core/send-time.ts` 计算，不从 AI 接收；依据客户地区时区、`跟进次数`、`最近联系时间`，以及旧版本遗留的已发送记录（只读）。
-- 邮件状态只有 `Generated` / `Accepted` / `Rejected`；旧文件里的 `Revision` 在解析时归一化为 `Generated`。
+- 邮件状态只有 `Generated` / `Accepted` / `Rejected`；旧文件里的 `Revision` 在解析时归一化为 `Generated`。「已发送」是记录上的 `sent` / `sent_at` 标记，不是第四个状态。
 - 验收通过时在 AI 文件末尾维护 `## 发送提醒` 区段：`src/core/reminder.ts` 的 `buildEmailReminders` / `upsertEmailRemindersInContent` / `removeEmailReminderFromContent`；任务行顺序固定为 `动作/联系人 · [[客户]] (@YYYY-MM-DD HH:mm)`（北京时间，时间在行尾），邮件用同文件标题链接 `[[#邮件 NNN · 联系人 · 状态]]`，邮箱子项直接写地址（不带 `邮箱：`），并用 `<!-- eo-reminder: ID -->` 幂等关联邮件。
 - 联系人 `#Contact/...` 渠道由 `src/core/contact-parser.ts` 解析到 `Contact.channels`；提醒里按渠道各生成一条任务（共用 `<!-- eo-reminder-contact: ID -->`），标题经 `src/core/channel-labels.ts` 转成可读渠道名（WA → WhatsApp），二级项直接写渠道内容，不再带 `WhatsApp：` 前缀。
 - WhatsApp 跳转链接**不写进 Markdown**：阅读视图由 `src/obsidian/whatsapp-links.ts` 的 Markdown 后处理器生成，Live Preview / 源码模式由 `src/obsidian/whatsapp-editor.ts` 的 CodeMirror 扩展生成（`registerMarkdownPostProcessor` 在 Live Preview 不会执行）。两处都按文本模式识别电话——带 `#Contact/WA` 标签的联系人行、写着 WhatsApp 的提醒任务（旧 `WhatsApp：号码` 与新 `WhatsApp 联系 …` + 二级项号码都支持）。手动写的行同样生效；链接号码只保留数字（去掉 `+`、空格、括号），原文展示不变。识别逻辑在 `src/core/whatsapp-line.ts`，提醒时间 `(@…)` 里的数字不算号码。
@@ -81,6 +87,8 @@ node scripts/smoke-load.cjs
 - `.obsidian/` 不被 vault 索引，也不是 fast-note-sync 的同步对象；备份靠 git push。
 - 发送时间用 `Intl.DateTimeFormat` 按客户 IANA 时区计算，测试传固定 `now`；不要用运行机器本地时区猜客户时间。
 - AI 文件末尾的 `## 发送提醒` 属于 `trailing`，不是邮件块；改邮件时用 `updateEmailInContent` 会保留它，单独增删提醒用 `src/core/reminder.ts`。提醒的邮件链接是**同文件**标题链接 `[[#邮件 ...]]`，不要改成文件路径；勾选后的幂等依赖 `eo-reminder-sent` 标记，删除任务时必须一起清理。
+- 发送写回必须「一次写盘」：`setEmailSent(record)` + `markEmailReminderSentInContent(content, id)` 一起交给 `emailStore.saveRecord` 的 transform，然后再 `updateFrontmatter` 写 `最近联系时间`；拆成多次写盘会让 `vault.modify` 事件把提醒检查误触发。
+- 到期时间一律用 `src/core/send-time.ts` 的 `suggestedTimeUtc` 换算，不要用本机时区或重新拼字符串。
 - 写已打开的文件会让 Obsidian 重新加载视图，阅读视图可能被滚回开头（勾选发送提醒后最明显）。所有落盘统一走 `VaultAdapter.write` / `updateFrontmatter`，它们会用 `src/obsidian/scroll-preserve.ts` 记录并还原阅读/编辑位置；不要在别处直接 `vault.modify`，也不要在刷新插件视图时跳过 `captureViewScroll` / `restoreViewScroll`。
 
 ## 提交约定
