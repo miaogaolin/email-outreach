@@ -69,7 +69,11 @@ import {
 import { summarizeRunStatuses, mergeDevStatuses } from "../core/run-status";
 import { parseJsonLoose, validateAIResult } from "../core/schema";
 import { pruneSelection } from "../core/selection";
-import { planSendTime, sendHistoryFrom } from "../core/send-time";
+import {
+	isSuggestedTimeExpired,
+	planSendTime,
+	sendHistoryFrom,
+} from "../core/send-time";
 import type {
 	ContactChannel,
 	CustomerAIFile,
@@ -1206,7 +1210,31 @@ export default class EmailOutreachPlugin
 		}
 
 		const channels = await this.loadContactChannels(customer, row);
-		const updated = setEmailStatus(row.record, "Accepted");
+		const now = new Date();
+		let suggestedTime = row.record.suggestedTime;
+		let timezone = row.record.timezone;
+		let timeReason = row.record.timeReason;
+		if (isSuggestedTimeExpired(suggestedTime, timezone, now)) {
+			const history = sendHistoryFrom(
+				customer?.fm ?? {},
+				(aiFile?.emails ?? []).filter((item) => item.id !== row.record.id),
+			);
+			const plan = planSendTime({
+				region: customer?.fm["地区"],
+				now,
+				history,
+				sequence: 0,
+			});
+			suggestedTime = plan.suggestedTime;
+			timezone = plan.timezone;
+			timeReason = plan.timeReason;
+		}
+		const updated = {
+			...setEmailStatus(row.record, "Accepted"),
+			suggestedTime,
+			timezone,
+			timeReason,
+		};
 		const reminders: EmailReminderSet = buildEmailReminders({
 			customerName: row.customerName,
 			customerLink: link ?? row.customerName,

@@ -241,16 +241,21 @@ function safeTimezone(value: string | null | undefined): string | null {
 	}
 }
 
+interface SuggestedLocalParts {
+	year: number;
+	month: number;
+	day: number;
+	hour: number;
+	minute: number;
+}
+
 /**
- * 把「客户当地时间 + 客户时区」换算成北京时间，用于界面展示。
- *
- * 落盘仍然保存客户当地时间 + 时区，这样跟进节奏和客户作息不变；
- * 展示时统一换算，避免团队每次自己心算时差。
+ * 解析 `YYYY-MM-DD HH:mm`（或 `T` 分隔）的客户当地时间。
+ * 日期/时间非法时返回 null。
  */
-export function formatBeijingTime(
+export function parseSuggestedLocalTime(
 	suggestedTime: string | null | undefined,
-	timezone?: string | null,
-): string | null {
+): SuggestedLocalParts | null {
 	if (typeof suggestedTime !== "string") return null;
 	const match = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/.exec(
 		suggestedTime.trim(),
@@ -279,13 +284,52 @@ export function formatBeijingTime(
 	) {
 		return null;
 	}
+	return { year, month, day, hour, minute };
+}
+
+/**
+ * 把「客户当地时间 + 客户时区」换算成北京时间，用于界面展示。
+ *
+ * 落盘仍然保存客户当地时间 + 时区，这样跟进节奏和客户作息不变；
+ * 展示时统一换算，避免团队每次自己心算时差。
+ */
+export function formatBeijingTime(
+	suggestedTime: string | null | undefined,
+	timezone?: string | null,
+): string | null {
+	const local = parseSuggestedLocalTime(suggestedTime);
+	if (!local) return null;
 	const sourceZone = safeTimezone(timezone) ?? BEIJING_TIMEZONE;
-	const target = zonedTimeToUtc(
-		{ year, month, day, hour, minute },
-		sourceZone,
-	);
+	const target = zonedTimeToUtc(local, sourceZone);
 	const beijing = partsInZone(target, BEIJING_TIMEZONE);
 	return `${formatDate(beijing)} ${pad(beijing.hour)}:${pad(beijing.minute)}`;
+}
+
+/**
+ * 把已落盘的客户当地建议发送时间换算成 UTC 瞬时；
+ * 无法解析或时区非法时返回 null。
+ */
+export function suggestedTimeUtc(
+	suggestedTime: string | null | undefined,
+	timezone?: string | null,
+): Date | null {
+	const local = parseSuggestedLocalTime(suggestedTime);
+	if (!local) return null;
+	const sourceZone = safeTimezone(timezone) ?? BEIJING_TIMEZONE;
+	return zonedTimeToUtc(local, sourceZone);
+}
+
+/**
+ * 判断已落盘的建议发送时间是否已经过去。
+ * 无法解析时返回 false（不触发重算，沿用现有「不生成提醒」路径）。
+ */
+export function isSuggestedTimeExpired(
+	suggestedTime: string | null | undefined,
+	timezone: string | null | undefined,
+	now: Date,
+): boolean {
+	const utc = suggestedTimeUtc(suggestedTime, timezone);
+	return utc !== null && utc.getTime() <= now.getTime();
 }
 
 /**

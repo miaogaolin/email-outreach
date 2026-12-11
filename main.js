@@ -938,7 +938,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         return true;
     }
     async acceptEmail(row) {
-        var _a, _b;
+        var _a, _b, _c, _d;
         const propertyName = this.settings.linkPropertyName || "AI开发信息";
         const aiFile = await this.reloadAIFile(row.filePath);
         const link = (_a = aiFile === null || aiFile === void 0 ? void 0 : aiFile.customerLink) !== null && _a !== void 0 ? _a : row.customerLink;
@@ -956,7 +956,28 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             }
         }
         const channels = await this.loadContactChannels(customer, row);
-        const updated = (0, ai_file_1.setEmailStatus)(row.record, "Accepted");
+        const now = new Date();
+        let suggestedTime = row.record.suggestedTime;
+        let timezone = row.record.timezone;
+        let timeReason = row.record.timeReason;
+        if ((0, send_time_1.isSuggestedTimeExpired)(suggestedTime, timezone, now)) {
+            const history = (0, send_time_1.sendHistoryFrom)((_b = customer === null || customer === void 0 ? void 0 : customer.fm) !== null && _b !== void 0 ? _b : {}, ((_c = aiFile === null || aiFile === void 0 ? void 0 : aiFile.emails) !== null && _c !== void 0 ? _c : []).filter((item) => item.id !== row.record.id));
+            const plan = (0, send_time_1.planSendTime)({
+                region: customer === null || customer === void 0 ? void 0 : customer.fm["地区"],
+                now,
+                history,
+                sequence: 0,
+            });
+            suggestedTime = plan.suggestedTime;
+            timezone = plan.timezone;
+            timeReason = plan.timeReason;
+        }
+        const updated = {
+            ...(0, ai_file_1.setEmailStatus)(row.record, "Accepted"),
+            suggestedTime,
+            timezone,
+            timeReason,
+        };
         const reminders = (0, reminder_1.buildEmailReminders)({
             customerName: row.customerName,
             customerLink: link !== null && link !== void 0 ? link : row.customerName,
@@ -1053,7 +1074,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             messages.push(`发送提醒生成失败：${reminderError}`);
         }
         else {
-            const time = (_b = reminders.email) === null || _b === void 0 ? void 0 : _b.time;
+            const time = (_d = reminders.email) === null || _d === void 0 ? void 0 : _d.time;
             messages.push(time ? `已生成发送提醒（北京时间 ${time}）` : "已生成渠道提醒");
             if (reminders.contacts.length > 0) {
                 messages.push(`及 ${reminders.contacts.length} 条渠道提醒`);
@@ -6273,7 +6294,10 @@ function selectionSummary(visibleKeys, selected) {
 __modules["src/core/send-time.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.parseSuggestedLocalTime = parseSuggestedLocalTime;
 exports.formatBeijingTime = formatBeijingTime;
+exports.suggestedTimeUtc = suggestedTimeUtc;
+exports.isSuggestedTimeExpired = isSuggestedTimeExpired;
 exports.resolveTimezone = resolveTimezone;
 exports.sendHistoryFrom = sendHistoryFrom;
 exports.planSendTime = planSendTime;
@@ -6461,13 +6485,10 @@ function safeTimezone(value) {
     }
 }
 /**
- * 把「客户当地时间 + 客户时区」换算成北京时间，用于界面展示。
- *
- * 落盘仍然保存客户当地时间 + 时区，这样跟进节奏和客户作息不变；
- * 展示时统一换算，避免团队每次自己心算时差。
+ * 解析 `YYYY-MM-DD HH:mm`（或 `T` 分隔）的客户当地时间。
+ * 日期/时间非法时返回 null。
  */
-function formatBeijingTime(suggestedTime, timezone) {
-    var _a;
+function parseSuggestedLocalTime(suggestedTime) {
     if (typeof suggestedTime !== "string")
         return null;
     const match = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/.exec(suggestedTime.trim());
@@ -6492,10 +6513,43 @@ function formatBeijingTime(suggestedTime, timezone) {
         check.getUTCDate() !== day) {
         return null;
     }
+    return { year, month, day, hour, minute };
+}
+/**
+ * 把「客户当地时间 + 客户时区」换算成北京时间，用于界面展示。
+ *
+ * 落盘仍然保存客户当地时间 + 时区，这样跟进节奏和客户作息不变；
+ * 展示时统一换算，避免团队每次自己心算时差。
+ */
+function formatBeijingTime(suggestedTime, timezone) {
+    var _a;
+    const local = parseSuggestedLocalTime(suggestedTime);
+    if (!local)
+        return null;
     const sourceZone = (_a = safeTimezone(timezone)) !== null && _a !== void 0 ? _a : BEIJING_TIMEZONE;
-    const target = zonedTimeToUtc({ year, month, day, hour, minute }, sourceZone);
+    const target = zonedTimeToUtc(local, sourceZone);
     const beijing = partsInZone(target, BEIJING_TIMEZONE);
     return `${formatDate(beijing)} ${pad(beijing.hour)}:${pad(beijing.minute)}`;
+}
+/**
+ * 把已落盘的客户当地建议发送时间换算成 UTC 瞬时；
+ * 无法解析或时区非法时返回 null。
+ */
+function suggestedTimeUtc(suggestedTime, timezone) {
+    var _a;
+    const local = parseSuggestedLocalTime(suggestedTime);
+    if (!local)
+        return null;
+    const sourceZone = (_a = safeTimezone(timezone)) !== null && _a !== void 0 ? _a : BEIJING_TIMEZONE;
+    return zonedTimeToUtc(local, sourceZone);
+}
+/**
+ * 判断已落盘的建议发送时间是否已经过去。
+ * 无法解析时返回 false（不触发重算，沿用现有「不生成提醒」路径）。
+ */
+function isSuggestedTimeExpired(suggestedTime, timezone, now) {
+    const utc = suggestedTimeUtc(suggestedTime, timezone);
+    return utc !== null && utc.getTime() <= now.getTime();
 }
 /**
  * 根据「地区」解析客户时区。

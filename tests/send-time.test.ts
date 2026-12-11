@@ -1,8 +1,10 @@
 import {
 	formatBeijingTime,
+	isSuggestedTimeExpired,
 	planSendTime,
 	resolveTimezone,
 	sendHistoryFrom,
+	suggestedTimeUtc,
 } from "../src/core/send-time";
 import { createEmailRecord } from "../src/core/ai-file";
 import type { EmailRecord } from "../src/core/types";
@@ -169,6 +171,58 @@ test("建议发送时间换算成北京时间展示", () => {
 		formatBeijingTime("不是时间", "America/New_York"),
 		null,
 		"无法解析返回 null",
+	);
+});
+
+test("suggestedTimeUtc 换算成 UTC 瞬时", () => {
+	assertEqual(
+		suggestedTimeUtc("2026-11-13 09:30", "America/New_York"),
+		new Date("2026-11-13T14:30:00.000Z"),
+		"EST 偏移",
+	);
+	assertEqual(
+		suggestedTimeUtc("2026-03-09 09:30", "America/New_York"),
+		new Date("2026-03-09T13:30:00.000Z"),
+		"EDT 偏移",
+	);
+	assertEqual(
+		suggestedTimeUtc("2026-11-13 09:30", "Mars/Olympus"),
+		new Date("2026-11-13T01:30:00.000Z"),
+		"未知时区回退北京时间",
+	);
+	assertEqual(
+		suggestedTimeUtc("不是时间", "America/New_York"),
+		null,
+		"无法解析返回 null",
+	);
+	assertEqual(
+		suggestedTimeUtc(null, "America/New_York"),
+		null,
+		"空值返回 null",
+	);
+});
+
+test("isSuggestedTimeExpired 判断是否过期", () => {
+	const now = new Date("2026-11-13T15:00:00Z"); // 纽约 10:00（EST）
+	assertEqual(
+		isSuggestedTimeExpired("2026-11-13 09:30", "America/New_York", now),
+		true,
+		"已过 09:30 算过期",
+	);
+	assertEqual(
+		isSuggestedTimeExpired("2026-11-13 11:00", "America/New_York", now),
+		false,
+		"未来时间不过期",
+	);
+	assertEqual(
+		isSuggestedTimeExpired("不是时间", "America/New_York", now),
+		false,
+		"无法解析不触发重算",
+	);
+	assertEqual(
+		isSuggestedTimeExpired(null, "America/New_York", now),
+		false,
+		"空值不触发重算",
 	);
 });
 
