@@ -14,7 +14,8 @@ import {
 	DEFAULT_EMAIL_SYSTEM_PROMPT,
 	DEFAULT_RULE_SYSTEM_PROMPT,
 } from "../core/prompt";
-import { getConfigProblems, getSmtpProblems, type WorkbenchMode } from "./settings";
+import { getConfigProblems, getSmtpProblems, DEFAULT_EMAIL_SIGNATURE, type WorkbenchMode } from "./settings";
+import { signaturePreviewHtml } from "../core/signature";
 import type { OutreachPluginApi } from "./plugin-api";
 import { confirm } from "./modals/confirm";
 
@@ -59,6 +60,7 @@ async function copyText(text: string): Promise<void> {
 
 export class EmailOutreachSettingTab extends PluginSettingTab {
 	private promptSaveTimer: number | null = null;
+	private signatureSaveTimer: number | null = null;
 
 	constructor(
 		app: App,
@@ -88,6 +90,7 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 
 	hide(): void {
 		this.flushPromptSave();
+		this.flushSignatureSave();
 		super.hide();
 	}
 
@@ -788,85 +791,102 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 			}`,
 		});
 
-		new Setting(containerEl)
-			.setName("默认抄送 / 密送")
-			.setDesc("每封邮件都会带上；邮件块里的 - cc: / - bcc: 会与这里合并并去重。逗号分隔。")
-			.addText((text) =>
-				text
-					.setPlaceholder("默认抄送")
-					.setValue(this.host.settings.defaultCc)
-					.onChange(async (value) => {
-						this.host.settings.defaultCc = value.trim();
-						await this.host.saveSettings();
-					}),
-			)
-			.addText((text) =>
-				text
-					.setPlaceholder("默认密送")
-					.setValue(this.host.settings.defaultBcc)
-					.onChange(async (value) => {
-						this.host.settings.defaultBcc = value.trim();
-						await this.host.saveSettings();
-					}),
-			);
+		this.renderSignatureSection(containerEl);
+	}
 
-		new Setting(containerEl)
-			.setName("默认附件目录")
-			.setDesc("该目录下的所有文件都会随每封邮件发出；留空表示不扫描目录。")
-			.addText((text) =>
-				text
-					.setPlaceholder("例如 附件")
-					.setValue(this.host.settings.attachmentsDir)
-					.onChange(async (value) => {
-						this.host.settings.attachmentsDir = value.trim();
-						await this.host.saveSettings();
-					}),
-			);
+	/** 签名很长：输入时先更新内存，停止输入后再落盘。 */
+	private updateSignatureSetting(value: string): void {
+		this.host.settings.emailSignatureHtml = value;
+		if (this.signatureSaveTimer !== null) {
+			window.clearTimeout(this.signatureSaveTimer);
+		}
+		this.signatureSaveTimer = window.setTimeout(() => {
+			this.signatureSaveTimer = null;
+			void this.host.saveSettings();
+		}, 500);
+	}
 
-		new Setting(containerEl)
-			.setName("额外默认附件")
-			.setDesc("文件路径，逗号分隔；每封邮件都会带上。邮件块里的 - attachments: 会与这里合并并去重。")
-			.addText((text) =>
-				text
-					.setPlaceholder("附件/报价单.pdf, 附件/产品目录.pdf")
-					.setValue(this.host.settings.defaultAttachments)
-					.onChange(async (value) => {
-						this.host.settings.defaultAttachments = value.trim();
-						await this.host.saveSettings();
-					}),
-			);
+	private flushSignatureSave(): void {
+		if (this.signatureSaveTimer === null) return;
+		window.clearTimeout(this.signatureSaveTimer);
+		this.signatureSaveTimer = null;
+		void this.host.saveSettings();
+	}
 
-		new Setting(containerEl)
-			.setName("附件上限")
-			.setDesc("超过任一上限就整封拒发（不会静默截断）。")
-			.addText((text) => {
-				text.inputEl.type = "number";
-				text
-					.setValue(String(this.host.settings.maxAttachments))
-					.onChange(async (value) => {
-						const count = Number.parseInt(value, 10);
-						if (Number.isFinite(count) && count >= 0 && count <= 50) {
-							this.host.settings.maxAttachments = count;
-							await this.host.saveSettings();
-						}
-					});
-			})
-			.addText((text) => {
-				text.inputEl.type = "number";
-				text
-					.setValue(String(this.host.settings.maxAttachmentMb))
-					.onChange(async (value) => {
-						const mb = Number.parseInt(value, 10);
-						if (Number.isFinite(mb) && mb >= 0 && mb <= 100) {
-							this.host.settings.maxAttachmentMb = mb;
-							await this.host.saveSettings();
-						}
-					});
-			});
+	/**
+	 * 邮件签名：一段 HTML，带「预览 / 代码」切换。
+	 * 预览直接用 innerHTML 渲染（渲染前已在 core 里剔掉 script/style/on*）。
+	 */
+	private renderSignatureSection(containerEl: HTMLElement): void {
+		new Setting(containerEl).setName("邮件签名").setHeading();
 		containerEl.createDiv({
 			cls: "eo-muted",
-			text: "上面两个数字：最多附件个数、单封邮件附件总大小（MB）。",
+			text: "发送时自动附加在正文末尾；不支持 HTML 的客户端用自动转换的纯文本版。清空即可关闭签名。正文只写到一句礼貌收尾，姓名/职位/联系方式全部由签名提供。",
 		});
+
+		const tabRow = containerEl.createDiv({ cls: "eo-signature-tabs" });
+		const previewTab = tabRow.createEl("button", { text: "预览" });
+		const codeTab = tabRow.createEl("button", { text: "代码" });
+
+		const textarea = containerEl.createEl("textarea", {
+			cls: "eo-signature-code",
+		});
+		textarea.rows = 14;
+		textarea.value = this.host.settings.emailSignatureHtml;
+
+		const previewEl = containerEl.createDiv({ cls: "eo-signature-preview" });
+
+		const renderPreview = (): void => {
+			const html = signaturePreviewHtml(textarea.value);
+			previewEl.empty();
+			if (!html) {
+				previewEl.createDiv({
+					cls: "eo-muted",
+					text: "（签名为空，发送时不会附加签名）",
+				});
+				return;
+			}
+			const wrap = previewEl.createDiv({ cls: "eo-signature-preview-inner" });
+			wrap.innerHTML = html;
+		};
+
+		const show = (mode: "preview" | "code"): void => {
+			const preview = mode === "preview";
+			previewTab.toggleClass("is-active", preview);
+			codeTab.toggleClass("is-active", !preview);
+			textarea.hidden = preview;
+			previewEl.hidden = !preview;
+			if (preview) renderPreview();
+		};
+
+		previewTab.addEventListener("click", () => show("preview"));
+		codeTab.addEventListener("click", () => show("code"));
+		textarea.addEventListener("input", () => {
+			this.updateSignatureSetting(textarea.value);
+			if (!previewEl.hidden) renderPreview();
+		});
+
+		const actions = containerEl.createDiv({ cls: "eo-prompt-actions" });
+		actions.createEl("button", { text: "恢复默认签名" }).addEventListener(
+			"click",
+			() => {
+				textarea.value = DEFAULT_EMAIL_SIGNATURE;
+				this.updateSignatureSetting(textarea.value);
+				this.flushSignatureSave();
+				if (!previewEl.hidden) renderPreview();
+			},
+		);
+		actions.createEl("button", { text: "清空（关闭签名）" }).addEventListener(
+			"click",
+			() => {
+				textarea.value = "";
+				this.updateSignatureSetting("");
+				this.flushSignatureSave();
+				if (!previewEl.hidden) renderPreview();
+			},
+		);
+
+		show("preview");
 	}
 
 	/** 设置页最底部：AI 请求日志。 */

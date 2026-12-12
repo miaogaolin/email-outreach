@@ -19,15 +19,12 @@ import {
 	formatContactLogDate,
 } from "../core/contact-log";
 import { isoNow, joinPath } from "../core/filenames";
-import {
-	composeMail,
-	envelopeRecipients,
-	type MailComposeDefaults,
-} from "../core/mail-compose";
+import { composeMail } from "../core/mail-compose";
 import { markdownToEmailHtml } from "../core/markdown-html";
 import { buildMimeMessage, type MimePartAttachment } from "../core/mime";
 import { mimeTypeForPath } from "../core/mime-types";
 import { markEmailReminderSentInContent } from "../core/reminder";
+import { prepareSignature } from "../core/signature";
 import {
 	latestFailureFor,
 	parseSendLog,
@@ -147,22 +144,8 @@ export class MailSender {
 		};
 	}
 
-	private composeDefaults(settings: Settings): MailComposeDefaults {
-		return {
-			cc: settings.defaultCc,
-			bcc: settings.defaultBcc,
-			attachmentsDir: settings.attachmentsDir,
-			defaultAttachments: settings.defaultAttachments,
-			maxAttachments: settings.maxAttachments,
-			maxAttachmentMb: settings.maxAttachmentMb,
-			fromEmail: settings.smtpFromEmail.trim(),
-		};
-	}
-
-	private defaultAttachmentFiles(settings: Settings): string[] {
-		const dir = settings.attachmentsDir.trim();
-		if (!dir) return [];
-		return this.host.adapter.listFiles(dir).map((file) => file.path);
+	private signature() {
+		return prepareSignature(this.host.getSettings().emailSignatureHtml);
 	}
 
 	private async readBytes(path: string): Promise<Uint8Array> {
@@ -218,14 +201,13 @@ export class MailSender {
 				});
 			}
 
-			// 2. 组装内容（附件/抄送/正文图片都在这里校验）。
+			// 2. 组装内容（附件、正文图片、签名都在这里处理与校验）。
 			const draft = composeMail({
 				record,
-				defaults: this.composeDefaults(settings),
-				dirFiles: this.defaultAttachmentFiles(settings),
 				resolveImagePath: (target) =>
 					this.host.adapter.resolveLinkPath(target, row.filePath),
 				statFile: (path) => this.host.adapter.fileSize(path),
+				signature: this.signature(),
 			});
 			if (!draft.ok) {
 				return await this.fail(row, trigger, "compose", startedAt, {
@@ -262,8 +244,6 @@ export class MailSender {
 					email: fromEmail,
 				},
 				to: draft.to,
-				cc: draft.cc,
-				bcc: draft.bcc,
 				replyTo: settings.smtpReplyTo.trim() || null,
 				subject: draft.subject,
 				text: draft.textBody,
@@ -277,7 +257,7 @@ export class MailSender {
 				config,
 				envelope: {
 					from: fromEmail,
-					recipients: envelopeRecipients(draft),
+					recipients: draft.to,
 				},
 				message,
 			});
@@ -291,9 +271,8 @@ export class MailSender {
 				filePath: row.filePath,
 				emailId,
 				to: draft.to,
-				ccCount: draft.cc.length,
-				bccCount: draft.bcc.length,
 				attachmentCount: draft.attachments.length + draft.inlineImages.length,
+				warnings: draft.warnings,
 				ok: true,
 				stage: null,
 				reply: result.reply.text,
@@ -328,9 +307,8 @@ export class MailSender {
 			filePath: row.filePath,
 			emailId: row.record.id,
 			to: [row.record.email],
-			ccCount: 0,
-			bccCount: 0,
 			attachmentCount: 0,
+			warnings: [],
 			ok: false,
 			stage,
 			reply: null,
@@ -506,11 +484,10 @@ export class MailSender {
 		try {
 			const draft = composeMail({
 				record,
-				defaults: this.composeDefaults(settings),
-				dirFiles: this.defaultAttachmentFiles(settings),
 				resolveImagePath: (target) =>
 					this.host.adapter.resolveLinkPath(target, ""),
 				statFile: (path) => this.host.adapter.fileSize(path),
+				signature: this.signature(),
 			});
 			if (!draft.ok) return { ok: false, reason: draft.reason, permanent: true };
 
@@ -538,8 +515,6 @@ export class MailSender {
 					email: fromEmail,
 				},
 				to: [fromEmail],
-				cc: draft.cc,
-				bcc: draft.bcc,
 				replyTo: settings.smtpReplyTo.trim() || null,
 				subject: draft.subject,
 				text: draft.textBody,
@@ -559,9 +534,8 @@ export class MailSender {
 				filePath: "",
 				emailId: "",
 				to: [fromEmail],
-				ccCount: draft.cc.length,
-				bccCount: draft.bcc.length,
 				attachmentCount: draft.attachments.length + draft.inlineImages.length,
+				warnings: draft.warnings,
 				ok: true,
 				stage: null,
 				reply: result.reply.text,
@@ -577,9 +551,8 @@ export class MailSender {
 				filePath: "",
 				emailId: "",
 				to: [fromEmail],
-				ccCount: 0,
-				bccCount: 0,
 				attachmentCount: 0,
+				warnings: [],
 				ok: false,
 				stage: failure.stage,
 				reply: null,

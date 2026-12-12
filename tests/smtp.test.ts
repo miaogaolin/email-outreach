@@ -304,6 +304,55 @@ test("正文里的点号行被转义，收件人去重", async () => {
 	assert(dataPayload?.includes("\r\n..hidden") === true, "行首点号加倍");
 });
 
+test("服务器广告 SIZE 且编码后超限时，MAIL FROM 前就报永久错误", async () => {
+	const tiny = "250-smtp.example.com\r\n250-SIZE 200\r\n250 AUTH PLAIN";
+	const transport = new ScriptedTransport(["220 ready", tiny, "235 ok"]);
+	let captured: unknown = null;
+	try {
+		await sendMail(transport, {
+			config: config({ security: "none" }),
+			envelope: { from: "zoe@example.com", recipients: ["a@b.com"] },
+			message: `Subject: ${"x".repeat(400)}\r\n\r\nbody\r\n`,
+		});
+	} catch (error) {
+		captured = error;
+	}
+	const failure = describeSmtpFailure(captured);
+	assertEqual(failure.stage, "mail", "阶段 mail");
+	assertEqual(failure.permanent, true, "永久错误");
+	assert(
+		failure.message.includes("附件过大"),
+		`要给出附件过大提示（实际：${failure.message}）`,
+	);
+	assert(
+		!transport.commands().some((line) => line.startsWith("MAIL FROM")),
+		"没有真的发 MAIL FROM",
+	);
+});
+
+test("服务器没广告 SIZE 时不做预检", async () => {
+	const noSize = "250-smtp.example.com\r\n250 AUTH PLAIN";
+	const transport = new ScriptedTransport([
+		"220 ready",
+		noSize,
+		"235 ok",
+		"250 ok",
+		"250 ok",
+		"354 go",
+		"250 queued",
+		"221 bye",
+	]);
+	await sendMail(transport, {
+		config: config({ security: "none" }),
+		envelope: { from: "zoe@example.com", recipients: ["a@b.com"] },
+		message: `Subject: ${"x".repeat(400)}\r\n\r\nbody\r\n`,
+	});
+	assert(
+		transport.commands().some((line) => line.startsWith("MAIL FROM")),
+		"正常发 MAIL FROM",
+	);
+});
+
 test("空收件人列表直接失败", async () => {
 	const transport = new ScriptedTransport([]);
 	let captured: unknown = null;

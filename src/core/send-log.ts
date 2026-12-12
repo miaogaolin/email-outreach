@@ -18,9 +18,9 @@ export interface SendLogEntry {
 	filePath: string;
 	emailId: string;
 	to: string[];
-	ccCount: number;
-	bccCount: number;
 	attachmentCount: number;
+	/** 被丢弃的附件 / 正文图片原因。 */
+	warnings: string[];
 	ok: boolean;
 	/** greeting/ehlo/starttls/auth/mail/rcpt/data/network/compose… */
 	stage: string | null;
@@ -79,9 +79,8 @@ export function parseSendLog(raw: string): SendLogEntry[] {
 			filePath: asString(record.filePath),
 			emailId: asString(record.emailId),
 			to: asStringArray(record.to),
-			ccCount: asNumber(record.ccCount),
-			bccCount: asNumber(record.bccCount),
 			attachmentCount: asNumber(record.attachmentCount),
+			warnings: asStringArray(record.warnings),
 			ok: record.ok === true,
 			stage: typeof record.stage === "string" ? record.stage : null,
 			reply: typeof record.reply === "string" ? record.reply : null,

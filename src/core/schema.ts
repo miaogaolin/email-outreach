@@ -2,6 +2,7 @@ import {
 	isKnownLanguage,
 	isPlausibleLanguageCode,
 } from "./language";
+import { parseAIAttachments, stripMissingBodyImages } from "./attachments";
 import { summaryWarnings } from "./summary";
 import type { EmailDraft } from "./types";
 import { MAX_EMAILS_PER_CUSTOMER } from "./types";
@@ -10,6 +11,11 @@ export interface ValidationContext {
 	contactIds: Set<string>;
 	contactEmails: Map<string, string[]>;
 	maxBodyChars: number;
+	/**
+	 * 把附件/图片路径解析成真实 vault 路径；解析不到返回 null。
+	 * 不传时跳过存在性校验（单测用）。
+	 */
+	resolveAttachment?: (path: string) => string | null;
 }
 
 export interface ValidationIssue {
@@ -187,6 +193,18 @@ function parseEmailDraft(
 		return { draft: null, issues, warnings };
 	}
 
+	// 正文里的图片必须真实存在：找不到就删掉引用（保留文字邮件），不让一封图片写错永远发不出去。
+	if (ctx.resolveAttachment) {
+		const cleanup = stripMissingBodyImages(body, ctx.resolveAttachment);
+		for (const target of cleanup.removed) {
+			warnings.push(`${field}.body：正文图片找不到，已移除 ${target}`);
+		}
+		body = cleanup.body;
+		if (!body.trim()) {
+			warnings.push(`${field}.body：清理无效图片后正文为空，请检查`);
+		}
+	}
+
 	const summary =
 		asString(emailRaw.email_summary_zh) ??
 		asString(emailRaw.emailSummaryZh) ??
@@ -200,6 +218,15 @@ function parseEmailDraft(
 	}
 	warnings.push(...summaryWarnings(summary, subject));
 
+	// 附件由 AI 按指令文件规则选择；不存在/超量的丢弃并告警，不影响这封邮件本身。
+	const parsedAttachments = parseAIAttachments(
+		emailRaw.attachments ?? emailRaw.attachment,
+		ctx.resolveAttachment,
+	);
+	for (const warning of parsedAttachments.warnings) {
+		warnings.push(`${field}.attachments：${warning}`);
+	}
+
 	seenContacts.add(contactId);
 	seenEmails.add(normalizedEmail);
 	return {
@@ -209,6 +236,7 @@ function parseEmailDraft(
 			emailSummaryZh: summary,
 			subject,
 			body,
+			attachments: parsedAttachments.paths,
 		},
 		issues,
 		warnings,

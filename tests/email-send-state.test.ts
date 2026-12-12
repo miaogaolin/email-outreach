@@ -1,7 +1,9 @@
 import {
 	appendEmailToContent,
 	createEmailRecord,
+	emailAttachments,
 	parseCustomerAIFile,
+	removeLegacyMailMetaInContent,
 	renderEmailBlock,
 	setEmailMeta,
 	setEmailSent,
@@ -57,31 +59,82 @@ test("setEmailSent 写入 sent / sent_at，且文件往返一致", () => {
 	assert(again.includes("- sent: true"), "渲染结果稳定");
 });
 
-test("setEmailMeta 写入 cc / bcc / attachments 并保留其它元数据", () => {
+test("createEmailRecord 把 AI 选的附件写成双链元数据", () => {
+	const base = setEmailStatus(
+		createEmailRecord({
+			contactRaw: "Fredy",
+			email: "fredy@example.com",
+			language: "es",
+			languageLabel: "西班牙语",
+			summaryZh: "首封",
+			subject: "Hola",
+			body: "Hola,\n\nSaludos,",
+			suggestedTime: "2026-12-10 09:30",
+			timezone: "America/Lima",
+			timeReason: "工作日 09:30",
+			attachments: ["附件/产品目录.pdf", "附件/手套.png"],
+		}),
+		"Accepted",
+	);
+	const content = appendEmailToContent(null, "客户 B", base);
+	const parsed = parseCustomerAIFile(content).file.emails[0]!;
+	assertEqual(
+		parsed.extraMeta["attachments"],
+		"[[附件/产品目录.pdf]], [[附件/手套.png]]",
+		"写成双链",
+	);
+	assert(
+		content.includes("- attachments: [[附件/产品目录.pdf]], [[附件/手套.png]]"),
+		"文件里有 attachments 行",
+	);
+	assertEqual(
+		emailAttachments(parsed),
+		["附件/产品目录.pdf", "附件/手套.png"],
+		"再解析回路径",
+	);
+});
+
+test("setEmailMeta 只改附件并保留其它元数据", () => {
 	const record = { ...acceptedRecord(), extraMeta: { note: "keep" } };
 	const withMeta = setEmailMeta(record, {
-		cc: "boss@ppemax.com, helper@ppemax.com",
-		bcc: "archive@ppemax.com",
-		attachments: "附件/产品目录.pdf",
+		attachments: "[[附件/产品目录.pdf]]",
 	});
 	const content = appendEmailToContent(null, "客户 B", withMeta);
 	const parsed = parseCustomerAIFile(content).file.emails[0]!;
-
-	assertEqual(parsed.extraMeta["cc"], "boss@ppemax.com, helper@ppemax.com", "cc");
-	assertEqual(parsed.extraMeta["bcc"], "archive@ppemax.com", "bcc");
-	assertEqual(parsed.extraMeta["attachments"], "附件/产品目录.pdf", "attachments");
+	assertEqual(parsed.extraMeta["attachments"], "[[附件/产品目录.pdf]]", "attachments");
 	assertEqual(parsed.extraMeta["note"], "keep", "其它元数据不丢");
-	assert(content.includes("- cc: boss@ppemax.com, helper@ppemax.com"), "文件里有 cc 行");
 });
 
-test("setEmailMeta 传空字符串会删除该键", () => {
+test("setEmailMeta 传空字符串会删除 attachments 行", () => {
 	const record = setEmailMeta(acceptedRecord(), {
-		cc: "boss@ppemax.com",
-		attachments: "附件/a.pdf",
+		attachments: "[[附件/a.pdf]]",
 	});
-	const cleared = setEmailMeta(record, { cc: "", attachments: "" });
-	assertEqual(Object.keys(cleared.extraMeta).length, 0, "键被删除");
-	assert(!renderEmailBlock(cleared).includes("- cc:"), "不再渲染 cc 行");
+	const cleared = setEmailMeta(record, { attachments: "" });
+	assertEqual("attachments" in cleared.extraMeta, false, "键被删除");
+	assert(!renderEmailBlock(cleared).includes("- attachments:"), "不再渲染该行");
+});
+
+test("removeLegacyMailMetaInContent 清掉 cc / bcc 行且幂等", () => {
+	const record = {
+		...acceptedRecord(),
+		extraMeta: {
+			cc: "boss@ppemax.com",
+			bcc: "archive@ppemax.com",
+			attachments: "[[附件/a.pdf]]",
+		},
+	};
+	const content = appendEmailToContent(null, "客户 C", record);
+	assert(content.includes("- cc: boss@ppemax.com"), "先确认有旧字段");
+
+	const cleaned = removeLegacyMailMetaInContent(content);
+	assert(!cleaned.includes("- cc:"), "cc 行被删除");
+	assert(!cleaned.includes("- bcc:"), "bcc 行被删除");
+	assert(cleaned.includes("- attachments: [[附件/a.pdf]]"), "attachments 保留");
+	assertEqual(
+		removeLegacyMailMetaInContent(cleaned),
+		cleaned,
+		"再次调用不改内容",
+	);
 });
 
 test("发送成功同时勾选提醒并写 sent 标记", () => {

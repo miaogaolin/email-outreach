@@ -47,7 +47,7 @@ export interface SmtpTransport {
 
 export interface SmtpEnvelope {
 	from: string;
-	/** 收件人（含 To/Cc/Bcc，Bcc 只出现在信封里）。 */
+	/** 信封收件人（本插件只发单收件人，保留数组以便将来扩展）。 */
 	recipients: string[];
 }
 
@@ -382,7 +382,18 @@ class SmtpSession {
 
 	async mailFrom(from: string, message: string): Promise<void> {
 		const size = this.capabilities.size;
-		const sizeArg = size ? ` SIZE=${utf8Encode(message).length}` : "";
+		const bytes = utf8Encode(message).length;
+		// base64 会把附件放大 ~33%；服务器广告了 SIZE 就在 MAIL FROM 前预判，
+		// 免得白连到 DATA 阶段才收 552。
+		if (size && bytes > size) {
+			throw new SmtpError(
+				"mail",
+				null,
+				`附件过大：本封编码后 ${(bytes / (1024 * 1024)).toFixed(1)} MB，服务器上限 ${(size / (1024 * 1024)).toFixed(1)} MB`,
+				true,
+			);
+		}
+		const sizeArg = size ? ` SIZE=${bytes}` : "";
 		await this.command(`MAIL FROM:<${from}>${sizeArg}`, [250]);
 	}
 

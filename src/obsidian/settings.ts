@@ -1,7 +1,29 @@
 import type { FilterConfig } from "../core/filters";
 import type { GenerationFilter } from "../core/generation";
 import type { TableColumnWidths } from "../core/column-widths";
+import { MAX_SIGNATURE_CHARS } from "../core/signature";
 import type { SmtpSecurity } from "../core/smtp";
+
+/**
+ * 默认邮件签名（当前在用的 Zoe Zhang 签名）。
+ *
+ * 发送时附加在 HTML 正文末尾；纯文本 part 由 `htmlToPlainText` 自动推导。
+ * 在设置页里可以整体替换，清空即关闭签名。
+ */
+export const DEFAULT_EMAIL_SIGNATURE = `<table style="font-family: 'Segoe UI', 'Helvetica Neue', Arial, sans-serif; font-size: 14px; color: #333; max-width: 600px; background: #fafbfc; border-radius: 8px; padding: 20px 24px; border: 1px solid #e5e7eb;">
+<tbody>
+<tr>
+<td>
+<div style="margin-bottom: 12px;"><span style="font-size: 20px; font-weight: bold; color: #111827;">Zoe Zhang</span> <span style="color: #6b7280; margin: 0 8px;">|</span> <span style="font-size: 14px; font-weight: 600; color: #3182ce;">Business Development Manager&nbsp;</span></div>
+<div style="font-size: 14px; color: #4b5563; margin-bottom: 16px;">Xi'an PPE Max Co., Ltd</div>
+<div style="font-size: 13px; color: #6b7280; line-height: 1.6;">
+<div style="margin-bottom: 4px;"><span style="display: inline-block; width: 220px;"> 🌐 <a style="color: #3182ce; text-decoration: none;" href="https://www.ppemax.com/">www.ppemax.com</a> </span>📧 sales8@ppemax.com</div>
+<div><span style="display: inline-block; width: 220px;"> 📞 Tel/WhatsApp: +86 18113979276 </span>💬 WeChat: PPEMAX</div>
+</div>
+</td>
+</tr>
+</tbody>
+</table>`;
 import {
 	DEFAULT_EMAIL_SYSTEM_PROMPT,
 	DEFAULT_RULE_SYSTEM_PROMPT,
@@ -75,14 +97,8 @@ export interface Settings {
 	smtpTimeoutMs: number;
 	/** 开：到点的已验收邮件自动发出；关：只能在列表/弹窗里手动发。 */
 	autoSendEnabled: boolean;
-	defaultCc: string;
-	defaultBcc: string;
-	/** 默认附件目录（目录下所有文件随邮件发出）。 */
-	attachmentsDir: string;
-	/** 额外默认附件（文件或目录，逗号分隔）。 */
-	defaultAttachments: string;
-	maxAttachments: number;
-	maxAttachmentMb: number;
+	/** 发送时自动附加的 HTML 签名；空字符串 = 不附加。 */
+	emailSignatureHtml: string;
 
 	// Session-ish state that must survive restarts
 	selectedCustomers: string[];
@@ -134,12 +150,7 @@ export const DEFAULT_SETTINGS: Settings = {
 	smtpReplyTo: "",
 	smtpTimeoutMs: 20000,
 	autoSendEnabled: false,
-	defaultCc: "",
-	defaultBcc: "",
-	attachmentsDir: "",
-	defaultAttachments: "",
-	maxAttachments: 10,
-	maxAttachmentMb: 20,
+	emailSignatureHtml: DEFAULT_EMAIL_SIGNATURE,
 
 	selectedCustomers: [],
 };
@@ -217,8 +228,8 @@ function clampNumber(
 }
 
 /**
- * 手改坏的 data.json 不能把 SMTP 配置搞成 NaN：端口、超时、附件上限都夹到合理区间，
- * 加密方式非法时回落 STARTTLS。
+ * 手改坏的 data.json 不能把 SMTP 配置搞成 NaN：端口、超时、上限都夹到合理区间，
+ * 加密方式非法时回落 STARTTLS，签名过长时截断。
  */
 export function normalizeSmtpSettings(settings: Settings): void {
 	settings.smtpPort = clampNumber(settings.smtpPort, 587, 1, 65535);
@@ -228,20 +239,16 @@ export function normalizeSmtpSettings(settings: Settings): void {
 		3000,
 		120000,
 	);
-	settings.maxAttachments = clampNumber(
-		settings.maxAttachments,
-		DEFAULT_SETTINGS.maxAttachments,
-		0,
-		50,
-	);
-	settings.maxAttachmentMb = clampNumber(
-		settings.maxAttachmentMb,
-		DEFAULT_SETTINGS.maxAttachmentMb,
-		0,
-		100,
-	);
 	if (!SMTP_SECURITY_VALUES.includes(settings.smtpSecurity)) {
 		settings.smtpSecurity = DEFAULT_SETTINGS.smtpSecurity;
+	}
+	if (typeof settings.emailSignatureHtml !== "string") {
+		settings.emailSignatureHtml = "";
+	} else if (settings.emailSignatureHtml.length > MAX_SIGNATURE_CHARS) {
+		settings.emailSignatureHtml = settings.emailSignatureHtml.slice(
+			0,
+			MAX_SIGNATURE_CHARS,
+		);
 	}
 	for (const key of [
 		"smtpHost",
@@ -249,10 +256,6 @@ export function normalizeSmtpSettings(settings: Settings): void {
 		"smtpFromName",
 		"smtpFromEmail",
 		"smtpReplyTo",
-		"defaultCc",
-		"defaultBcc",
-		"attachmentsDir",
-		"defaultAttachments",
 	] as const) {
 		if (typeof settings[key] !== "string") settings[key] = "";
 	}

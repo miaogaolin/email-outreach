@@ -8,8 +8,10 @@ import {
 	analysisRecordToResult,
 	addEmailVersion,
 	currentEmailVersion,
+	emailAttachments,
 	emailHeadingText,
 	parseCustomerAIFile,
+	removeLegacyMailMetaInContent,
 	setEmailStatus,
 	setEmailMeta,
 	type EmailMetaPatch,
@@ -1326,6 +1328,7 @@ export default class EmailOutreachPlugin
 			summaryZh: updated.summaryZh,
 			suggestedTime: updated.suggestedTime,
 			timezone: updated.timezone,
+			attachments: emailAttachments(updated),
 			channels,
 		});
 
@@ -1482,13 +1485,14 @@ export default class EmailOutreachPlugin
 		this.refreshWorkbenchViews();
 	}
 
-	/** 保存抄送 / 密送 / 附件元数据（审核弹窗用）。 */
+	/** 保存附件元数据（审核弹窗用）。 */
 	async saveEmailMeta(row: EmailRow, patch: EmailMetaPatch): Promise<void> {
 		await this.emailStore.saveRecord(
 			row.filePath,
 			setEmailMeta(row.record, patch),
+			removeLegacyMailMetaInContent,
 		);
-		new Notice("已保存抄送 / 附件设置");
+		new Notice("已保存附件设置");
 		await this.refreshEmailList();
 	}
 
@@ -1522,6 +1526,10 @@ export default class EmailOutreachPlugin
 		};
 	}
 
+	signatureEnabled(): boolean {
+		return this.settings.emailSignatureHtml.trim() !== "";
+	}
+
 	isEmailSendable(row: EmailRow): boolean {
 		return isSendable(row) && !this.mailSender.sendingKeys().has(row.key);
 	}
@@ -1551,7 +1559,9 @@ export default class EmailOutreachPlugin
 			try {
 				const content = await this.adapter.read(file.path);
 				// 用户手动删除任务行后可能留下孤立标记；先清掉，再处理旧格式转换。
-				const cleaned = cleanupOrphanReminderMarkersInContent(content);
+				const cleaned = removeLegacyMailMetaInContent(
+					cleanupOrphanReminderMarkersInContent(content),
+				);
 				// 上一版把 WhatsApp 链接写进了正文；渲染层接管前幂等清掉。
 				const stripped = stripInsertedWhatsAppLinksInContent(cleaned);
 				const parsed = parseCustomerAIFile(stripped);
@@ -1610,6 +1620,7 @@ export default class EmailOutreachPlugin
 							summaryZh: record.summaryZh,
 							suggestedTime: record.suggestedTime,
 							timezone: record.timezone,
+							attachments: emailAttachments(record),
 							channels,
 						});
 						if (!reminders.email) {

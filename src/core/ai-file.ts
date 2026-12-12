@@ -1,4 +1,5 @@
 import { isoNow, shortStamp } from "./filenames";
+import { parseAttachmentLinks, toAttachmentLinks } from "./attachments";
 import { parseSingleWikilink } from "./wikilinks";
 import type {
 	AnalysisRecord,
@@ -771,13 +772,11 @@ export function setEmailSent(
 }
 
 export interface EmailMetaPatch {
-	cc?: string;
-	bcc?: string;
 	attachments?: string;
 }
 
 /**
- * 修改抄送 / 密送 / 附件这几个可选的邮件元数据。
+ * 修改附件元数据（`- attachments:` 行）。
  *
  * 走 `extraMeta`：不新增必填字段，旧文件不受影响；空字符串表示删除该键，
  * 让渲染结果回到「没有这一行」。
@@ -787,14 +786,37 @@ export function setEmailMeta(
 	patch: EmailMetaPatch,
 ): EmailRecord {
 	const extraMeta: Record<string, string> = { ...record.extraMeta };
-	for (const key of ["cc", "bcc", "attachments"] as const) {
-		const value = patch[key];
-		if (value === undefined) continue;
+	const value = patch.attachments;
+	if (value !== undefined) {
 		const trimmed = value.trim();
-		if (trimmed) extraMeta[key] = trimmed;
-		else delete extraMeta[key];
+		if (trimmed) extraMeta["attachments"] = trimmed;
+		else delete extraMeta["attachments"];
 	}
 	return { ...record, extraMeta };
+}
+
+/** 这封邮件带哪些附件（已归一化的 vault 路径）。 */
+export function emailAttachments(record: EmailRecord): string[] {
+	return parseAttachmentLinks(record.extraMeta["attachments"]);
+}
+
+/**
+ * 清掉已下线的抄送/密送元数据（v0.5.0 写过 `- cc:` / `- bcc:` 行）。
+ * 幂等；没有这两个键时原样返回，调用方可以据此跳过写盘。
+ */
+export function removeLegacyMailMetaInContent(content: string): string {
+	const parsed = parseCustomerAIFile(content);
+	let changed = false;
+	for (const email of parsed.file.emails) {
+		for (const key of ["cc", "bcc"] as const) {
+			if (key in email.extraMeta) {
+				delete email.extraMeta[key];
+				changed = true;
+			}
+		}
+	}
+	if (!changed) return content;
+	return renderCustomerAIFile(parsed.file);
 }
 
 export function nextEmailId(emails: EmailRecord[]): string {	let max = 0;
@@ -827,6 +849,8 @@ export interface NewEmailInput {
 	suggestedTime: string | null;
 	timezone: string | null;
 	timeReason: string | null;
+	/** AI 选择的附件（vault 路径）；写入 `- attachments:` 双链行。 */
+	attachments?: string[];
 	now?: Date;
 }
 
@@ -835,6 +859,7 @@ export function createEmailRecord(input: NewEmailInput): EmailRecord {
 	const iso = isoNow(now);
 	const stamp = shortStamp(now);
 	const id = "001";
+	const attachmentLinks = toAttachmentLinks(input.attachments ?? []);
 	return {
 		id,
 		contact: input.contactRaw,
@@ -855,7 +880,10 @@ export function createEmailRecord(input: NewEmailInput): EmailRecord {
 		versions: [
 			makeEmailVersion(1, "Generated", "", input.subject, input.body, stamp),
 		],
-		extraMeta: {},
+		extraMeta:
+			attachmentLinks.length > 0
+				? { attachments: attachmentLinks.join(", ") }
+				: {},
 	};
 }
 

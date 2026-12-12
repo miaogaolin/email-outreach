@@ -63,7 +63,7 @@ export interface OutreachPluginApi {
 	sendEmail(row: EmailRow): Promise<SendOutcomeLike>;
 	/** 把当前到期的邮件发出去。 */
 	sendDueEmails(): Promise<void>;
-	/** 保存邮件块的 cc / bcc / attachments 元数据。 */
+	/** 保存邮件块的 attachments 元数据。 */
 	saveEmailMeta(row: EmailRow, patch: EmailMetaPatch): Promise<void>;
 	/** 测试 SMTP 连接，返回一句话结果。 */
 	testSmtp(): Promise<string>;

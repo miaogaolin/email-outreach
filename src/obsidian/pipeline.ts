@@ -1,11 +1,15 @@
 import { findContact } from "../core/contact-parser";
 import {
+	buildAttachmentCatalog,
+	extractKnowledgeFileRefs,
+} from "../core/attachments";
+import {
 	analysisRecordToResult,
 	appendEmailsToContent,
 	createEmailRecord,
 	parseCustomerAIFile,
 } from "../core/ai-file";
-import { aiFilePath, isoNow, sanitizeFileName } from "../core/filenames";
+import { aiFilePath, isoNow, joinPath, normalizeDir, sanitizeFileName } from "../core/filenames";
 import { guessLanguage, languageLabel } from "../core/language";
 import {
 	buildEmailUserPrompt,
@@ -208,6 +212,45 @@ export class Pipeline {
 		};
 	}
 
+	private catalogCache: {
+		dirFiles: string[];
+		knowledgeFiles: string[];
+	} | null = null;
+
+	/**
+	 * 附件候选来源（无需任何设置）：
+	 * ① 输出目录下 `附件/` 的文件；② 知识库正文里点名的文件。
+	 * 两者合并去重后交给 AI。
+	 */
+	private catalogSources(): { dirFiles: string[]; knowledgeFiles: string[] } {
+		if (this.catalogCache) return this.catalogCache;
+		const dir = normalizeDir(this.deps.settings.outputDir);
+		const attachmentDir = dir ? joinPath(dir, "附件") : "";
+		const dirFiles = attachmentDir
+			? this.deps.adapter
+					.listFiles(attachmentDir)
+					.map((file) => file.path)
+					.filter((path) => !/\.md$/i.test(path))
+			: [];
+		const knowledgeFiles: string[] = [];
+		const bundle = this.deps.knowledge;
+		for (const content of [
+			bundle.mainContent,
+			...bundle.articles.map((article) => article.content),
+		]) {
+			for (const ref of extractKnowledgeFileRefs(content)) {
+				// 只把能解析成真实文件的引用列给 AI，避免候选里混进已改名的路径。
+				const resolved = this.deps.adapter.resolveLinkPath(
+					ref,
+					bundle.mainPath,
+				);
+				if (resolved) knowledgeFiles.push(resolved);
+			}
+		}
+		this.catalogCache = { dirFiles, knowledgeFiles };
+		return this.catalogCache;
+	}
+
 	private async processCustomer(
 		customer: CustomerRecord,
 		options: PipelineOptions,
@@ -215,6 +258,10 @@ export class Pipeline {
 	): Promise<EmailRunResult> {
 		const settings = this.deps.settings;
 		const adapter = this.deps.adapter;
+		// 附件候选清单每次都算一遍代价很小，但缓存到本次运行能省一次文件扫描。
+		const attachmentCatalog = buildAttachmentCatalog(this.catalogSources());
+		const resolveAttachment = (path: string): string | null =>
+			adapter.resolveLinkPath(path, customer.path);
 		const payload = await this.deps.repo.load(
 			customer,
 			Math.max(500, settings.truncateBodyChars),
@@ -268,6 +315,7 @@ export class Pipeline {
 				contacts.map((contact) => [contact.id, contact.emails]),
 			),
 			maxBodyChars: EMAIL_MAX_CHARS,
+			resolveAttachment,
 		};
 
 		const aiPath = aiFilePath(settings.outputDir, customer.name);
@@ -328,6 +376,7 @@ export class Pipeline {
 			analysis: existingAnalysis,
 			language,
 			maxEmails: MAX_EMAILS_PER_CUSTOMER,
+			attachmentCatalog,
 			focusContactId: null,
 			emailHistory: existingEmails,
 		});
@@ -419,6 +468,7 @@ export class Pipeline {
 					suggestedTime: plan.suggestedTime,
 					timezone: plan.timezone,
 					timeReason: plan.timeReason,
+					attachments: draft.attachments,
 				}),
 			);
 		});

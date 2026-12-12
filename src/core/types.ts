@@ -80,6 +80,8 @@ export interface EmailDraft {
 	emailSummaryZh: string;
 	subject: string;
 	body: string;
+	/** AI 选择的附件（vault 路径，已校验存在；可能为空）。 */
+	attachments: string[];
 }
 
 /** 每个客户每次最多生成多少封邮件。 */

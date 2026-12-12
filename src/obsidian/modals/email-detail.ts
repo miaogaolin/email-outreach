@@ -1,6 +1,7 @@
 import { App, Modal, Notice } from "obsidian";
 import {
 	currentEmailVersion,
+	emailAttachments,
 	emailUpdatedAt,
 	versionSnapshotText,
 } from "../../core/ai-file";
@@ -24,15 +25,14 @@ export interface EmailDetailHost {
 	getRow(key: string): EmailRow | null;
 	getAIFile(path: string): CustomerAIFile | null;
 	saveEmailEdit(row: EmailRow, subject: string, body: string): Promise<void>;
-	/** 保存邮件块的抄送 / 密送 / 附件元数据。 */
-	saveEmailMeta(
-		row: EmailRow,
-		patch: { cc?: string; bcc?: string; attachments?: string },
-	): Promise<void>;
+	/** 保存邮件块的附件元数据（`- attachments:` 双链行）。 */
+	saveEmailMeta(row: EmailRow, patch: { attachments?: string }): Promise<void>;
 	/** 手动发送一封；失败不抛错。 */
 	sendEmail(row: EmailRow): Promise<{ ok: boolean; reason: string | null; skipped?: boolean }>;
 	/** 当前能否发送（已验收 / 未发送 / 邮箱有效）。 */
 	isEmailSendable(row: EmailRow): boolean;
+	/** 设置里是否启用了邮件签名。 */
+	signatureEnabled(): boolean;
 	/** 最近一次失败原因。 */
 	getSendFailure(key: string): string | null;
 	/** 返回是否真的写入了新版本（配置不全等情况返回 false）。 */
@@ -63,8 +63,6 @@ export class EmailDetailModal extends Modal {
 	private subjectInput: HTMLInputElement | null = null;
 	private bodyInput: HTMLTextAreaElement | null = null;
 	private commentInput: HTMLTextAreaElement | null = null;
-	private ccInput: HTMLInputElement | null = null;
-	private bccInput: HTMLInputElement | null = null;
 	private attachmentsInput: HTMLInputElement | null = null;
 	private actionButton: HTMLButtonElement | null = null;
 	private dirtyEl: HTMLElement | null = null;
@@ -215,8 +213,6 @@ export class EmailDetailModal extends Modal {
 		this.subjectInput = null;
 		this.bodyInput = null;
 		this.commentInput = null;
-		this.ccInput = null;
-		this.bccInput = null;
 		this.attachmentsInput = null;
 		this.actionButton = null;
 		this.dirtyEl = null;
@@ -271,15 +267,23 @@ export class EmailDetailModal extends Modal {
 		}
 		addMeta("时间理由", record.timeReason ?? "");
 		addMeta("中文摘要", record.summaryZh);
-		// 抄送 / 密送 / 附件：值来自邮件块元数据，下面可以改。
-		addMeta("抄送", record.extraMeta["cc"] ?? "");
-		addMeta("密送", record.extraMeta["bcc"] ?? "");
-		addMeta("附件", record.extraMeta["attachments"] ?? "");
+		// 附件由 AI 按指令文件规则选择，落成 `- attachments:` 双链行。
+		const attachmentPaths = emailAttachments(record);
+		addMeta(
+			"附件",
+			attachmentPaths.length > 0
+				? attachmentPaths.map((path) => path.split("/").pop() ?? path).join("、")
+				: "",
+		);
 		if (record.sent) {
 			addMeta("发送状态", `已发送 ${record.sentAt ?? ""}`);
 		} else if (record.status === "Accepted") {
 			addMeta("发送状态", "待发送");
 		}
+		addMeta(
+			"签名",
+			this.host.signatureEnabled() ? "已启用（在设置里编辑）" : "未启用",
+		);
 		const sendFailure = this.host.getSendFailure(this.row.key);
 		if (sendFailure) addMeta("上次发送失败", sendFailure);
 		// 只有一个「更新时间」：首次生成时是创建时间，之后每次改动都会刷新。
@@ -300,25 +304,15 @@ export class EmailDetailModal extends Modal {
 		this.bodyInput.value = record.body;
 		this.bodyInput.rows = 14;
 
-		// 抄送 / 密送 / 附件：直接写在邮件块元数据里，发送时读取。
+		// 附件：AI 选择结果落在邮件块元数据里，这里可以手工微调（双链或裸路径都认）。
 		const metaGroup = contentEl.createDiv({ cls: "eo-detail-field" });
 		metaGroup.createEl("label", {
-			text: "抄送 / 密送 / 附件（逗号分隔，可留空；附件写 vault 内路径）",
+			text: "附件（AI 选择，可用双链修改；写在正文里的 ![[图片]] 才是内嵌图）",
 		});
 		const metaRow = metaGroup.createDiv({ cls: "eo-detail-meta-inputs" });
-		this.ccInput = metaRow.createEl("input", {
-			type: "text",
-			attr: { placeholder: "抄送 cc@example.com" },
-		});
-		this.ccInput.value = record.extraMeta["cc"] ?? "";
-		this.bccInput = metaRow.createEl("input", {
-			type: "text",
-			attr: { placeholder: "密送 bcc@example.com" },
-		});
-		this.bccInput.value = record.extraMeta["bcc"] ?? "";
 		this.attachmentsInput = metaRow.createEl("input", {
 			type: "text",
-			attr: { placeholder: "附件/产品目录.pdf, 附件/报价单.xlsx" },
+			attr: { placeholder: "[[附件/产品目录.pdf]], [[附件/报价单.xlsx]]" },
 		});
 		this.attachmentsInput.value = record.extraMeta["attachments"] ?? "";
 		const saveMetaButton = metaRow.createEl("button", { text: "保存" });
@@ -326,8 +320,6 @@ export class EmailDetailModal extends Modal {
 			void (async () => {
 				try {
 					await this.host.saveEmailMeta(this.row, {
-						cc: this.ccInput?.value ?? "",
-						bcc: this.bccInput?.value ?? "",
 						attachments: this.attachmentsInput?.value ?? "",
 					});
 					await this.afterAction();
@@ -340,47 +332,10 @@ export class EmailDetailModal extends Modal {
 		});
 		metaGroup.createDiv({
 			cls: "eo-muted",
-			text: "正文支持 Markdown（**粗**、*斜*、列表、链接）；发送时自动转 HTML，图片用 ![[图片路径]] 会作为内嵌图。",
+			text: attachmentPaths.length > 0
+				? "AI 本次选择了附件；正文支持 Markdown（**粗**、*斜*、列表、链接），发送时自动转 HTML。"
+				: "AI 本次未选择附件；可在指令文件里写清「什么时候带哪些文件」，或在上面手工填路径。",
 		});
-
-		this.dirtyEl = contentEl.createDiv({
-			cls: "eo-warning-box eo-detail-dirty",
-		});
-		this.dirtyEl.hidden = true;
-
-		this.subjectInput.addEventListener("input", () => this.updateDirtyHint());
-		this.bodyInput.addEventListener("input", () => this.updateDirtyHint());
-
-		const commentGroup = contentEl.createDiv({ cls: "eo-detail-field" });
-		commentGroup.createEl("label", {
-			text: "修改意见（填写后按意见修改；留空则重新生成）",
-		});
-		this.commentInput = commentGroup.createEl("textarea", {
-			cls: "eo-detail-comment",
-		});
-		this.commentInput.value = "";
-		this.commentInput.rows = 3;
-		this.commentInput.addEventListener("input", () =>
-			this.updateActionLabel(),
-		);
-
-		const progress = contentEl.createDiv({ cls: "eo-detail-progress" });
-		progress.hidden = true;
-		const progressHead = progress.createDiv({ cls: "eo-detail-progress-head" });
-		this.progressStepEl = progressHead.createSpan({
-			cls: "eo-detail-progress-step",
-		});
-		this.progressTimeEl = progressHead.createSpan({
-			cls: "eo-detail-progress-time",
-		});
-		const progressBar = progress.createDiv({ cls: "eo-progress-bar" });
-		this.progressBarEl = progressBar.createDiv({
-			cls: "eo-progress-bar-inner",
-		});
-		this.progressDetailEl = progress.createDiv({
-			cls: "eo-detail-progress-detail",
-		});
-		this.progressEl = progress;
 
 		const actions = contentEl.createDiv({ cls: "eo-detail-actions" });
 		const addButton = (
@@ -484,42 +439,30 @@ export class EmailDetailModal extends Modal {
 			.addEventListener("click", () => this.close());
 	}
 
-	/** 立即发送：先确认收件人/抄送/附件，再走真实发送路径。 */
+	/** 立即发送：先确认收件人/附件，再走真实发送路径。 */
 	private async sendNow(): Promise<void> {
 		if (this.busy) return;
-		// 先落盘弹窗里的抄送/密送/附件，否则确认框显示的内容与实际发出的不一致。
+		// 先落盘弹窗里的附件，否则确认框显示的内容与实际发出的不一致。
 		const current = this.row.record;
-		const editedCc = this.ccInput?.value ?? current.extraMeta["cc"] ?? "";
-		const editedBcc = this.bccInput?.value ?? current.extraMeta["bcc"] ?? "";
 		const editedAttachments =
 			this.attachmentsInput?.value ?? current.extraMeta["attachments"] ?? "";
-		if (
-			editedCc !== (current.extraMeta["cc"] ?? "") ||
-			editedBcc !== (current.extraMeta["bcc"] ?? "") ||
-			editedAttachments !== (current.extraMeta["attachments"] ?? "")
-		) {
+		if (editedAttachments !== (current.extraMeta["attachments"] ?? "")) {
 			await this.host.saveEmailMeta(this.row, {
-				cc: editedCc,
-				bcc: editedBcc,
 				attachments: editedAttachments,
 			});
 			const refreshed = this.host.getRow(this.row.key);
 			if (refreshed) this.row = refreshed;
 		}
 		const record = this.row.record;
-		const cc = (this.ccInput?.value ?? record.extraMeta["cc"] ?? "").trim();
-		const attachments = (
-			this.attachmentsInput?.value ??
-			record.extraMeta["attachments"] ??
-		""
-		).trim();
+		const attachments = emailAttachments(record)
+			.map((path) => path.split("/").pop() ?? path)
+			.join("、");
 		const confirmed = await confirm(this.app, {
 			title: "发送开发邮件",
 			confirmText: "立即发送",
 			build: (el) => {
 				el.createEl("p", { text: `收件人：${record.email}` });
 				el.createEl("p", { text: `主题：${record.subject}` });
-				if (cc) el.createEl("p", { text: `抄送：${cc}` });
 				if (attachments) el.createEl("p", { text: `附件：${attachments}` });
 				el.createEl("p", {
 					cls: "eo-muted",

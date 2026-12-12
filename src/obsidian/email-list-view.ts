@@ -1,5 +1,9 @@
 import { ItemView, Notice, type WorkspaceLeaf } from "obsidian";
-import { emailUpdatedAt, formatEmailTime } from "../core/ai-file";
+import {
+	emailAttachments,
+	emailUpdatedAt,
+	formatEmailTime,
+} from "../core/ai-file";
 import { mergeColumnWidths } from "../core/column-widths";
 import {
 	filterEmailRows,
@@ -232,18 +236,18 @@ export class EmailListView extends ItemView {
 		});
 	}
 
-	/** 行内发送：先确认收件人/抄送/附件情况，再走真实发送路径。 */
+	/** 行内发送：先确认收件人与附件，再走真实发送路径。 */
 	private async sendRow(row: EmailRow): Promise<void> {
 		const record = row.record;
-		const cc = (record.extraMeta["cc"] ?? "").trim();
-		const attachments = (record.extraMeta["attachments"] ?? "").trim();
+		const attachments = emailAttachments(record)
+			.map((path) => path.split("/").pop() ?? path)
+			.join("、");
 		const confirmed = await confirm(this.app, {
 			title: "发送开发邮件",
 			confirmText: "立即发送",
 			build: (el) => {
 				el.createEl("p", { text: `收件人：${record.email}` });
 				el.createEl("p", { text: `主题：${record.subject}` });
-				if (cc) el.createEl("p", { text: `抄送：${cc}` });
 				if (attachments) {
 					el.createEl("p", { text: `附件：${attachments}` });
 				}
@@ -405,7 +409,22 @@ export class EmailListView extends ItemView {
 			tr.createEl("td", { text: row.record.email });
 
 			const summaryCell = tr.createEl("td", { cls: "eo-summary-cell" });
-			summaryCell.setText(row.record.summaryZh || "（无摘要）");
+			const attachments = emailAttachments(row.record);
+			if (attachments.length > 0) {
+				const badge = summaryCell.createSpan({
+					cls: "eo-attachment-badge",
+					text: `📎 ${attachments.length}`,
+				});
+				badge.setAttr(
+					"title",
+					`附件：${attachments
+						.map((path) => path.split("/").pop() ?? path)
+						.join("、")}`,
+				);
+			}
+			summaryCell.createSpan({
+				text: row.record.summaryZh || "（无摘要）",
+			});
 			const beijingTime = formatBeijingTime(
 				row.record.suggestedTime,
 				row.record.timezone,
@@ -465,6 +484,8 @@ export class EmailListView extends ItemView {
 			} else if (this.plugin.isEmailSendable(row)) {
 				const failure = this.plugin.getSendFailure(row.key);
 				const due = this.plugin.isEmailDue(row);
+				const attachmentHint =
+					attachments.length > 0 ? `（附件 ${attachments.length} 个）` : "";
 				const button = sendCell.createEl("button", {
 					text: failure ? "重试" : due ? "发送" : "提前发送",
 					cls: failure ? "eo-send-button is-error" : "eo-send-button",
@@ -474,8 +495,8 @@ export class EmailListView extends ItemView {
 					failure
 						? `上次发送失败：${failure}`
 						: due
-							? "立即发送这封邮件"
-							: "建议发送时间还没到，仍可手动先发",
+							? `立即发送这封邮件${attachmentHint}`
+							: `建议发送时间还没到，仍可手动先发${attachmentHint}`,
 				);
 				button.addEventListener("click", () => void this.sendRow(row));
 			} else {

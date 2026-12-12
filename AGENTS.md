@@ -4,8 +4,8 @@
 
 ## 定位与边界
 
-- 插件做：筛选客户、解析联系人、调用 AI 生成开发邮件、审核、把邮件写回 Markdown，并按提醒时间通过**用户自备的 SMTP 账号**把已验收邮件发出去（支持附件、内嵌图、抄送/密送）。
-- 不收信（无 IMAP）、不监控回复、不抓客户网站、不走第三方邮件服务商中转。
+- 插件做：筛选客户、解析联系人、调用 AI 生成开发邮件、审核、把邮件写回 Markdown，并按提醒时间通过**用户自备的 SMTP 账号**把已验收邮件发出去（AI 选择附件、正文可内嵌图、发送时附加签名）。
+- 不收信（无 IMAP）、不监控回复、不抓客户网站、不走第三方邮件服务商中转；不支持抄送/密送。
 - 一个客户可以针对多位适合的联系人各生成一封邮件（每客户每次最多 5 封）；本地没有带邮箱联系人不调用 AI，AI 判断没有合适联系人时只标记提醒。
 - 客户原始笔记只允许写：`AI开发信息`，以及用户勾选发送提醒 / 邮件发送成功后更新的 `最近联系时间`。
   - `AI开发信息` 只在验收通过时写入一个双链。
@@ -47,6 +47,8 @@ node scripts/smoke-load.cjs
 6. 一个客户 = 一个 `{客户名} - AI开发信息.md`；客户属性只放一个双链（默认 `AI开发信息`）。
 7. API 失败/取消不得删除已生成内容；失败原始响应写 `{输出目录}/.state/`；已有 AI 文件无法解析时不得覆盖。
 8. MIME 构建与 SMTP 协议只在 `src/core`（`mime.ts` / `smtp.ts` / `mail-compose.ts`）；`net` / `tls` 只在 `src/obsidian/smtp-transport.ts` 出现，且必须懒加载并做 `typeof require !== "function"` 守卫。
+8.1 附件路径必须经 `resolveAttachment`（vault 解析）校验才能写进文件；正文里解析不到的图片引用要被移除并记 warning，不得让一封图片写错就永远发不出去。
+8.2 签名只在组装 MIME 时附加（`core/signature.ts` + `composeMail` 的 `signature` 入参），**不得写进邮件正文/修改历史**；正文里也不得出现姓名/职位/联系方式（由系统提示词的硬规则约束）。
 9. 发送失败（网络、认证、收件人被拒、附件缺失、超限）**一律不修改任何本地文件**，只追加 `.state/send-log.jsonl`；`sent` / `sent_at` / 提醒勾选 / `最近联系时间` 只能由「服务器返回 250」这条路径写入。
 10. 同一封邮件不得并发发送（inFlight 键 `filePath#emailId`）；自动发送在 AI 生成任务运行期间暂停，避免同文件整篇写入互相覆盖。
 11. 附件/图片缺失、附件数量或体积超限、收件邮箱非法时整封拒发（fail-closed），不静默截断、不发半成品。
@@ -55,7 +57,8 @@ node scripts/smoke-load.cjs
 
 - AI 开发信息文件：`src/core/ai-file.ts` 的 `renderCustomerAIFile` / `parseCustomerAIFile` 必须保持往返一致（`tests/ai-file.test.ts`）。
 - 邮件块标题格式：`### 邮件 NNN · 联系人 · 状态`；元数据为 `- key: value`；版本用动态加长反引号围栏。
-- 邮件块的可选发送元数据 `cc` / `bcc` / `attachments` 存在 `record.extraMeta`，渲染与解析必须往返一致（`tests/email-send-state.test.ts`）。
+- 邮件块的可选发送元数据只有 `attachments`（`record.extraMeta.attachments`），写法是**双链单行** `- attachments: [[附件/a.pdf]], [[附件/b.jpg]]`，渲染与解析必须往返一致（`tests/email-send-state.test.ts`）。
+- 位置即语义：`- attachments:` 里的一律作为普通附件发送（图片也是）；正文 `![[图片]]` 才是 `multipart/related` 内嵌图。`- cc:` / `- bcc:` 已下线，加载时由 `removeLegacyMailMetaInContent` 清掉。
 - `.state/send-log.jsonl` 由 `src/core/send-log.ts` 维护，最多 200 条，不含密码与附件内容。
 - 一个客户可以有多封邮件（多位适合联系人），全部追加在同一个 AI 开发信息文件里，ID 连续。
 - 发送时间由 `src/core/send-time.ts` 计算，不从 AI 接收；依据客户地区时区、`跟进次数`、`最近联系时间`，以及旧版本遗留的已发送记录（只读）。
@@ -89,6 +92,8 @@ node scripts/smoke-load.cjs
 - AI 文件末尾的 `## 发送提醒` 属于 `trailing`，不是邮件块；改邮件时用 `updateEmailInContent` 会保留它，单独增删提醒用 `src/core/reminder.ts`。提醒的邮件链接是**同文件**标题链接 `[[#邮件 ...]]`，不要改成文件路径；勾选后的幂等依赖 `eo-reminder-sent` 标记，删除任务时必须一起清理。
 - 发送写回必须「一次写盘」：`setEmailSent(record)` + `markEmailReminderSentInContent(content, id)` 一起交给 `emailStore.saveRecord` 的 transform，然后再 `updateFrontmatter` 写 `最近联系时间`；拆成多次写盘会让 `vault.modify` 事件把提醒检查误触发。
 - 到期时间一律用 `src/core/send-time.ts` 的 `suggestedTimeUtc` 换算，不要用本机时区或重新拼字符串。
+- 附件候选清单 = `{输出目录}/附件/` 递归扫描 + 知识库正文里点名的文件（`core/attachments.ts` 的 `buildAttachmentCatalog`）；**不要再引入「默认附件目录」「默认抄送」这类全局设置**，每封邮件的发送内容只由该邮件自身决定。
+- 签名是设置里的一段 HTML（`settings.emailSignatureHtml`，空=关闭），纯文本版由 `htmlToPlainText` 推导；不要为签名单独维护纯文本字段。
 - 写已打开的文件会让 Obsidian 重新加载视图，阅读视图可能被滚回开头（勾选发送提醒后最明显）。所有落盘统一走 `VaultAdapter.write` / `updateFrontmatter`，它们会用 `src/obsidian/scroll-preserve.ts` 记录并还原阅读/编辑位置；不要在别处直接 `vault.modify`，也不要在刷新插件视图时跳过 `captureViewScroll` / `restoreViewScroll`。
 
 ## 提交约定

@@ -1358,3 +1358,47 @@ a.eo-dev-cell:focus-visible {
 .eo-detail-meta-inputs button {
 	flex: 0 0 auto;
 }
+
+/* ---------------------------------------------------------------- 附件与签名 */
+
+.eo-attachment-badge {
+	display: inline-block;
+	margin-right: 6px;
+	padding: 0 6px;
+	border-radius: 8px;
+	font-size: 10px;
+	color: var(--text-muted);
+	border: 1px solid var(--background-modifier-border);
+	cursor: default;
+}
+
+.eo-signature-tabs {
+	display: flex;
+	gap: 6px;
+	margin: 6px 0;
+}
+
+.eo-signature-tabs button.is-active {
+	background: var(--interactive-accent);
+	color: var(--text-on-accent);
+}
+
+.eo-signature-code {
+	width: 100%;
+	font-family: var(--font-monospace);
+	font-size: var(--font-ui-smaller);
+	min-height: 160px;
+}
+
+.eo-signature-preview {
+	margin: 6px 0 10px;
+	padding: 12px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 6px;
+	background: #ffffff;
+	overflow-x: auto;
+}
+
+.eo-signature-preview-inner {
+	color: #333;
+}

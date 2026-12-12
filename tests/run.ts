@@ -25,6 +25,9 @@ import "./mail-compose.test";
 import "./send-queue.test";
 import "./send-log.test";
 import "./email-send-state.test";
+import "./attachments.test";
+import "./signature.test";
+import "./schema-attachments.test";
 import { runAll } from "./harness";
 
 void runAll();

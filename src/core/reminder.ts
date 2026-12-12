@@ -41,6 +41,8 @@ export interface EmailReminderInput {
 	/** 客户当地时间的建议发送时间。 */
 	suggestedTime: string | null;
 	timezone: string | null;
+	/** 这封邮件的附件文件名（只用于提醒里核对）。 */
+	attachments?: string[];
 	/** 联系人的 `#Contact/...` 渠道。 */
 	channels?: ContactChannel[];
 }
@@ -155,6 +157,12 @@ export function buildEmailReminders(input: EmailReminderInput): EmailReminderSet
 	];
 	const email = oneLine(input.email);
 	if (email) emailLines.push(`    - ${email}`);
+	const attachmentNames = (input.attachments ?? [])
+		.map((path) => oneLine(path).split("/").pop() ?? "")
+		.filter((name) => name !== "");
+	if (attachmentNames.length > 0) {
+		emailLines.push(`    - 附件：${attachmentNames.join("、")}`);
+	}
 	const summary = oneLine(input.summaryZh);
 	if (summary) emailLines.push(`    - 摘要：${summary}`);
 	const suggested = oneLine(input.suggestedTime);

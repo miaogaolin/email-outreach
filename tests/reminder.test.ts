@@ -458,6 +458,25 @@ test("清理没有对应任务的孤立标记", () => {
 	assertEqual(cleanupOrphanReminderMarkersInContent(valid), valid, "有效任务不变");
 });
 
+test("附件在提醒任务里列出文件名（没有附件时不加该行）", () => {
+	const withFiles = buildEmailReminders({
+		...input(),
+		attachments: ["附件/PPEMAX-绝缘手套目录.pdf", "附件/工厂照片.jpg"],
+	});
+	assert(withFiles.email !== null, "有主任务");
+	const block = withFiles.email?.block ?? "";
+	assert(
+		block.includes("- 附件：PPEMAX-绝缘手套目录.pdf、工厂照片.jpg"),
+		`提醒里要有附件行（实际：${block}）`,
+	);
+
+	const withoutFiles = buildEmailReminders(input());
+	assert(
+		!(withoutFiles.email?.block ?? "").includes("- 附件："),
+		"没有附件时不加该行",
+	);
+});
+
 test("删除/重新写入时不会留下孤立标记", () => {
 	const orphan = `${emailContent()}\n## 发送提醒\n\n<!-- eo-reminder: 001 -->\n`;
 	const removed = removeEmailReminderFromContent(orphan, "001");
