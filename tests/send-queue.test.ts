@@ -1,7 +1,9 @@
 import { createEmailRecord, setEmailSent, setEmailStatus } from "../src/core/ai-file";
 import {
+	countLegacyAcceptedSends,
 	countPendingSends,
 	countUnsendableAccepted,
+	hasAutoSendEligibility,
 	isDue,
 	isSendable,
 	MAX_SENDS_PER_TICK,
@@ -123,4 +125,18 @@ test("nextDueAt / countPendingSends / countUnsendableAccepted", () => {
 	assertEqual(countUnsendableAccepted(rows), 1, "有一封永远发不出去");
 	assertEqual(isDue(rows[0]!, BEFORE_DUE), false, "还没到点");
 	assertEqual(isDue(rows[0]!, new Date("2026-12-11T15:00:00Z")), true, "已到点");
+});
+
+
+test("旧版本已验收但没有 auto_send 的邮件不自动发送，只能手动发", () => {
+	const old = row("001");
+	old.record = { ...old.record, autoSend: false };
+	assertEqual(hasAutoSendEligibility(old), false, "旧验收邮件无自动发送资格");
+	assertEqual(selectDueEmails([old], { now: AFTER_DUE }).length, 0, "不自动发");
+	assertEqual(isSendable(old), true, "仍允许手动发送");
+	assertEqual(countLegacyAcceptedSends([old]), 1, "统计旧已验收邮件");
+
+	const fresh = row("002");
+	assertEqual(hasAutoSendEligibility(fresh), true, "新验收邮件有资格");
+	assertEqual(selectDueEmails([old, fresh], { now: AFTER_DUE }).length, 1, "只发新验收的");
 });

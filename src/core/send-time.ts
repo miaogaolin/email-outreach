@@ -288,6 +288,41 @@ export function parseSuggestedLocalTime(
 }
 
 /**
+ * 把审核弹窗里手填的发送时间归一化成 `YYYY-MM-DD HH:mm`。
+ * 接受 `datetime-local` 的 `T` 分隔写法；格式或日期非法返回 null。
+ * 这里只做格式与日期校验，是否早于当前时间由调用方结合 `now` 判断。
+ */
+export function normalizeManualSendTime(
+	value: string | null | undefined,
+): string | null {
+	const parsed = parseSuggestedLocalTime(value);
+	if (!parsed) return null;
+	return `${formatDate(parsed)} ${pad(parsed.hour)}:${pad(parsed.minute)}`;
+}
+
+/**
+ * 手动指定发送时间时写进 `time_reason` 的说明。
+ * 与自动计算的说明保持同样的口径：客户当地时间为主、北京时间对照。
+ */
+export function describeManualSendTime(
+	suggestedTime: string | null | undefined,
+	timezone?: string | null,
+): string {
+	const local = parseSuggestedLocalTime(suggestedTime);
+	if (!local) return "手动指定发送时间";
+	const zone = safeTimezone(timezone) ?? BEIJING_TIMEZONE;
+	const localText = `${formatDate(local)} ${pad(local.hour)}:${pad(local.minute)}`;
+	const weekday =
+		WEEKDAY_ZH[weekdayOf(local)] ?? "";
+	const beijing = formatBeijingTime(localText, timezone);
+	const parts = [
+		`手动指定：客户当地时间 ${localText}（${weekday}，${zone}）`,
+	];
+	if (beijing) parts.push(`北京时间 ${beijing}`);
+	return parts.join("；");
+}
+
+/**
  * 把「客户当地时间 + 客户时区」换算成北京时间，用于界面展示。
  *
  * 落盘仍然保存客户当地时间 + 时区，这样跟进节奏和客户作息不变；

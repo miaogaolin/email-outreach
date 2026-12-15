@@ -1,6 +1,7 @@
 import { ItemView, Notice, type WorkspaceLeaf } from "obsidian";
 import {
 	emailAttachments,
+	emailDisplayStatus,
 	emailUpdatedAt,
 	formatEmailTime,
 } from "../core/ai-file";
@@ -16,8 +17,8 @@ import {
 } from "../core/run-status";
 import { pruneSelection, selectionSummary } from "../core/selection";
 import { formatBeijingTime } from "../core/send-time";
-import type { EmailRow, EmailStatus } from "../core/types";
-import { EMAIL_STATUSES } from "../core/types";
+import type { EmailDisplayStatus, EmailRow } from "../core/types";
+import { EMAIL_DISPLAY_STATUSES } from "../core/types";
 import type { OutreachPluginApi } from "./plugin-api";
 import {
 	attachColumnResize,
@@ -27,10 +28,11 @@ import { confirm } from "./modals/confirm";
 import { PreviewController } from "./preview-popover";
 import { captureViewScroll, restoreViewScroll } from "./scroll-preserve";
 
-const STATUS_LABELS: Record<EmailStatus | "all", string> = {
+const STATUS_LABELS: Record<EmailDisplayStatus | "all", string> = {
 	all: "全部状态",
 	Generated: "待审核",
 	Accepted: "已验收",
+	Sent: "已发送",
 	Rejected: "已拒绝",
 };
 
@@ -46,12 +48,13 @@ const EMAIL_COLUMNS = [
 	{ id: "summary", label: "中文摘要", width: 320 },
 	{ id: "time", label: "建议发送时间（北京）", width: 175 },
 	{ id: "status", label: "状态", width: 90 },
+	{ id: "send", label: "发送", width: 120 },
 	{ id: "updated", label: "更新时间", width: 110 },
 	{ id: "versions", label: "版本", width: 56 },
 ] as const;
 
 export class EmailListView extends ItemView {
-	private statusFilter: EmailStatus | "all" = "all";
+	private statusFilter: EmailDisplayStatus | "all" = "all";
 	private search = "";
 	private customerFilter: EmailCustomerFilter | null = null;
 	private showDuplicatePending = false;
@@ -145,7 +148,7 @@ export class EmailListView extends ItemView {
 		});
 
 		const statusSelect = actions.createEl("select");
-		for (const status of ["all", ...EMAIL_STATUSES] as const) {
+		for (const status of ["all", ...EMAIL_DISPLAY_STATUSES] as const) {
 			statusSelect.createEl("option", {
 				value: status,
 				text: STATUS_LABELS[status],
@@ -153,7 +156,7 @@ export class EmailListView extends ItemView {
 		}
 		statusSelect.value = this.statusFilter;
 		statusSelect.addEventListener("change", () => {
-			this.statusFilter = statusSelect.value as EmailStatus | "all";
+			this.statusFilter = statusSelect.value as EmailDisplayStatus | "all";
 			this.renderBody();
 		});
 
@@ -209,7 +212,7 @@ export class EmailListView extends ItemView {
 
 	private renderSendBanner(container: HTMLElement): void {
 		const status = this.plugin.getSendStatus();
-		if (status.pending === 0 && status.unsendable === 0) return;
+		if (status.pending === 0 && status.unsendable === 0 && status.legacy === 0) return;
 		const banner = container.createDiv({ cls: "eo-send-banner" });
 		const parts: string[] = [`待发送 ${status.pending} 封`];
 		if (status.nextAt) {
@@ -217,6 +220,9 @@ export class EmailListView extends ItemView {
 		}
 		if (status.unsendable > 0) {
 			parts.push(`${status.unsendable} 封缺可换算的发送时间，不会自动发`);
+		}
+		if (status.legacy > 0) {
+			parts.push(`${status.legacy} 封旧已验收邮件不会自动发送，可手动发送`);
 		}
 		banner.createSpan({ text: parts.join(" · ") });
 		const due = banner.createEl("button", { text: "发送到期邮件" });
@@ -461,10 +467,11 @@ export class EmailListView extends ItemView {
 				text: beijingTime ? `北京时间 ${beijingTime}` : "—",
 			});
 			if (timeTitle) timeCell.setAttr("title", timeTitle);
+			const displayStatus = emailDisplayStatus(row.record);
 			const statusCell = tr.createEl("td");
 			statusCell.createSpan({
-				cls: `eo-status eo-status-${row.record.status.toLowerCase()}`,
-				text: STATUS_LABELS[row.record.status],
+				cls: `eo-status eo-status-${displayStatus.toLowerCase()}`,
+				text: STATUS_LABELS[displayStatus] ?? displayStatus,
 			});
 
 			// 发送状态：已发送显示时间；可发的给行内发送按钮。
@@ -490,13 +497,17 @@ export class EmailListView extends ItemView {
 					text: failure ? "重试" : due ? "发送" : "提前发送",
 					cls: failure ? "eo-send-button is-error" : "eo-send-button",
 				});
+				const legacyHint =
+					row.record.autoSend === true
+						? ""
+						: "（旧已验收邮件不会自动发送，需手动发送）";
 				button.setAttr(
 					"title",
 					failure
-						? `上次发送失败：${failure}`
+						? `上次发送失败：${failure}${legacyHint}`
 						: due
-							? `立即发送这封邮件${attachmentHint}`
-							: `建议发送时间还没到，仍可手动先发${attachmentHint}`,
+							? `立即发送这封邮件${attachmentHint}${legacyHint}`
+							: `建议发送时间还没到，仍可手动先发${attachmentHint}${legacyHint}`,
 				);
 				button.addEventListener("click", () => void this.sendRow(row));
 			} else {

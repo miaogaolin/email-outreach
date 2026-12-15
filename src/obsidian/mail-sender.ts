@@ -200,6 +200,10 @@ export class MailSender {
 					permanent: true,
 				});
 			}
+			if (trigger === "scheduled" && record.autoSend !== true) {
+				// 旧文件里已经 Accepted 的邮件没有自动发送资格，只能手动发。
+				return { ok: true, reason: null, permanent: false, skipped: true };
+			}
 
 			// 2. 组装内容（附件、正文图片、签名都在这里处理与校验）。
 			const draft = composeMail({

@@ -45,6 +45,8 @@ export interface EmailReminderInput {
 	attachments?: string[];
 	/** 联系人的 `#Contact/...` 渠道。 */
 	channels?: ContactChannel[];
+	/** 联系人除主邮箱外的其它邮箱（备用邮箱），只写进提醒备注，不单独发。 */
+	alternateEmails?: string[];
 }
 
 export interface EmailReminder {
@@ -157,6 +159,12 @@ export function buildEmailReminders(input: EmailReminderInput): EmailReminderSet
 	];
 	const email = oneLine(input.email);
 	if (email) emailLines.push(`    - ${email}`);
+	const alternateEmails = (input.alternateEmails ?? [])
+		.map((address) => oneLine(address))
+		.filter((address) => address !== "");
+	if (alternateEmails.length > 0) {
+		emailLines.push(`    - 备用邮箱：${alternateEmails.join("、")}`);
+	}
 	const attachmentNames = (input.attachments ?? [])
 		.map((path) => oneLine(path).split("/").pop() ?? "")
 		.filter((name) => name !== "");

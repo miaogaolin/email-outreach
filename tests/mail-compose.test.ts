@@ -206,3 +206,42 @@ test("收件邮箱无效 / 正文为空时拒绝发送", () => {
 	const noBody = composeMail({ record: record({ body: "   " }) });
 	assert(!noBody.ok, "正文为空");
 });
+
+
+test("正文里的 ![[非图片]] 与找不到的 [[链接]] 都记 warning，但邮件仍可发送", () => {
+	const base = setEmailStatus(
+		createEmailRecord({
+			contactRaw: "Ana",
+			email: "ana@example.com",
+			language: "es",
+			languageLabel: "西班牙语",
+			summaryZh: "摘要",
+			subject: "Hola",
+			body: "Ver ![[附件/目录.pdf]] y [[缺失/文件]].",
+			suggestedTime: "2026-12-10 09:30",
+			timezone: "America/Lima",
+			timeReason: "工作日",
+		}),
+		"Accepted",
+	);
+	const result = composeMail({
+		record: base,
+		resolveImagePath: (target) =>
+			target === "附件/目录.pdf" ? "附件/目录.pdf" : null,
+		statFile: () => 10,
+	});
+	assert(result.ok, "邮件有效");
+	if (!result.ok) return;
+	assert(
+		result.warnings.some((warning) => warning.includes("不是图片")),
+		"非图片嵌入有告警",
+	);
+	assert(
+		result.warnings.some((warning) => warning.includes("正文引用找不到")),
+		"找不到的链接有告警",
+	);
+	assert(!result.htmlBody.includes("<img"), "非图片不生成内嵌图");
+	assert(result.htmlBody.includes("附件/目录.pdf"), "按文字显示");
+	assert(!result.textBody.includes("![[") && !result.textBody.includes("[[缺失"), "纯文本去掉双链语法");
+	assert(result.textBody.includes("附件/目录.pdf"), "非图片嵌入在纯文本里保留文字");
+});

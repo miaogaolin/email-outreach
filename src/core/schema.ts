@@ -3,6 +3,7 @@ import {
 	isPlausibleLanguageCode,
 } from "./language";
 import { parseAIAttachments, stripMissingBodyImages } from "./attachments";
+import { analyzeBodyWikiLinks } from "./body-links";
 import { summaryWarnings } from "./summary";
 import type { EmailDraft } from "./types";
 import { MAX_EMAILS_PER_CUSTOMER } from "./types";
@@ -202,6 +203,11 @@ function parseEmailDraft(
 		body = cleanup.body;
 		if (!body.trim()) {
 			warnings.push(`${field}.body：清理无效图片后正文为空，请检查`);
+		}
+		for (const check of analyzeBodyWikiLinks(body, ctx.resolveAttachment)) {
+			if (check.level === "warning") {
+				warnings.push(`${field}.body：${check.message}`);
+			}
 		}
 	}
 

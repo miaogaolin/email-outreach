@@ -1,4 +1,4 @@
-import { App, PluginSettingTab, Setting, Notice } from "obsidian";
+import { App, PluginSettingTab, Setting, Notice, type TextComponent } from "obsidian";
 import {
 	AI_LOG_FILE_NAME,
 	AI_LOG_MAX_ENTRIES,
@@ -18,13 +18,21 @@ import { getConfigProblems, getSmtpProblems, DEFAULT_EMAIL_SIGNATURE, type Workb
 import { signaturePreviewHtml } from "../core/signature";
 import type { OutreachPluginApi } from "./plugin-api";
 import { confirm } from "./modals/confirm";
+import { VaultPathSuggest } from "./path-suggest";
+import type { PathSuggestMode } from "../core/path-suggest";
 
 export interface SettingsHost extends OutreachPluginApi {
 	getKnowledgeSummary(): Promise<string>;
 	clearSelection(): void;
 	clearApiKey(): Promise<void>;
 	clearSmtpPassword(): Promise<void>;
+	/** 列出 Obsidian keychain（secretStorage）里所有密钥 id。 */
+	listSecrets(): string[];
+	/** 读取 keychain 里某个密钥的值；读不到或为空返回 null。 */
+	readSecret(id: string): string | null;
 	listModels(): Promise<string[]>;
+	/** 用当前 AI 配置发一个最小请求，返回一句话结果。 */
+	testAiConnection(): Promise<string>;
 	reloadBasesView(): void;
 	/** 读取本机 AI 日志（最新在前）。 */
 	loadAILogs(): Promise<AILogEntry[]>;
@@ -61,6 +69,7 @@ async function copyText(text: string): Promise<void> {
 export class EmailOutreachSettingTab extends PluginSettingTab {
 	private promptSaveTimer: number | null = null;
 	private signatureSaveTimer: number | null = null;
+	private pathSuggests: VaultPathSuggest[] = [];
 
 	constructor(
 		app: App,
@@ -91,7 +100,31 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 	hide(): void {
 		this.flushPromptSave();
 		this.flushSignatureSave();
+		this.disposePathSuggests();
 		super.hide();
+	}
+
+	private disposePathSuggests(): void {
+		for (const suggest of this.pathSuggests) suggest.dispose();
+		this.pathSuggests = [];
+	}
+
+	/** 给路径输入框挂上 vault 文件/目录的模糊下拉提示。 */
+	private attachPathSuggest(
+		inputEl: HTMLInputElement,
+		options: {
+			mode: PathSuggestMode;
+			extensions?: string[];
+			onPick: (value: string) => void;
+		},
+	): void {
+		this.pathSuggests.push(
+			new VaultPathSuggest(this.app, inputEl, {
+				mode: options.mode,
+				extensions: options.extensions,
+				onPick: options.onPick,
+			}),
+		);
 	}
 
 	/**
@@ -136,6 +169,7 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 
 	display(): void {
 		const { containerEl } = this;
+		this.disposePathSuggests();
 		containerEl.empty();
 		containerEl.createEl("h2", { text: "Email Outreach 设置" });
 
@@ -172,32 +206,64 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 					}),
 			);
 
+		let apiKeyInput: TextComponent | null = null;
 		new Setting(containerEl)
 			.setName("API Key")
 			.setDesc(
-				"优先保存在 Obsidian secretStorage；不可用时保存在插件 data.json（明文），请勿提交到 Git。",
+				"从 Obsidian keychain 选择已有密钥；选「手动输入」可直接填写并保存到 keychain。",
 			)
+			.addDropdown((dropdown) => {
+				const options: Record<string, string> = { "": "— 手动输入 —" };
+				for (const id of this.host.listSecrets()) options[id] = id;
+				dropdown.addOptions(options);
+				dropdown.setValue("");
+				dropdown.onChange((value) => {
+					if (!value) return;
+					const secretValue = this.host.readSecret(value);
+					if (!secretValue) {
+						new Notice("该 keychain 条目为空或读取失败", 5000);
+						return;
+					}
+					this.host.settings.apiKey = secretValue;
+					apiKeyInput?.setValue(secretValue);
+					void this.host.saveSettings();
+				});
+			})
 			.addText((text) => {
+				apiKeyInput = text;
 				text.inputEl.type = "password";
 				text
+					.setPlaceholder("sk-...")
 					.setValue(this.host.settings.apiKey)
 					.onChange(async (value) => {
 						this.host.settings.apiKey = value.trim();
 						await this.host.saveSettings();
 					});
-			});
+			})
+			.addButton((button) =>
+				button.setButtonText("清除").onClick(async () => {
+					await this.host.clearApiKey();
+					new Notice("API Key 已清除");
+					this.display();
+				}),
+			);
 
+		let modelInput: TextComponent | null = null;
 		new Setting(containerEl)
 			.setName("模型名称")
 			.setDesc(
-				"可手动填写；也可点右侧按钮，从该 API 服务读取实际可用的模型列表。",
+				"可手动填写；也可点「获取模型列表」从该 API 服务读取并选择。",
 			)
-			.addText((text) =>
-				text.setValue(this.host.settings.model).onChange(async (value) => {
-					this.host.settings.model = value.trim();
-					await this.host.saveSettings();
-				}),
-			)
+			.addText((text) => {
+				modelInput = text;
+				text
+					.setPlaceholder("例如 deepseek-chat")
+					.setValue(this.host.settings.model)
+					.onChange(async (value) => {
+						this.host.settings.model = value.trim();
+						await this.host.saveSettings();
+					});
+			})
 			.addButton((button) =>
 				button.setButtonText("获取模型列表").onClick(async () => {
 					button.setDisabled(true).setButtonText("获取中…");
@@ -207,10 +273,7 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 							this.host.settings.model = models[0]!;
 							await this.host.saveSettings();
 						}
-						new Notice(
-							`已获取 ${models.length} 个模型：\n${models.join("、")}`,
-							12000,
-						);
+						new Notice(`已获取 ${models.length} 个模型`, 5000);
 						this.display();
 					} catch (error) {
 						new Notice(
@@ -228,126 +291,129 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 			const current = this.host.settings.model.trim();
 			const missing = current !== "" && !availableModels.includes(current);
 			new Setting(containerEl)
-				.setName("可用模型")
+				.setName("从列表选择")
 				.setDesc(
 					missing
-						? `接口返回 ${availableModels.length} 个模型；当前填写的「${current}」不在列表里，可能已下线，建议从下面重新选择。`
-						: `接口返回 ${availableModels.length} 个模型。选择后会同时更新上面的模型名称。`,
+						? `接口返回 ${availableModels.length} 个模型；当前「${current}」不在列表里，可能已下线，请从下面重新选择。`
+						: `接口返回 ${availableModels.length} 个模型。选择后自动填入上方模型名称。`,
 				)
 				.addDropdown((dropdown) => {
-					const options: Record<string, string> = { "": "— 选择模型 —" };
+					const options: Record<string, string> = { "": "— 手动填写 —" };
 					for (const id of availableModels) options[id] = id;
 					dropdown.addOptions(options);
 					dropdown.setValue(availableModels.includes(current) ? current : "");
-					dropdown.onChange(async (value) => {
+					dropdown.onChange((value) => {
 						if (!value) return;
 						this.host.settings.model = value;
-						await this.host.saveSettings();
-						new Notice(`模型已改为 ${value}`);
-						this.display();
+						modelInput?.setValue(value);
+						void this.host.saveSettings();
 					});
 				});
 		}
 
 		new Setting(containerEl)
-			.setName("温度")
-			.setDesc("0–1。邮件与评分建议 0.2–0.4。")
-			.addSlider((slider) =>
-				slider
-					.setLimits(0, 1, 0.1)
-					.setValue(this.host.settings.temperature)
-					.setDynamicTooltip()
-					.onChange(async (value) => {
-						this.host.settings.temperature = value;
-						await this.host.saveSettings();
-					}),
-			);
-
-		new Setting(containerEl)
-			.setName("请求超时（毫秒）")
-			.addText((text) =>
-				text
-					.setValue(String(this.host.settings.timeoutMs))
-					.onChange(async (value) => {
-						const parsed = Number(value);
-						if (Number.isFinite(parsed) && parsed >= 10000) {
-							this.host.settings.timeoutMs = parsed;
-							await this.host.saveSettings();
-						}
-					}),
-			);
-
-		new Setting(containerEl)
-			.setName("并发请求数")
-			.setDesc("1–5。过高容易触发限流。")
-			.addSlider((slider) =>
-				slider
-					.setLimits(1, 5, 1)
-					.setValue(this.host.settings.concurrency)
-					.setDynamicTooltip()
-					.onChange(async (value) => {
-						this.host.settings.concurrency = value;
-						await this.host.saveSettings();
-					}),
+			.setName("测试连接")
+			.setDesc("用当前 API 地址、Key 与模型发一个最小请求，验证是否可用。")
+			.addButton((button) =>
+				button.setButtonText("测试").onClick(async () => {
+					button.setDisabled(true).setButtonText("测试中…");
+					try {
+						const message = await this.host.testAiConnection();
+						new Notice(message, 8000);
+					} catch (error) {
+						new Notice(
+							`连接失败：${error instanceof Error ? error.message : String(error)}`,
+							12000,
+						);
+					} finally {
+						button.setDisabled(false);
+						button.setButtonText("测试");
+					}
+				}),
 			);
 
 		new Setting(containerEl).setName("文件路径").setHeading();
 
+		const saveInstructionFile = async (value: string): Promise<void> => {
+			this.host.settings.instructionFile = value.trim();
+			await this.host.saveSettings();
+		};
 		new Setting(containerEl)
 			.setName("AI 主指令文件")
 			.setDesc(
-				"指向一个 Markdown 文件。可省略 .md 扩展名，也接受 [[双链]] 写法；插件会读取它和其中 [[双链]] 指向的知识文章。",
+				"指向一个 Markdown 文件。可省略 .md 扩展名，也接受 [[双链]] 写法；插件会读取它和其中 [[双链]] 指向的知识文章。输入时支持模糊提示当前 vault 的文件/目录。",
 			)
-			.addText((text) =>
+			.addText((text) => {
 				text
 					.setPlaceholder("2. Permanent/AI 邮件开发/Email Instructions.md")
 					.setValue(this.host.settings.instructionFile)
-					.onChange(async (value) => {
-						this.host.settings.instructionFile = value.trim();
-						await this.host.saveSettings();
-					}),
-			);
+					.onChange((value) => saveInstructionFile(value));
+				this.attachPathSuggest(text.inputEl, {
+					mode: "file",
+					extensions: ["md"],
+					onPick: (value) => void saveInstructionFile(value),
+				});
+			});
 
+		const saveCustomerDir = async (value: string): Promise<void> => {
+			this.host.settings.customerDir = value.trim();
+			this.host.repo.invalidate();
+			await this.host.saveSettings();
+		};
 		new Setting(containerEl)
 			.setName("客户目录")
-			.setDesc("客户 Markdown 文件所在目录。")
-			.addText((text) =>
+			.setDesc("客户 Markdown 文件所在目录。输入时支持模糊提示当前 vault 的目录。")
+			.addText((text) => {
 				text
 					.setPlaceholder("3. Project/客户")
 					.setValue(this.host.settings.customerDir)
-					.onChange(async (value) => {
-						this.host.settings.customerDir = value.trim();
-						this.host.repo.invalidate();
-						await this.host.saveSettings();
-					}),
-			);
+					.onChange((value) => saveCustomerDir(value));
+				this.attachPathSuggest(text.inputEl, {
+					mode: "folder",
+					onPick: (value) => void saveCustomerDir(value),
+				});
+			});
 
+		const saveOutputDir = async (value: string): Promise<void> => {
+			this.host.settings.outputDir = value.trim();
+			await this.host.saveSettings();
+		};
 		new Setting(containerEl)
 			.setName("输出目录")
 			.setDesc(
-				"每个客户在这里生成一个「客户名 - AI开发信息.md」，保存全部邮件和修改历史。",
+				"每个客户在这里生成一个「客户名 - AI开发信息.md」，保存全部邮件和修改历史。输入时支持模糊提示当前 vault 的目录。",
 			)
-			.addText((text) =>
+			.addText((text) => {
 				text
 					.setPlaceholder("4. AI Output/邮件开发")
 					.setValue(this.host.settings.outputDir)
-					.onChange(async (value) => {
-						this.host.settings.outputDir = value.trim();
-						await this.host.saveSettings();
-					}),
-			);
+					.onChange((value) => saveOutputDir(value));
+				this.attachPathSuggest(text.inputEl, {
+					mode: "folder",
+					onPick: (value) => void saveOutputDir(value),
+				});
+			});
 
+		const saveFeedbackFile = async (value: string): Promise<void> => {
+			this.host.settings.feedbackFile = value.trim();
+			await this.host.saveSettings();
+		};
 		new Setting(containerEl)
 			.setName("Feedback 规则文件")
-			.setDesc("留空则使用「输出目录/Feedback.md」。")
-			.addText((text) =>
+			.setDesc(
+				"留空则使用「输出目录/Feedback.md」。输入时支持模糊提示当前 vault 的文件/目录。",
+			)
+			.addText((text) => {
 				text
+					.setPlaceholder("4. AI Output/邮件开发/Feedback.md")
 					.setValue(this.host.settings.feedbackFile)
-					.onChange(async (value) => {
-						this.host.settings.feedbackFile = value.trim();
-						await this.host.saveSettings();
-					}),
-			);
+					.onChange((value) => saveFeedbackFile(value));
+				this.attachPathSuggest(text.inputEl, {
+					mode: "file",
+					extensions: ["md"],
+					onPick: (value) => void saveFeedbackFile(value),
+				});
+			});
 
 		new Setting(containerEl).setName("筛选与写回").setHeading();
 
@@ -505,42 +571,6 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 
 		this.renderSmtpSection(containerEl);
 
-		new Setting(containerEl).setName("系统提示词").setHeading();
-		containerEl.createDiv({
-			cls: "eo-muted",
-			text: "提示词会作为 system 消息原样发送，改完立即生效，不用重新构建插件。留空 = 使用内置默认值。",
-		});
-
-		this.renderPromptEditor(containerEl, {
-			name: "邮件生成系统提示词",
-			desc: "{{MAX_EMAILS}} 会替换为每客户最多邮件数。下方 JSON 字段契约必须保留，改动字段会导致 AI 返回无法通过程序校验。",
-			rows: 18,
-			value: this.host.settings.emailSystemPrompt,
-			onChange: (value) => {
-				this.host.settings.emailSystemPrompt = value;
-			},
-			onReset: async () => {
-				this.host.settings.emailSystemPrompt = DEFAULT_EMAIL_SYSTEM_PROMPT;
-				await this.host.saveSettings();
-				this.display();
-			},
-		});
-
-		this.renderPromptEditor(containerEl, {
-			name: "规则提炼系统提示词",
-			desc: "「保存为长期规则」时使用。字段固定为 rule_title、rule_text、scope，请勿改动字段名。",
-			rows: 10,
-			value: this.host.settings.ruleSystemPrompt,
-			onChange: (value) => {
-				this.host.settings.ruleSystemPrompt = value;
-			},
-			onReset: async () => {
-				this.host.settings.ruleSystemPrompt = DEFAULT_RULE_SYSTEM_PROMPT;
-				await this.host.saveSettings();
-				this.display();
-			},
-		});
-
 		new Setting(containerEl).setName("工具").setHeading();
 
 		new Setting(containerEl)
@@ -572,16 +602,6 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 			);
 
 		new Setting(containerEl)
-			.setName("清除 API Key")
-			.addButton((button) =>
-				button.setButtonText("清除").onClick(async () => {
-					await this.host.clearApiKey();
-					new Notice("API Key 已清除");
-					this.display();
-				}),
-			);
-
-		new Setting(containerEl)
 			.setName("已选客户")
 			.setDesc(`当前已选 ${this.host.getSelected().size} 家。`)
 			.addButton((button) =>
@@ -591,7 +611,7 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 				}),
 			);
 
-		this.renderAILogSection(containerEl);
+		this.renderAdvancedSection(containerEl);
 	}
 
 	/** 设置页「SMTP 发送」区段。 */
@@ -665,12 +685,31 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 					}),
 			);
 
+		let smtpPasswordInput: TextComponent | null = null;
 		new Setting(containerEl)
 			.setName("SMTP 密码 / 授权码")
 			.setDesc(
-				"保存在 Obsidian secretStorage；不可用时回退插件 data.json（明文），请勿提交到 Git。QQ/163 等需用「授权码」而不是登录密码。",
+				"从 Obsidian keychain 选择已有密钥；选「手动输入」可直接填写并保存。QQ/163 等需用「授权码」而不是登录密码。",
 			)
+			.addDropdown((dropdown) => {
+				const options: Record<string, string> = { "": "— 手动输入 —" };
+				for (const id of this.host.listSecrets()) options[id] = id;
+				dropdown.addOptions(options);
+				dropdown.setValue("");
+				dropdown.onChange((value) => {
+					if (!value) return;
+					const secretValue = this.host.readSecret(value);
+					if (!secretValue) {
+						new Notice("该 keychain 条目为空或读取失败", 5000);
+						return;
+					}
+					this.host.settings.smtpPassword = secretValue;
+					smtpPasswordInput?.setValue(secretValue);
+					void this.host.saveSettings();
+				});
+			})
 			.addText((text) => {
+				smtpPasswordInput = text;
 				text.inputEl.type = "password";
 				text
 					.setValue(this.host.settings.smtpPassword)
@@ -767,7 +806,7 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 		new Setting(containerEl)
 			.setName("启用自动发送")
 			.setDesc(
-				"开启后：已验收、未发送且建议发送时间已到的邮件会自动发出（包括关闭 Obsidian 期间错过的，重新打开后立即补发）。关掉后只能在邮件列表/审核弹窗里手动发送。",
+				"开启后：之后验收通过、未发送且建议发送时间已到的邮件会自动发出（包括关闭 Obsidian 期间错过的，重新打开后立即补发）。升级前已经验收的旧邮件不会自动补发，仍可在列表/审核弹窗里手动发送。关掉后全部只能手动发送。",
 			)
 			.addToggle((toggle) =>
 				toggle.setValue(this.host.settings.autoSendEnabled).onChange(async (value) => {
@@ -783,6 +822,10 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 			text: `当前待发送 ${sendStatus.pending} 封${
 				sendStatus.unsendable > 0
 					? `；${sendStatus.unsendable} 封已验收但没有可换算的发送时间，不会自动发`
+					: ""
+			}${
+				sendStatus.legacy > 0
+					? `；${sendStatus.legacy} 封旧已验收邮件不会自动发送，可手动发送`
 					: ""
 			}${
 				sendStatus.nextAt
@@ -889,7 +932,102 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 		show("preview");
 	}
 
-	/** 设置页最底部：AI 请求日志。 */
+	/** 系统提示词（高级设置内）：两个长文本编辑器。 */
+	private renderSystemPromptsSection(containerEl: HTMLElement): void {
+		new Setting(containerEl).setName("系统提示词").setHeading();
+		containerEl.createDiv({
+			cls: "eo-muted",
+			text: "提示词会作为 system 消息原样发送，改完立即生效，不用重新构建插件。留空 = 使用内置默认值。",
+		});
+
+		this.renderPromptEditor(containerEl, {
+			name: "邮件生成系统提示词",
+			desc: "{{MAX_EMAILS}} 会替换为每客户最多邮件数。下方 JSON 字段契约必须保留，改动字段会导致 AI 返回无法通过程序校验。",
+			rows: 18,
+			value: this.host.settings.emailSystemPrompt,
+			onChange: (value) => {
+				this.host.settings.emailSystemPrompt = value;
+			},
+			onReset: async () => {
+				this.host.settings.emailSystemPrompt = DEFAULT_EMAIL_SYSTEM_PROMPT;
+				await this.host.saveSettings();
+				this.display();
+			},
+		});
+
+		this.renderPromptEditor(containerEl, {
+			name: "规则提炼系统提示词",
+			desc: "「保存为长期规则」时使用。字段固定为 rule_title、rule_text、scope，请勿改动字段名。",
+			rows: 10,
+			value: this.host.settings.ruleSystemPrompt,
+			onChange: (value) => {
+				this.host.settings.ruleSystemPrompt = value;
+			},
+			onReset: async () => {
+				this.host.settings.ruleSystemPrompt = DEFAULT_RULE_SYSTEM_PROMPT;
+				await this.host.saveSettings();
+				this.display();
+			},
+		});
+	}
+
+	/** 高级设置：温度、超时、并发、系统提示词、AI 日志，默认折叠。 */
+	private renderAdvancedSection(containerEl: HTMLElement): void {
+		const details = containerEl.createEl("details", { cls: "eo-advanced" });
+		details.createEl("summary", {
+			cls: "eo-advanced-summary",
+			text: "高级设置",
+		});
+		const body = details.createEl("div", { cls: "eo-advanced-body" });
+
+		new Setting(body)
+			.setName("温度")
+			.setDesc("0–1。邮件与评分建议 0.2–0.4。")
+			.addSlider((slider) =>
+				slider
+					.setLimits(0, 1, 0.1)
+					.setValue(this.host.settings.temperature)
+					.setDynamicTooltip()
+					.onChange(async (value) => {
+						this.host.settings.temperature = value;
+						await this.host.saveSettings();
+					}),
+			);
+
+		new Setting(body)
+			.setName("请求超时（毫秒）")
+			.setDesc("默认 120000（2 分钟），最低 10000。")
+			.addText((text) =>
+				text
+					.setValue(String(this.host.settings.timeoutMs))
+					.onChange(async (value) => {
+						const parsed = Number(value);
+						if (Number.isFinite(parsed) && parsed >= 10000) {
+							this.host.settings.timeoutMs = parsed;
+							await this.host.saveSettings();
+						}
+					}),
+			);
+
+		new Setting(body)
+			.setName("并发请求数")
+			.setDesc("1–5。过高容易触发限流。")
+			.addSlider((slider) =>
+				slider
+					.setLimits(1, 5, 1)
+					.setValue(this.host.settings.concurrency)
+					.setDynamicTooltip()
+					.onChange(async (value) => {
+						this.host.settings.concurrency = value;
+						await this.host.saveSettings();
+					}),
+			);
+
+		this.renderSystemPromptsSection(body);
+		this.renderAILogSection(body);
+	}
+
+	/** AI 请求日志（高级设置内）。 */
 	private renderAILogSection(containerEl: HTMLElement): void {
 		new Setting(containerEl).setName("AI 请求日志").setHeading();
 

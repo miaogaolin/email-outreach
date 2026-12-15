@@ -207,3 +207,38 @@ test("重新生成时提示词聚焦原联系人", () => {
 	assert(prompt.includes("只针对联系人 C1"), "明确聚焦联系人");
 	assert(prompt.includes("只针对联系人 C1 生成 1 封"), "只生成一封");
 });
+
+test("普通生成时要求为每位带邮箱的联系人各生成一封并含称呼规则", () => {
+	const prompt = buildEmailUserPrompt({
+		knowledge: {
+			mainPath: "instructions.md",
+			mainContent: "业务知识",
+			articles: [],
+			missingLinks: [],
+			truncated: false,
+			totalChars: 4,
+		},
+		feedbackRules: "",
+		customer: {
+			name: "Airgas Store",
+			path: "Airgas Store.md",
+			frontmatterText: "",
+			contactSection: "",
+			bodyExcerpt: "",
+			bodyTruncated: false,
+		},
+		contacts: [],
+		analysis: null,
+		language: null,
+		maxEmails: 5,
+		focusContactId: null,
+	});
+	assert(prompt.includes("每位带邮箱的联系人一封"), "不再限定适合");
+	assert(prompt.includes("不要跳过任何有邮箱的联系人"), "不跳过有邮箱的联系人");
+	assert(prompt.includes("称呼规则"), "包含称呼规则");
+	assert(prompt.includes("用对方公司/团队名称称呼"), "不完整时用公司团队称呼");
+	assert(
+		DEFAULT_EMAIL_SYSTEM_PROMPT.includes("为每个带邮箱的联系人各写一封"),
+		"系统提示词硬规则同步为每位带邮箱联系人生成",
+	);
+});

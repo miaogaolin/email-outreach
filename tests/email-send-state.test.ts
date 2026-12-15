@@ -166,3 +166,21 @@ test("发送成功同时勾选提醒并写 sent 标记", () => {
 	const parsed = parseCustomerAIFile(written).file.emails[0]!;
 	assertEqual(parsed.sent, true, "解析仍是已发送");
 });
+
+
+test("验收写入的 auto_send 往返一致，旧文件没有该字段视为 false", () => {
+	const record = acceptedRecord();
+	assertEqual(record.autoSend, true, "setEmailStatus Accepted 赋予自动发送资格");
+	const content = appendEmailToContent(null, "客户 D", record);
+	assert(content.includes("- auto_send: true"), "写入 auto_send: true");
+	const parsed = parseCustomerAIFile(content).file.emails[0]!;
+	assertEqual(parsed.autoSend, true, "解析回 true");
+
+	const legacy = content.replace("- auto_send: true\n", "");
+	const parsedLegacy = parseCustomerAIFile(legacy).file.emails[0]!;
+	assertEqual(parsedLegacy.autoSend, false, "旧文件没有字段按 false");
+	assert(!renderEmailBlock(parsedLegacy).includes("- auto_send:"), "旧邮件渲染不强行加行");
+
+	const rejected = setEmailStatus(record, "Rejected");
+	assertEqual(rejected.autoSend, false, "拒绝收回自动发送资格");
+});

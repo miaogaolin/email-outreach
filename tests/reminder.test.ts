@@ -130,6 +130,29 @@ test("没有渠道时不生成渠道任务", () => {
 	assertEqual(set.contacts.length, 0, "没有渠道任务");
 });
 
+test("联系人有多个邮箱时，备用邮箱写进主任务备注", () => {
+	const set = buildEmailReminders(
+		input({ alternateEmails: ["ron@airgas.com", "ron.backup@airgas.com"] }),
+	);
+	assert(set.email !== null, "主任务仍在");
+	assert(
+		set.email!.block.includes(
+			"    - 备用邮箱：ron@airgas.com、ron.backup@airgas.com",
+		),
+		"备用邮箱子项只写地址列表",
+	);
+	assert(
+		set.email!.block.includes("    - ron.downing@airgas.com"),
+		"主邮箱仍在",
+	);
+});
+
+test("没有备用邮箱时不写备用邮箱子项", () => {
+	const set = buildEmailReminders(input({ alternateEmails: [] }));
+	assert(set.email !== null, "主任务仍在");
+	assert(!set.email!.block.includes("备用邮箱"), "不写备用邮箱子项");
+});
+
 test("渠道内容为空时只保留邮件子项", () => {
 	const set = buildEmailReminders(
 		input({ channels: [{ tag: "#Contact/WA", content: "   " }] }),

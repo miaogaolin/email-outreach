@@ -5,6 +5,7 @@ import type {
 	AnalysisRecord,
 	AnalysisResult,
 	CustomerAIFile,
+	EmailDisplayStatus,
 	EmailRecord,
 	EmailStatus,
 	EmailVersion,
@@ -464,6 +465,7 @@ function parseEmailBlock(
 		"updated_at",
 		"sent",
 		"sent_at",
+		"auto_send",
 		"versions",
 	]);
 	const extraMeta: Record<string, string> = {};
@@ -486,6 +488,7 @@ function parseEmailBlock(
 		updatedAt: meta["updated_at"] ?? "",
 		sent: (meta["sent"] ?? "").toLowerCase() === "true",
 		sentAt: meta["sent_at"] || null,
+		autoSend: (meta["auto_send"] ?? "").toLowerCase() === "true",
 		subject,
 		body,
 		versions,
@@ -668,6 +671,8 @@ export function renderEmailBlock(record: EmailRecord): string {
 	lines.push(`- updated_at: ${sanitizeMetaValue(record.updatedAt)}`);
 	lines.push(`- sent: ${record.sent ? "true" : "false"}`);
 	lines.push(`- sent_at: ${sanitizeMetaValue(record.sentAt)}`);
+	// 只有新验收的邮件才写 auto_send: true，旧文件不强行加行。
+	if (record.autoSend) lines.push("- auto_send: true");
 	lines.push(`- versions: ${record.versions.length}`);
 	for (const [key, value] of Object.entries(record.extraMeta)) {
 		if (!/^[A-Za-z_][\w]*$/.test(key)) continue;
@@ -750,8 +755,15 @@ export function setEmailStatus(
 	return {
 		...record,
 		status,
+		// 只有「验收通过」这一步会给自动发送资格；重新生成 / 拒绝都会收回。
+		autoSend: status === "Accepted",
 		updatedAt: isoNow(now),
 	};
+}
+
+/** 界面展示状态：已发送优先于文件里的审核状态。 */
+export function emailDisplayStatus(record: EmailRecord): EmailDisplayStatus {
+	return record.sent ? "Sent" : record.status;
 }
 
 /**
@@ -773,13 +785,17 @@ export function setEmailSent(
 
 export interface EmailMetaPatch {
 	attachments?: string;
+	suggestedTime?: string;
+	timezone?: string;
+	timeReason?: string;
 }
 
 /**
- * 修改附件元数据（`- attachments:` 行）。
+ * 修改附件与发送时间元数据（`- attachments:` / `- suggested_send_time:` 等行）。
  *
- * 走 `extraMeta`：不新增必填字段，旧文件不受影响；空字符串表示删除该键，
- * 让渲染结果回到「没有这一行」。
+ * 走 `extraMeta` 或既有字段：不新增必填字段，旧文件不受影响；
+ * `attachments` 传空字符串表示删除该键，让渲染结果回到「没有这一行」；
+ * 时间相关字段传空字符串视作不修改，避免误清空建议发送时间。
  */
 export function setEmailMeta(
 	record: EmailRecord,
@@ -792,7 +808,104 @@ export function setEmailMeta(
 		if (trimmed) extraMeta["attachments"] = trimmed;
 		else delete extraMeta["attachments"];
 	}
-	return { ...record, extraMeta };
+	const next: EmailRecord = { ...record, extraMeta };
+	const suggested = patch.suggestedTime?.trim();
+	if (suggested) next.suggestedTime = suggested;
+	const timezone = patch.timezone?.trim();
+	if (timezone) next.timezone = timezone;
+	const reason = patch.timeReason?.trim();
+	if (reason) next.timeReason = reason;
+	return next;
+}
+
+/** 审核弹窗里编辑的四项内容：Subject / Body / 附件 / 发送时间。 */
+export interface EmailDraftValues {
+	subject: string;
+	body: string;
+	/** `- attachments:` 行的值，`[[路径]], [[路径]]` 或空字符串。 */
+	attachments: string;
+	/** 客户当地时间 `YYYY-MM-DD HH:mm`。 */
+	suggestedTime: string;
+	timezone: string | null;
+	timeReason: string | null;
+}
+
+export interface ApplyEmailDraftOptions {
+	/** true = 验收通过；false = 只保存草稿（内容变了要收回旧验收资格）。 */
+	accept: boolean;
+	/** Subject/Body 有变化时的版本备注，默认「验收前手动修改」。 */
+	comment?: string;
+	now?: Date;
+}
+
+function normalizeDraftText(value: string): string {
+	return value.replace(/\r\n?/g, "\n").trim();
+}
+
+/**
+ * 把审核弹窗的整份草稿落到一条邮件记录上（纯函数，一次调用即可写盘）。
+ *
+ * - Subject/Body 有变化：追加一个 `Edited` 版本，状态直接落到目标状态；
+ * - 仅附件/发送时间有变化：不改版本历史，只更新字段并刷新 `updatedAt`；
+ * - `accept: true`：最终 `Accepted` + `autoSend: true`；
+ * - `accept: false`：有任何变化就落 `Generated` + `autoSend: false`（收回旧验收资格）；
+ * - 没有任何变化：原样返回入参对象（调用方可用引用相等判断是否要写盘）；
+ * - 已发送的邮件不允许修改，原样返回。
+ */
+export function applyEmailDraft(
+	record: EmailRecord,
+	draft: EmailDraftValues,
+	options: ApplyEmailDraftOptions,
+): EmailRecord {
+	if (record.sent) return record;
+	const now = options.now ?? new Date();
+	const subject = normalizeDraftText(draft.subject);
+	const body = normalizeDraftText(draft.body);
+	const contentChanged =
+		subject !== record.subject || body !== record.body;
+	const attachmentsValue = draft.attachments.trim();
+	const attachmentsChanged =
+		attachmentsValue !== (record.extraMeta["attachments"] ?? "");
+	const nextSuggested = draft.suggestedTime.trim();
+	const suggestedChanged =
+		Boolean(nextSuggested) && nextSuggested !== (record.suggestedTime ?? "");
+	const nextTimezone = draft.timezone;
+	const timezoneChanged =
+		Boolean(nextTimezone) && nextTimezone !== (record.timezone ?? null);
+	const nextReason = draft.timeReason;
+	const reasonChanged =
+		Boolean(nextReason) && nextReason !== (record.timeReason ?? null);
+	const metaChanged =
+		attachmentsChanged || suggestedChanged || timezoneChanged || reasonChanged;
+
+	let updated = record;
+	if (contentChanged) {
+		updated = addEmailVersion(record, {
+			subject,
+			body,
+			action: "Edited",
+			comment: options.comment ?? "验收前手动修改",
+			status: options.accept ? "Accepted" : "Generated",
+			now,
+		});
+	}
+	if (metaChanged) {
+		updated = setEmailMeta(updated, {
+			...(attachmentsChanged ? { attachments: attachmentsValue } : {}),
+			...(suggestedChanged ? { suggestedTime: nextSuggested } : {}),
+			...(timezoneChanged && nextTimezone ? { timezone: nextTimezone } : {}),
+			...(reasonChanged && nextReason ? { timeReason: nextReason } : {}),
+		});
+		updated = { ...updated, updatedAt: isoNow(now) };
+	}
+
+	if (options.accept) {
+		return setEmailStatus(updated, "Accepted", now);
+	}
+	if (contentChanged || metaChanged) {
+		return setEmailStatus(updated, "Generated", now);
+	}
+	return record;
 }
 
 /** 这封邮件带哪些附件（已归一化的 vault 路径）。 */
@@ -918,6 +1031,8 @@ export function addEmailVersion(
 		subject,
 		body,
 		status: patch.status,
+		// 内容有变化后必须重新验收，不能沿用旧邮件的自动发送资格。
+		autoSend: false,
 		updatedAt: isoNow(now),
 		versions: [...record.versions, version],
 	};

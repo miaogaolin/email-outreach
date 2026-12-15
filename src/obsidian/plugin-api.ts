@@ -78,6 +78,8 @@ export interface OutreachPluginApi {
 	getSendStatus(): {
 		pending: number;
 		unsendable: number;
+		/** 旧版本已验收但不会自动发送的邮件数。 */
+		legacy: number;
 		nextAt: Date | null;
 		sending: Set<string>;
 	};

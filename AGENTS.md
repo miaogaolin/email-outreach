@@ -59,10 +59,12 @@ node scripts/smoke-load.cjs
 - 邮件块标题格式：`### 邮件 NNN · 联系人 · 状态`；元数据为 `- key: value`；版本用动态加长反引号围栏。
 - 邮件块的可选发送元数据只有 `attachments`（`record.extraMeta.attachments`），写法是**双链单行** `- attachments: [[附件/a.pdf]], [[附件/b.jpg]]`，渲染与解析必须往返一致（`tests/email-send-state.test.ts`）。
 - 位置即语义：`- attachments:` 里的一律作为普通附件发送（图片也是）；正文 `![[图片]]` 才是 `multipart/related` 内嵌图。`- cc:` / `- bcc:` 已下线，加载时由 `removeLegacyMailMetaInContent` 清掉。
+- 正文同时支持 `![[...]]` 与 `[[...]]`：审核弹窗里都会显示双链提醒与渲染预览，并支持输入 `[[` / `![[` 弹出模糊选择；`![[非图片]]` / 找不到的 `[[...]]` 只记 warning 并按文字渲染，不阻断发送。
 - `.state/send-log.jsonl` 由 `src/core/send-log.ts` 维护，最多 200 条，不含密码与附件内容。
 - 一个客户可以有多封邮件（多位适合联系人），全部追加在同一个 AI 开发信息文件里，ID 连续。
 - 发送时间由 `src/core/send-time.ts` 计算，不从 AI 接收；依据客户地区时区、`跟进次数`、`最近联系时间`，以及旧版本遗留的已发送记录（只读）。
-- 邮件状态只有 `Generated` / `Accepted` / `Rejected`；旧文件里的 `Revision` 在解析时归一化为 `Generated`。「已发送」是记录上的 `sent` / `sent_at` 标记，不是第四个状态。
+- 邮件文件里的 `status` 只有 `Generated` / `Accepted` / `Rejected`；旧文件里的 `Revision` 在解析时归一化为 `Generated`。「已发送」在界面上是第四种展示状态 `Sent`（由 `sent` / `sent_at` 派生，用于列表筛选与徽标），不写进文件 `status`。
+- 验收通过时写 `- auto_send: true`（`EmailRecord.autoSend`）；旧文件里已经 `Accepted` 但没有该字段的邮件不参与自动发送，只能手动发。重新生成 / 拒绝会收回资格，需再次验收。
 - 验收通过时在 AI 文件末尾维护 `## 发送提醒` 区段：`src/core/reminder.ts` 的 `buildEmailReminders` / `upsertEmailRemindersInContent` / `removeEmailReminderFromContent`；任务行顺序固定为 `动作/联系人 · [[客户]] (@YYYY-MM-DD HH:mm)`（北京时间，时间在行尾），邮件用同文件标题链接 `[[#邮件 NNN · 联系人 · 状态]]`，邮箱子项直接写地址（不带 `邮箱：`），并用 `<!-- eo-reminder: ID -->` 幂等关联邮件。
 - 联系人 `#Contact/...` 渠道由 `src/core/contact-parser.ts` 解析到 `Contact.channels`；提醒里按渠道各生成一条任务（共用 `<!-- eo-reminder-contact: ID -->`），标题经 `src/core/channel-labels.ts` 转成可读渠道名（WA → WhatsApp），二级项直接写渠道内容，不再带 `WhatsApp：` 前缀。
 - WhatsApp 跳转链接**不写进 Markdown**：阅读视图由 `src/obsidian/whatsapp-links.ts` 的 Markdown 后处理器生成，Live Preview / 源码模式由 `src/obsidian/whatsapp-editor.ts` 的 CodeMirror 扩展生成（`registerMarkdownPostProcessor` 在 Live Preview 不会执行）。两处都按文本模式识别电话——带 `#Contact/WA` 标签的联系人行、写着 WhatsApp 的提醒任务（旧 `WhatsApp：号码` 与新 `WhatsApp 联系 …` + 二级项号码都支持）。手动写的行同样生效；链接号码只保留数字（去掉 `+`、空格、括号），原文展示不变。识别逻辑在 `src/core/whatsapp-line.ts`，提醒时间 `(@…)` 里的数字不算号码。

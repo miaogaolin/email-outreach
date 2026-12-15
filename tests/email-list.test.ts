@@ -20,6 +20,7 @@ function row(options: {
 	updatedAt?: string;
 	summaryZh?: string;
 	subject?: string;
+	sent?: boolean;
 }): EmailRow {
 	const filePath = options.filePath ?? "输出/Acme - AI开发信息.md";
 	const customerName = options.customerName ?? "Acme";
@@ -43,8 +44,8 @@ function row(options: {
 			status: options.status,
 			generatedAt: updatedAt,
 			updatedAt,
-			sent: false,
-			sentAt: null,
+			sent: options.sent ?? false,
+			sentAt: options.sent ? updatedAt : null,
 			subject: options.subject ?? "Subject",
 			body: "Body",
 			versions: [],
@@ -328,4 +329,14 @@ test("emailRecencyMs 优先 updatedAt，回退到 generatedAt / 版本时间", (
 	invalid.record.updatedAt = "不是时间";
 	invalid.record.generatedAt = "";
 	assertEqual(emailRecencyMs(invalid), 0, "非法时间按 0");
+});
+
+
+test("状态筛选：已发送单独筛，已验收不再包含已发送", () => {
+	const pending = row({ id: "1", status: "Accepted" });
+	const sentRow = row({ id: "2", status: "Accepted", sent: true, email: "b@acme.com" });
+	const sent = filterEmailRows([pending, sentRow], query({ status: "Sent" }));
+	assertEqual(sent.visible.map((item) => item.key), [sentRow.key], "只留已发送");
+	const accepted = filterEmailRows([pending, sentRow], query({ status: "Accepted" }));
+	assertEqual(accepted.visible.map((item) => item.key), [pending.key], "已验收不含已发送");
 });

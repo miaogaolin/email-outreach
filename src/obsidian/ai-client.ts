@@ -192,6 +192,67 @@ export class AIClient {
 		return models;
 	}
 
+	/**
+	 * 设置页「测试连接」：用当前「地址 + Key + 模型」发一个最小 chat 请求，
+	 * 验证三者是否真的能出结果。成功返回一句话；失败抛 AIError。
+	 */
+	async testConnection(): Promise<string> {
+		const settings = this.getSettings();
+		const url = buildEndpoint(settings.apiBaseUrl);
+		const key = settings.apiKey.trim();
+		if (!key) throw new AIError("未设置 API Key", false);
+		const model = settings.model.trim();
+		if (!model) throw new AIError("未设置模型名称", false);
+
+		const response = await withTimeout(
+			requestUrl({
+				url,
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: `Bearer ${key}`,
+				},
+				body: JSON.stringify({
+					model,
+					messages: [{ role: "user", content: "ping" }],
+					stream: false,
+				}),
+				throw: false,
+			}),
+			Math.max(10000, Math.min(30000, settings.timeoutMs)),
+		);
+
+		if (response.status < 200 || response.status >= 300) {
+			const detail = (response.text ?? "").slice(0, 300);
+			throw new AIError(
+				`接口返回 ${response.status}${detail ? `：${detail}` : ""}`,
+				false,
+			);
+		}
+
+		let data: unknown = null;
+		try {
+			data = response.json;
+		} catch {
+			data = null;
+		}
+		const choices = (data as { choices?: unknown } | null)?.choices;
+		const first = Array.isArray(choices)
+			? (choices[0] as { message?: { content?: unknown } })
+			: undefined;
+		const content =
+			typeof first?.message?.content === "string"
+				? first.message.content
+				: "";
+		if (!content.trim()) {
+			throw new AIError(
+				"接口返回成功但没有内容，模型可能不兼容 chat 接口",
+				false,
+			);
+		}
+		return `连接成功：模型「${model}」返回「${content.trim().slice(0, 40)}」`;
+	}
+
 	private async requestOnce(
 		system: string,
 		user: string,

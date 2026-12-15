@@ -93,3 +93,34 @@ test("不会死循环：单个星号、空内容、只有图片", () => {
 		"不闭合的粗体不挂",
 	);
 });
+
+
+test("普通 [[双链]] 在邮件里退化成文字，预览可渲染成内部链接", () => {
+	const plain = markdownToEmailHtml("详见 [[附件/目录.pdf|产品目录]]");
+	assert(!plain.includes("[["), "邮件里不保留双链语法");
+	assert(plain.includes("产品目录"), "显示 alias");
+
+	const preview = markdownToEmailHtml(
+		"详见 [[附件/目录.pdf|产品目录]] 和 [[缺失]]",
+		undefined,
+		(target) =>
+			target === "附件/目录.pdf"
+				? { internal: true, dataHref: "附件/目录.pdf", label: "产品目录" }
+				: null,
+	);
+	assert(preview.includes('class="internal-link"'), "内部链接样式");
+	assert(preview.includes('data-href="附件/目录.pdf"'), "带 data-href");
+	assert(preview.includes("缺失"), "找不到的链接保留文字");
+});
+
+test("非图片的 ![[文件]] 解析失败时退回文字，不生成 img", () => {
+	const html = markdownToEmailHtml("![[附件/目录.pdf]]", () => null);
+	assert(!html.includes("<img"), "没有图片标签");
+	assert(html.includes("附件/目录.pdf"), "保留目标文字");
+});
+
+test("纯文本 part 把 [[双链]] 转成显示文字", () => {
+	const text = stripImageEmbeds("看 ![[图.png]] 和 [[文件.pdf|目录]]");
+	assert(!text.includes("![[") && !text.includes("[[文件"), "去掉双链语法");
+	assert(text.includes("目录"), "保留显示文字");
+});

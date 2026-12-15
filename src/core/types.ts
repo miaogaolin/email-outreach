@@ -6,6 +6,21 @@ export const EMAIL_STATUSES: EmailStatus[] = [
 	"Rejected",
 ];
 
+/**
+ * 界面上的展示状态：在文件里存的三种审核状态之外，
+ * 发送成功后（`sent: true`）显示为「已发送」。
+ * 文件里的 `status` 仍保持 Generated / Accepted / Rejected，
+ * 这样旧文件的标题链接和提醒不需要迁移。
+ */
+export type EmailDisplayStatus = EmailStatus | "Sent";
+
+export const EMAIL_DISPLAY_STATUSES: EmailDisplayStatus[] = [
+	"Generated",
+	"Accepted",
+	"Sent",
+	"Rejected",
+];
+
 /** 联系人行上以 `#Contact` 开头的标签及其后的说明（如 WA 号码 / LinkedIn 链接）。 */
 export interface ContactChannel {
 	/** 原样保留的标签，例如 `#Contact/WA`。 */
@@ -162,6 +177,12 @@ export interface EmailRecord {
 	sent: boolean;
 	/** 发送成功的本地时间（ISO）；未发送为 null。 */
 	sentAt: string | null;
+	/**
+	 * 验收通过时写入 true：表示这封邮件是「新逻辑验收」的，可以进入自动发送队列。
+	 * 旧文件里已存在的 Accepted 邮件没有这个字段（按 false 处理），
+	 * 不会被自动补发，只能手动发送。重新生成后需再次验收才会重新获得资格。
+	 */
+	autoSend?: boolean;
 	subject: string;
 	body: string;
 	versions: EmailVersion[];

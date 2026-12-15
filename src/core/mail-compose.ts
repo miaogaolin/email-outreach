@@ -17,6 +17,10 @@ import {
 	parseAttachmentLinks,
 	normalizeAttachmentPath,
 } from "./attachments";
+import {
+	bodyWikiLinkDisplayText,
+	extractBodyWikiLinks,
+} from "./body-links";
 import { escapeHtml, markdownToEmailHtml, stripImageEmbeds } from "./markdown-html";
 import { isImagePath } from "./mime-types";
 import {
@@ -104,9 +108,12 @@ export function composeMail(input: MailComposeInput): ComposeResult {
 	const registerImage = (target: string): string | null => {
 		const existing = cidByTarget.get(target);
 		if (existing) return existing;
+		// 只有图片才走内嵌图；`![[某笔记.md]]` / `![[附件.pdf]]` 退化为文字。
+		if (!isImagePath(target)) return null;
 		const resolved = resolveImage(target);
 		if (!resolved) return null;
 		const path = normalizeAttachmentPath(resolved) || resolved;
+		if (!isImagePath(path)) return null;
 		const cid = `eo-image-${inlineImages.length + 1}`;
 		inlineImages.push({ path, name: attachmentDisplayName(path), cid });
 		cidByTarget.set(target, cid);
@@ -123,6 +130,24 @@ export function composeMail(input: MailComposeInput): ComposeResult {
 		if (!cid) return null;
 		return { src: `cid:${cid}`, alt: attachmentDisplayName(target) };
 	});
+	// 正文里的双链提醒：`![[非图片]]` 按文字发送，`[[...]]` 找不到同样记 warning。
+	for (const ref of extractBodyWikiLinks(cleaned.body)) {
+		if (!ref.target) continue;
+		const display = bodyWikiLinkDisplayText(ref);
+		const resolved = resolveImage(ref.target);
+		if (ref.embed) {
+			const image =
+				isImagePath(ref.target) ||
+				Boolean(resolved && isImagePath(resolved));
+			if (!image) {
+				warnings.push(
+					`正文 ![[${display}]] 不是图片，将按文字发送：${ref.target}`,
+				);
+			}
+		} else if (!resolved) {
+			warnings.push(`正文引用找不到，将按文字发送：${display}`);
+		}
+	}
 
 	// 2. 附件：全部按普通附件发送，图片也一样。
 	const attachments: string[] = [];

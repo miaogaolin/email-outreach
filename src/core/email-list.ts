@@ -1,6 +1,6 @@
-import { emailUpdatedAt } from "./ai-file";
+import { emailDisplayStatus, emailUpdatedAt } from "./ai-file";
 import { parseGenerationTime } from "./generation";
-import type { EmailRow, EmailStatus } from "./types";
+import type { EmailDisplayStatus, EmailRow, EmailStatus } from "./types";
 
 /**
  * 邮件列表的客户筛选与「同邮箱待审去重」。
@@ -18,7 +18,7 @@ export interface EmailCustomerFilter {
 }
 
 export interface EmailListQuery {
-	status: EmailStatus | "all";
+	status: EmailDisplayStatus | "all";
 	search: string;
 	customer: EmailCustomerFilter | null;
 	/** 是否显示被合并掉的旧待审。 */
@@ -151,8 +151,13 @@ export function dedupePendingRows(
 	return { kept, hidden };
 }
 
-function matchesStatus(row: EmailRow, status: EmailStatus | "all"): boolean {
+function matchesStatus(row: EmailRow, status: EmailDisplayStatus | "all"): boolean {
 	if (status === "all") return row.record.status !== "Rejected";
+	if (status === "Sent") return row.record.sent;
+	// 筛选「已验收」时不再包含已发送的邮件，已发送在「已发送」里单独筛。
+	if (status === "Accepted") {
+		return emailDisplayStatus(row.record) === "Accepted";
+	}
 	return row.record.status === status;
 }
 

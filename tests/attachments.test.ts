@@ -1,9 +1,11 @@
 import {
+	attachmentInputTokenAt,
 	buildAttachmentCatalog,
 	extractKnowledgeFileRefs,
 	MAX_ATTACHMENTS,
 	normalizeAttachmentPath,
 	parseAIAttachments,
+	replaceAttachmentInputToken,
 	parseAttachmentLinks,
 	stripMissingBodyImages,
 	toAttachmentLinks,
@@ -117,4 +119,30 @@ test("buildAttachmentCatalog 合并去重、排除 md、排序并截断", () => 
 	});
 	assertEqual(limited, ["附件/a.pdf", "附件/b.pdf"], "按 limit 截断");
 	assert(catalog.length <= 80, "默认上限");
+});
+
+
+suite("附件输入框：多附件模糊 token");
+
+test("attachmentInputTokenAt 支持逗号分隔并去掉双链包装", () => {
+	const value = "[[附件/目录.pdf]], [[附件/手";
+	const token = attachmentInputTokenAt(value, value.length);
+	assert(token !== null, "有 token");
+	assertEqual(token?.query, "附件/手", "查询去掉 [[");
+	const first = attachmentInputTokenAt(value, 4);
+	assertEqual(first?.query, "附件/目录.pdf", "光标在第一条内");
+});
+
+test("replaceAttachmentInputToken 只替换当前条目并保留其它附件", () => {
+	const value = "[[附件/目录.pdf]], [[附件/手";
+	const next = replaceAttachmentInputToken(value, value.length, "附件/手套.png");
+	assertEqual(
+		next.value,
+		"[[附件/目录.pdf]], [[附件/手套.png]]",
+		"保留第一条，当前条目写成双链",
+	);
+	assertEqual(next.caret, next.value.length, "光标到末尾");
+
+	const empty = replaceAttachmentInputToken("", 0, "附件/目录.pdf");
+	assertEqual(empty.value, "[[附件/目录.pdf]]", "空输入直接写双链");
 });

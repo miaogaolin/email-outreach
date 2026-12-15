@@ -7,6 +7,7 @@ import {
 import {
 	analysisRecordToResult,
 	addEmailVersion,
+	applyEmailDraft,
 	currentEmailVersion,
 	emailAttachments,
 	emailHeadingText,
@@ -14,6 +15,7 @@ import {
 	removeLegacyMailMetaInContent,
 	setEmailStatus,
 	setEmailMeta,
+	type EmailDraftValues,
 	type EmailMetaPatch,
 } from "../core/ai-file";
 import type { AILogEntry } from "../core/ai-log";
@@ -74,6 +76,7 @@ import { summarizeRunStatuses, mergeDevStatuses } from "../core/run-status";
 import { parseJsonLoose, validateAIResult } from "../core/schema";
 import { pruneSelection } from "../core/selection";
 import {
+	countLegacyAcceptedSends,
 	countPendingSends,
 	countUnsendableAccepted,
 	isDue,
@@ -81,9 +84,14 @@ import {
 	nextDueAt,
 	selectDueEmails,
 } from "../core/send-queue";
-import { isSuggestedTimeExpired, planSendTime, sendHistoryFrom } from "../core/send-time";
+import {
+	formatBeijingTime,
+	isSuggestedTimeExpired,
+	planSendTime,
+	sendHistoryFrom,
+} from "../core/send-time";
 import type {
-	ContactChannel,
+	Contact,
 	CustomerAIFile,
 	CustomerDevStatus,
 	CustomerRecord,
@@ -153,6 +161,7 @@ type SecretStorageLike = {
 	getSecret(key: string): string | null;
 	setSecret(key: string, value: string): void;
 	deleteSecret?(key: string): void;
+	listSecrets?(): string[];
 };
 
 export default class EmailOutreachPlugin
@@ -513,6 +522,31 @@ export default class EmailOutreachPlugin
 		return null;
 	}
 
+	/** 列出 keychain（Obsidian secretStorage）里所有已保存的密钥 id。 */
+	listSecrets(): string[] {
+		const secret = this.secretStorage();
+		if (!secret || typeof secret.listSecrets !== "function") return [];
+		try {
+			return secret.listSecrets();
+		} catch (error) {
+			console.error("[email-outreach] 读取 keychain 密钥列表失败", error);
+			return [];
+		}
+	}
+
+	/** 读取 keychain 里某个密钥的值；读不到或为空返回 null。 */
+	readSecret(id: string): string | null {
+		const secret = this.secretStorage();
+		if (!secret) return null;
+		try {
+			const value = secret.getSecret(id);
+			return value ? value : null;
+		} catch (error) {
+			console.error("[email-outreach] 读取 keychain 密钥失败", error);
+			return null;
+		}
+	}
+
 	async saveSettings(): Promise<void> {
 		this.saveChain = this.saveChain.then(async () => {
 			const payload: Record<string, unknown> = { ...this.settings };
@@ -523,11 +557,15 @@ export default class EmailOutreachPlugin
 						secret.setSecret(SECRET_KEY, this.settings.apiKey);
 					} else if (secret.deleteSecret) {
 						secret.deleteSecret(SECRET_KEY);
+					} else {
+						secret.setSecret(SECRET_KEY, "");
 					}
 					if (this.settings.smtpPassword) {
 						secret.setSecret(SMTP_SECRET_KEY, this.settings.smtpPassword);
 					} else if (secret.deleteSecret) {
 						secret.deleteSecret(SMTP_SECRET_KEY);
+					} else {
+						secret.setSecret(SMTP_SECRET_KEY, "");
 					}
 					payload.apiKey = "";
 					payload.smtpPassword = "";
@@ -546,27 +584,11 @@ export default class EmailOutreachPlugin
 
 	async clearSmtpPassword(): Promise<void> {
 		this.settings.smtpPassword = "";
-		const secret = this.secretStorage();
-		if (secret?.deleteSecret) {
-			try {
-				secret.deleteSecret(SMTP_SECRET_KEY);
-			} catch {
-				// ignore
-			}
-		}
 		await this.saveSettings();
 	}
 
 	async clearApiKey(): Promise<void> {
 		this.settings.apiKey = "";
-		const secret = this.secretStorage();
-		if (secret?.deleteSecret) {
-			try {
-				secret.deleteSecret(SECRET_KEY);
-			} catch {
-				// ignore
-			}
-		}
 		await this.saveSettings();
 	}
 
@@ -575,6 +597,11 @@ export default class EmailOutreachPlugin
 		this.settings.availableModels = models;
 		await this.saveSettings();
 		return models;
+	}
+
+	/** 设置页「测试连接」：用当前 AI 配置发一个最小请求。 */
+	async testAiConnection(): Promise<string> {
+		return await this.client.testConnection();
 	}
 
 	// --------------------------------------------------------------- ai logs
@@ -1092,24 +1119,30 @@ export default class EmailOutreachPlugin
 
 	// -------------------------------------------------------------- email flow
 
-	async saveEmailEdit(
-		row: EmailRow,
-		subject: string,
-		body: string,
-	): Promise<void> {
-		const updated = addEmailVersion(row.record, {
-			subject,
-			body,
-			action: "Edited",
-			comment: "手动修改",
-			status: "Generated",
-		});
+	async saveEmailDraft(row: EmailRow, draft: EmailDraftValues): Promise<void> {
+		const content = await this.adapter.read(row.filePath);
+		const parsed = parseCustomerAIFile(content);
+		const record = parsed.file.emails.find(
+			(item) => item.id === row.record.id,
+		);
+		if (!record) throw new Error("AI 文件中找不到这封邮件");
+		if (record.sent) throw new Error("已发送邮件不能再修改");
+		const updated = applyEmailDraft(record, draft, { accept: false });
+		if (updated === record) {
+			new Notice("没有需要保存的修改");
+			return;
+		}
+		const lostAcceptance = record.status === "Accepted";
 		await this.emailStore.saveRecord(
 			row.filePath,
 			updated,
-			this.reminderRemoval(row.record.id),
+			this.reminderRemoval(record.id),
 		);
-		new Notice("已保存为新版本");
+		new Notice(
+			lostAcceptance
+				? "已保存修改，内容有变化，需要重新验收"
+				: "已保存修改",
+		);
 		await this.refreshEmailList();
 	}
 
@@ -1275,10 +1308,21 @@ export default class EmailOutreachPlugin
 		return true;
 	}
 
-	async acceptEmail(row: EmailRow): Promise<void> {
+	async acceptEmail(
+		row: EmailRow,
+		draft?: EmailDraftValues,
+		options?: { skipConfirm?: boolean },
+	): Promise<boolean> {
 		const propertyName = this.settings.linkPropertyName || "AI开发信息";
 		const aiFile = await this.reloadAIFile(row.filePath);
 		const link = aiFile?.customerLink ?? row.customerLink;
+		const diskRecord =
+			aiFile?.emails.find((item) => item.id === row.record.id) ??
+			row.record;
+		if (diskRecord.sent) {
+			new Notice("已发送邮件不能再修改或重新验收");
+			return false;
+		}
 		const customer = await this.resolveCustomer(row.filePath, link);
 		const linkPath = row.filePath.replace(/\.md$/i, "");
 		let willWriteLink = false;
@@ -1292,15 +1336,30 @@ export default class EmailOutreachPlugin
 			}
 		}
 
-		const channels = await this.loadContactChannels(customer, row);
+		const contact = await this.loadContactForRow(customer, row);
+		const channels = contact?.channels ?? [];
+		const alternateEmails = (contact?.emails ?? []).filter(
+			(address) =>
+				address.toLowerCase() !==
+				(diskRecord.email ?? "").toLowerCase(),
+		);
 		const now = new Date();
-		let suggestedTime = row.record.suggestedTime;
-		let timezone = row.record.timezone;
-		let timeReason = row.record.timeReason;
-		if (isSuggestedTimeExpired(suggestedTime, timezone, now)) {
+		const timeEdited =
+			Boolean(draft?.suggestedTime.trim()) &&
+			draft!.suggestedTime.trim() !== (diskRecord.suggestedTime ?? "");
+		const baseRecord = draft
+			? applyEmailDraft(diskRecord, draft, { accept: true, now })
+			: diskRecord;
+		let suggestedTime = baseRecord.suggestedTime;
+		let timezone = baseRecord.timezone;
+		let timeReason = baseRecord.timeReason;
+		if (
+			!timeEdited &&
+			isSuggestedTimeExpired(suggestedTime, timezone, now)
+		) {
 			const history = sendHistoryFrom(
 				customer?.fm ?? {},
-				(aiFile?.emails ?? []).filter((item) => item.id !== row.record.id),
+				(aiFile?.emails ?? []).filter((item) => item.id !== diskRecord.id),
 			);
 			const plan = planSendTime({
 				region: customer?.fm["地区"],
@@ -1313,7 +1372,7 @@ export default class EmailOutreachPlugin
 			timeReason = plan.timeReason;
 		}
 		const updated = {
-			...setEmailStatus(row.record, "Accepted"),
+			...setEmailStatus(baseRecord, "Accepted", now),
 			suggestedTime,
 			timezone,
 			timeReason,
@@ -1330,7 +1389,19 @@ export default class EmailOutreachPlugin
 			timezone: updated.timezone,
 			attachments: emailAttachments(updated),
 			channels,
+			alternateEmails,
 		});
+
+		const contentChanged = Boolean(
+			draft &&
+				(draft.subject.trim() !== diskRecord.subject ||
+					draft.body.trim() !== diskRecord.body),
+		);
+		const attachmentsChanged = Boolean(
+			draft &&
+				draft.attachments.trim() !==
+					(diskRecord.extraMeta["attachments"] ?? ""),
+		);
 
 		const confirmed = await confirm(this.app, {
 			title: "验收通过",
@@ -1339,6 +1410,25 @@ export default class EmailOutreachPlugin
 				container.createEl("p", {
 					text: "验收通过代表邮件内容审核通过，不代表已经发送。",
 				});
+				if (draft && contentChanged) {
+					container.createEl("p", {
+						text: `Subject / Body 有未保存的修改，会先保存为 v${diskRecord.versions.length + 1} 再验收。`,
+					});
+				}
+				if (draft && attachmentsChanged) {
+					container.createEl("p", {
+						text: "附件修改会一起保存。",
+					});
+				}
+				if (draft && timeEdited) {
+					const beijing = formatBeijingTime(
+						draft.suggestedTime.trim(),
+						draft.timezone ?? diskRecord.timezone,
+					);
+					container.createEl("p", {
+						text: `发送时间会改为客户当地时间 ${draft.suggestedTime.trim()}${beijing ? `（北京时间 ${beijing}）` : ""}。`,
+					});
+				}
 				if (reminders.email) {
 					container.createEl("p", {
 						text: `会在 AI 开发信息文件生成发送提醒（北京时间 ${reminders.email.time}）。`,
@@ -1378,7 +1468,7 @@ export default class EmailOutreachPlugin
 				}
 			},
 		});
-		if (!confirmed) return;
+		if (!confirmed) return false;
 
 		const hasReminder = Boolean(reminders.email || reminders.contacts.length);
 		let reminderError: string | null = null;
@@ -1396,7 +1486,7 @@ export default class EmailOutreachPlugin
 						return content;
 					}
 				}
-			: this.reminderRemoval(row.record.id);
+			: this.reminderRemoval(diskRecord.id);
 		await this.emailStore.saveRecord(row.filePath, updated, transform);
 
 		const messages: string[] = ["已验收"];
@@ -1432,6 +1522,7 @@ export default class EmailOutreachPlugin
 		await this.refreshEmailList();
 		// 验收后如果时间已到，可以立即进入发送队列。
 		this.sendScheduler?.trigger();
+		return true;
 	}
 
 	// ---------------------------------------------------------------- 发送
@@ -1513,6 +1604,7 @@ export default class EmailOutreachPlugin
 	getSendStatus(): {
 		pending: number;
 		unsendable: number;
+		legacy: number;
 		nextAt: Date | null;
 		sending: Set<string>;
 	} {
@@ -1521,6 +1613,7 @@ export default class EmailOutreachPlugin
 		return {
 			pending: countPendingSends(rows),
 			unsendable: countUnsendableAccepted(rows),
+			legacy: countLegacyAcceptedSends(rows),
 			nextAt: nextDueAt(rows, blocked),
 			sending: this.mailSender?.sendingKeys() ?? new Set<string>(),
 		};
@@ -1870,26 +1963,25 @@ export default class EmailOutreachPlugin
 		}
 	}
 
-	/** 读取邮件对应当前联系人的 `#Contact/...` 渠道；失败时只返回空数组。 */
-	private async loadContactChannels(
+	/** 读取邮件对应当前联系人（渠道与备用邮箱都从它来）；失败时返回 null。 */
+	private async loadContactForRow(
 		customer: CustomerRecord | null,
 		row: EmailRow,
-	): Promise<ContactChannel[]> {
-		if (!customer) return [];
+	): Promise<Contact | null> {
+		if (!customer) return null;
 		try {
 			const payload = await this.repo.load(
 				customer,
 				Math.max(500, this.settings.truncateBodyChars),
 			);
-			const contact = findContactByEmail(
+			return findContactByEmail(
 				payload.contacts.contacts,
 				row.record.email,
 				row.record.contact,
 			);
-			return contact?.channels ?? [];
 		} catch (error) {
 			console.error("[email-outreach] 读取联系人渠道失败", error);
-			return [];
+			return null;
 		}
 	}
 

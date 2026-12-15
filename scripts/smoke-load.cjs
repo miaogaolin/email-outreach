@@ -38,6 +38,7 @@ const obsidianStub = {
 		}
 	},
 	PluginSettingTab: class PluginSettingTab {},
+	AbstractInputSuggest: DummyClass,
 	Setting: DummyClass,
 	Notice: class Notice {},
 	TFile: class TFile {},

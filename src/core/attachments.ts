@@ -23,6 +23,13 @@ const FILE_EXT_RE =
 
 const LIST_SPLIT_RE = /[,;，；\n]/;
 
+/** 是不是可以作为附件的文件路径（排除 Markdown 笔记）。 */
+export function isAttachmentFilePath(path: string): boolean {
+	const cleaned = normalizeAttachmentPath(path).split("#")[0]?.trim() ?? "";
+	if (!cleaned || /\.md$/i.test(cleaned)) return false;
+	return FILE_EXT_RE.test(cleaned);
+}
+
 /**
  * 归一化一条附件路径：去掉 `[[ ]]` / `![[ ]]` / `![..](..)` 包装、`./`、反斜杠，
  * 压缩重复斜杠。返回空串表示这条不是有效路径。
@@ -203,4 +210,61 @@ export function buildAttachmentCatalog(input: {
 	}
 	out.sort((a, b) => a.localeCompare(b, "en"));
 	return out.slice(0, limit);
+}
+
+
+export interface AttachmentInputToken {
+	/** 当前 token（逗号/分号/换行分隔）在输入框里的起止下标。 */
+	start: number;
+	end: number;
+	/** 归一化后的查询字符串，用于模糊匹配。 */
+	query: string;
+}
+
+function normalizeAttachmentQuery(raw: string): string {
+	let value = raw.trim();
+	value = value.replace(/^!?\[\[/, "");
+	value = value.replace(/\]\]/g, "");
+	value = value.split("|")[0] ?? "";
+	return value.replace(/\\/g, "/").replace(/^\.\/+/, "").trim();
+}
+
+/** 附件输入框光标所在的单个路径 token（支持逗号分隔多个附件）。 */
+export function attachmentInputTokenAt(
+	value: string,
+	caret: number,
+): AttachmentInputToken | null {
+	const text = value ?? "";
+	const pos = Math.max(0, Math.min(caret, text.length));
+	let start = pos;
+	while (start > 0 && !LIST_SPLIT_RE.test(text[start - 1] ?? "")) start--;
+	while (start < pos && /\s/.test(text[start] ?? "")) start++;
+	let end = pos;
+	while (end < text.length && !LIST_SPLIT_RE.test(text[end] ?? "")) end++;
+	const raw = text.slice(start, end).trim();
+	if (!raw) return null;
+	return { start, end, query: normalizeAttachmentQuery(raw) };
+}
+
+/** 选中候选后替换当前路径 token，写成 `[[path]]`，保留前面的其它附件。 */
+export function replaceAttachmentInputToken(
+	value: string,
+	caret: number,
+	path: string,
+): { value: string; caret: number } {
+	const text = value ?? "";
+	const pos = Math.max(0, Math.min(caret, text.length));
+	const token = attachmentInputTokenAt(text, pos);
+	const normalized = normalizeAttachmentPath(path);
+	const link = `[[${normalized}]]`;
+	if (!token) {
+		const prefix = text.slice(0, pos);
+		const suffix = text.slice(pos);
+		const separator =
+			prefix.trim() && !/[,;，；\n]\s*$/.test(prefix) ? ", " : "";
+		const next = `${prefix}${separator}${link}${suffix}`;
+		return { value: next, caret: prefix.length + separator.length + link.length };
+	}
+	const next = text.slice(0, token.start) + link + text.slice(token.end);
+	return { value: next, caret: token.start + link.length };
 }

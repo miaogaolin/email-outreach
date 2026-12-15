@@ -940,6 +940,26 @@ a.eo-dev-cell:focus-visible {
 	resize: vertical;
 }
 
+.eo-detail-comment {
+	width: 100%;
+	min-height: 64px;
+	font-family: var(--font-text);
+	resize: vertical;
+}
+
+.eo-detail-time-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+}
+
+.eo-detail-time-preview {
+	font-size: 12px;
+	color: var(--text-muted);
+	font-variant-numeric: tabular-nums;
+}
+
 /* 设置页：系统提示词编辑框（占满整行，长文本好编辑） */
 .eo-prompt-textarea {
 	width: 100%;
@@ -1401,4 +1421,325 @@ a.eo-dev-cell:focus-visible {
 
 .eo-signature-preview-inner {
 	color: #333;
+}
+
+/* 高级设置折叠区 */
+.eo-advanced {
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 8px;
+	margin: 8px 0;
+	background: var(--background-secondary);
+}
+
+.eo-advanced-summary {
+	list-style: none;
+	cursor: pointer;
+	font-weight: 600;
+	font-size: var(--font-ui-medium);
+	padding: 10px 12px;
+	user-select: none;
+}
+
+.eo-advanced-summary::-webkit-details-marker {
+	display: none;
+}
+
+.eo-advanced-summary::before {
+	content: "▸";
+	display: inline-block;
+	margin-right: 6px;
+	color: var(--text-muted);
+	transition: transform 0.12s ease;
+}
+
+.eo-advanced[open] > .eo-advanced-summary::before {
+	transform: rotate(90deg);
+}
+
+.eo-advanced-body {
+	padding: 0 4px 8px;
+}
+
+/* 设置页路径输入的 vault 模糊提示 */
+.eo-path-suggest-item {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+}
+
+.eo-path-suggest-label {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.eo-path-suggest-kind {
+	color: var(--text-muted);
+	font-size: 0.8em;
+	flex: none;
+}
+
+.eo-status-sent {
+	background: var(--background-modifier-success);
+	color: var(--text-success);
+}
+
+/* 审核弹窗：正文双链提醒与渲染预览 */
+.eo-body-checks {
+	margin-top: 6px;
+	font-size: 12px;
+	padding: 8px 10px;
+	border-radius: 6px;
+	background: var(--background-secondary);
+}
+
+.eo-body-check-title {
+	font-weight: 600;
+	margin-bottom: 4px;
+}
+
+.eo-body-checks ul {
+	margin: 0;
+	padding-left: 18px;
+}
+
+.eo-body-checks li {
+	margin: 2px 0;
+	word-break: break-word;
+}
+
+.eo-body-link-ok {
+	color: var(--text-muted);
+}
+
+.eo-body-link-warning {
+	color: var(--text-warning);
+}
+
+/* 审核弹窗：类 Live Preview 的正文编辑区（图片/双链原地渲染） */
+.eo-live-editor-host {
+	width: 100%;
+}
+
+.eo-live-editor .cm-editor {
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 6px;
+	background: var(--background-primary);
+	font-family: var(--font-text);
+	font-size: var(--font-text-size);
+}
+
+.eo-live-editor .cm-scroller {
+	min-height: 220px;
+	max-height: 440px;
+	overflow: auto;
+}
+
+.eo-live-editor .cm-content {
+	padding: 8px 10px;
+	line-height: 1.6;
+	caret-color: var(--text-normal);
+}
+
+.eo-live-editor.is-readonly .cm-editor {
+	opacity: 0.7;
+}
+
+.eo-lp-h1 {
+	font-size: 18px;
+	font-weight: 700;
+}
+
+.eo-lp-h2 {
+	font-size: 16px;
+	font-weight: 700;
+}
+
+.eo-lp-h3 {
+	font-size: 15px;
+	font-weight: 600;
+}
+
+.eo-lp-quote {
+	border-left: 3px solid var(--background-modifier-border);
+	padding-left: 8px;
+	color: var(--text-muted);
+}
+
+.eo-lp-bold {
+	font-weight: 700;
+}
+
+.eo-lp-em {
+	font-style: italic;
+}
+
+.eo-lp-strike {
+	text-decoration: line-through;
+	color: var(--text-muted);
+}
+
+.eo-lp-link {
+	color: var(--link-color);
+	text-decoration: underline;
+	cursor: default;
+}
+
+.eo-lp-ol-marker {
+	color: var(--text-muted);
+	font-variant-numeric: tabular-nums;
+}
+
+.eo-lp-bullet {
+	color: var(--text-muted);
+	cursor: pointer;
+}
+
+.eo-lp-hr {
+	display: inline-block;
+	width: 100%;
+	height: 0;
+	vertical-align: middle;
+	border-top: 1px solid var(--background-modifier-border);
+	cursor: pointer;
+}
+
+.eo-lp-code {
+	font-family: var(--font-monospace);
+	font-size: 0.9em;
+	background: var(--background-secondary);
+	padding: 1px 4px;
+	border-radius: 3px;
+}
+
+.eo-lp-embed {
+	display: inline-block;
+	max-width: 100%;
+	vertical-align: middle;
+}
+
+.eo-lp-image {
+	display: block;
+	max-width: 100%;
+	max-height: 260px;
+	height: auto;
+	border-radius: 4px;
+	cursor: pointer;
+}
+
+.eo-lp-file-pill {
+	display: inline-flex;
+	align-items: center;
+	padding: 1px 8px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 10px;
+	background: var(--background-secondary);
+	font-size: 0.92em;
+	cursor: pointer;
+}
+
+.eo-lp-file-pill.is-missing {
+	border-color: var(--text-warning);
+	color: var(--text-warning);
+}
+
+.eo-lp-wikilink {
+	color: var(--text-accent);
+	text-decoration: underline;
+	cursor: pointer;
+}
+
+.eo-lp-wikilink.is-missing {
+	color: var(--text-warning);
+	text-decoration: dotted underline;
+}
+
+/* 正文 textarea 的双链模糊下拉框 */
+.eo-wikilink-suggest {
+	background: var(--background-primary);
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 6px;
+	box-shadow: var(--shadow-s);
+	max-height: 220px;
+	overflow-y: auto;
+	padding: 4px;
+}
+
+.eo-wikilink-suggest-hint {
+	font-size: 11px;
+	color: var(--text-muted);
+	padding: 4px 6px;
+}
+
+.eo-wikilink-suggest-item {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 4px 8px;
+	border-radius: 4px;
+	cursor: pointer;
+}
+
+.eo-wikilink-suggest-item.is-active,
+.eo-wikilink-suggest-item:hover {
+	background: var(--background-modifier-hover);
+}
+
+/* 审核弹窗：附件选择列表（用户只看到文件名，保存时转双链格式） */
+.eo-attachment-list {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+	min-height: 36px;
+	padding: 6px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 6px;
+	background: var(--background-secondary);
+}
+
+.eo-attachment-empty {
+	font-size: 12px;
+}
+
+.eo-attachment-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	max-width: 100%;
+	padding: 2px 6px 2px 9px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 14px;
+	background: var(--background-primary);
+}
+
+.eo-attachment-chip-name {
+	font-size: 12px;
+	font-weight: 600;
+}
+
+.eo-attachment-chip-path {
+	max-width: 220px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	color: var(--text-muted);
+	font-size: 11px;
+}
+
+.eo-attachment-remove {
+	border: none;
+	background: transparent;
+	box-shadow: none;
+	padding: 0 3px;
+	color: var(--text-muted);
+	font-size: 14px;
+	line-height: 1;
+	cursor: pointer;
+}
+
+.eo-attachment-remove:hover {
+	color: var(--text-error);
 }

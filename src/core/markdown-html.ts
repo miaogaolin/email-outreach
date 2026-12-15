@@ -9,6 +9,8 @@
  * 客户笔记里的奇怪语法原样塞进邮件。
  */
 
+import { isImagePath } from "./mime-types";
+
 export interface MarkdownImageRef {
 	/** 可以直接放进 `src` 的值，例如 `cid:eo-image-1`。 */
 	src: string;
@@ -17,6 +19,22 @@ export interface MarkdownImageRef {
 
 /** 把正文里的图片引用换成可发送的地址；返回 null 表示这张图找不到。 */
 export type MarkdownImageResolver = (target: string) => MarkdownImageRef | null;
+
+export interface MarkdownLinkRef {
+	/** 写进 `href` 的地址；空值表示只输出显示文字。 */
+	href?: string | null;
+	/** 覆盖显示文字。 */
+	label?: string;
+	/** 弹窗预览用：点击时按 data-href 打开 vault 文件。 */
+	internal?: boolean;
+	dataHref?: string;
+}
+
+/** 把 `[[文件]]` 渲染成链接（预览用）；不传时退化为显示文字（邮件用）。 */
+export type MarkdownLinkResolver = (
+	target: string,
+	alias: string | null,
+) => MarkdownLinkRef | null;
 
 const SAFE_URL_RE = /^(https?:\/\/|mailto:)/i;
 const HEADING_RE = /^(#{1,6})\s+(.*)$/;
@@ -38,7 +56,7 @@ export function escapeHtml(text: string): string {
 		.replace(/"/g, "&quot;");
 }
 
-function safeHref(raw: string): string | null {
+export function safeHref(raw: string): string | null {
 	const trimmed = raw.trim();
 	return SAFE_URL_RE.test(trimmed) ? trimmed : null;
 }
@@ -58,6 +76,7 @@ function renderImage(options: {
 function renderInline(
 	raw: string,
 	resolveImage?: MarkdownImageResolver,
+	resolveLink?: MarkdownLinkResolver,
 ): string {
 	let out = "";
 	let index = 0;
@@ -99,7 +118,7 @@ function renderInline(
 		const link = /^\[([^\]]+)\]\(([^)\s]+)\)/.exec(rest);
 		if (link) {
 			const href = safeHref(link[2] ?? "");
-			const label = renderInline(link[1] ?? "", resolveImage);
+			const label = renderInline(link[1] ?? "", resolveImage, resolveLink);
 			out += href
 				? `<a href="${escapeHtml(href)}">${label}</a>`
 				: label;
@@ -107,24 +126,45 @@ function renderInline(
 			continue;
 		}
 
-		// 普通 wikilink：邮件里没有 vault，退化成它的显示文本。
+		// 普通 wikilink：邮件里没有 vault，退化成它的显示文本；弹窗预览可传 resolveLink 渲染成可点击链接。
 		const wiki = /^\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/.exec(rest);
 		if (wiki) {
-			out += escapeHtml(wiki[2] ?? wiki[1] ?? "");
+			const rawTarget = wiki[1] ?? "";
+			const hash = rawTarget.indexOf("#");
+			const target = (hash >= 0 ? rawTarget.slice(0, hash) : rawTarget).trim();
+			const alias = wiki[2]?.trim() || null;
+			const fallback = alias ?? (rawTarget.trim() || target);
+			const resolved = resolveLink ? resolveLink(target, alias) : null;
+			const href = resolved?.href ? safeHref(resolved.href) : null;
+			if (resolved) {
+				const label = escapeHtml(resolved.label ?? fallback);
+				if (href || resolved.internal) {
+					const hrefAttr = resolved.internal ? "#" : href;
+					const cls = resolved.internal ? ' class="internal-link"' : "";
+					const data = resolved.dataHref
+						? ` data-href="${escapeHtml(resolved.dataHref)}"`
+						: "";
+					out += `<a href="${escapeHtml(hrefAttr ?? "#")}"${cls}${data}>${label}</a>`;
+				} else {
+					out += label;
+				}
+			} else {
+				out += escapeHtml(fallback);
+			}
 			index += wiki[0].length;
 			continue;
 		}
 
 		const bold = /^(\*\*|__)([\s\S]+?)\1/.exec(rest);
 		if (bold) {
-			out += `<strong>${renderInline(bold[2] ?? "", resolveImage)}</strong>`;
+			out += `<strong>${renderInline(bold[2] ?? "", resolveImage, resolveLink)}</strong>`;
 			index += bold[0].length;
 			continue;
 		}
 
 		const strike = /^~~([\s\S]+?)~~/.exec(rest);
 		if (strike) {
-			out += `<del>${renderInline(strike[1] ?? "", resolveImage)}</del>`;
+			out += `<del>${renderInline(strike[1] ?? "", resolveImage, resolveLink)}</del>`;
 			index += strike[0].length;
 			continue;
 		}
@@ -132,7 +172,7 @@ function renderInline(
 		// 斜体要求分隔符后不是空格，避免把 `* 项目` 当成斜体。
 		const italic = /^(\*|_)([^\s*_][\s\S]*?)\1/.exec(rest);
 		if (italic) {
-			out += `<em>${renderInline(italic[2] ?? "", resolveImage)}</em>`;
+			out += `<em>${renderInline(italic[2] ?? "", resolveImage, resolveLink)}</em>`;
 			index += italic[0].length;
 			continue;
 		}
@@ -150,8 +190,12 @@ function renderInline(
 	return out;
 }
 
-function renderListItem(text: string, resolveImage?: MarkdownImageResolver): string {
-	return `<li>${renderInline(text, resolveImage)}</li>`;
+function renderListItem(
+	text: string,
+	resolveImage?: MarkdownImageResolver,
+	resolveLink?: MarkdownLinkResolver,
+): string {
+	return `<li>${renderInline(text, resolveImage, resolveLink)}</li>`;
 }
 
 /**
@@ -161,6 +205,7 @@ function renderListItem(text: string, resolveImage?: MarkdownImageResolver): str
 export function markdownToEmailHtml(
 	markdown: string,
 	resolveImage?: MarkdownImageResolver,
+	resolveLink?: MarkdownLinkResolver,
 ): string {
 	const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
 	const blocks: string[] = [];
@@ -169,7 +214,7 @@ export function markdownToEmailHtml(
 	const flushParagraph = (): void => {
 		if (paragraph.length === 0) return;
 		const html = paragraph
-			.map((line) => renderInline(line, resolveImage))
+			.map((line) => renderInline(line, resolveImage, resolveLink))
 			.join("<br>");
 		blocks.push(`<p style="margin:0 0 12px;">${html}</p>`);
 		paragraph = [];
@@ -211,7 +256,7 @@ export function markdownToEmailHtml(
 			blocks.push(
 				`<h${level} style="margin:${margin};font-size:${
 					level === 1 ? 18 : level === 2 ? 16 : 15
-				}px;">${renderInline(heading[2] ?? "", resolveImage)}</h${level}>`,
+				}px;">${renderInline(heading[2] ?? "", resolveImage, resolveLink)}</h${level}>`,
 			);
 			index++;
 			continue;
@@ -233,7 +278,7 @@ export function markdownToEmailHtml(
 			}
 			blocks.push(
 				`<blockquote style="margin:0 0 12px;padding-left:12px;border-left:3px solid #ddd;color:#555;">${quote
-					.map((item) => renderInline(item, resolveImage))
+					.map((item) => renderInline(item, resolveImage, resolveLink))
 					.join("<br>")}</blockquote>`,
 			);
 			continue;
@@ -248,7 +293,7 @@ export function markdownToEmailHtml(
 			}
 			blocks.push(
 				`<ul style="margin:0 0 12px;padding-left:22px;">${items
-					.map((item) => renderListItem(item, resolveImage))
+					.map((item) => renderListItem(item, resolveImage, resolveLink))
 					.join("")}</ul>`,
 			);
 			continue;
@@ -263,7 +308,7 @@ export function markdownToEmailHtml(
 			}
 			blocks.push(
 				`<ol style="margin:0 0 12px;padding-left:22px;">${items
-					.map((item) => renderListItem(item, resolveImage))
+					.map((item) => renderListItem(item, resolveImage, resolveLink))
 					.join("")}</ol>`,
 			);
 			continue;
@@ -278,21 +323,35 @@ export function markdownToEmailHtml(
 }
 
 /**
- * 纯文本 part：保留原始 Markdown，只去掉图片嵌入。
- * 这样纯文本客户端看到的内容与作者写的一致（粗体星号还在），不会丢文字。
+ * 纯文本 part：保留原始 Markdown，图片嵌入去掉；
+ * 非图片的 `![[文件]]` 与普通 `[[文件]]` 改成显示文字（与 HTML 渲染一致）。
  */
 export function stripImageEmbeds(markdown: string): string {
 	const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
 	const kept: string[] = [];
 	for (const line of lines) {
 		const trimmed = line.trim();
-		if (/^!\[\[[^\]]+\]\]$/.test(trimmed) || /^!\[[^\]]*\]\([^)\s]+\)$/.test(trimmed)) {
+		const standaloneEmbed = /^!\[\[([^\]|]+)(?:\|[^\]]*)?\]\]$/.exec(trimmed);
+		if (standaloneEmbed && isImagePath(standaloneEmbed[1] ?? "")) {
 			continue;
 		}
+		if (/^!\[[^\]]*\]\([^)\s]+\)$/.test(trimmed)) continue;
 		kept.push(
 			line
-				.replace(/!\[\[[^\]]+\]\]/g, "")
-				.replace(/!\[[^\]]*\]\([^)\s]+\)/g, ""),
+				.replace(
+					/!\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g,
+					(_match, target: string, alias?: string) => {
+						const value = String(target ?? "").trim();
+						if (isImagePath(value)) return "";
+						return String(alias ?? value).trim();
+					},
+				)
+				.replace(/!\[[^\]]*\]\([^)\s]+\)/g, "")
+				.replace(
+					/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g,
+					(_match, target: string, alias?: string) =>
+						(alias ?? target ?? "").trim(),
+				),
 		);
 	}
 	return kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
