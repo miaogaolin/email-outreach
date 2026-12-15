@@ -1,12 +1,10 @@
 import { currentEmailVersion, parseCustomerAIFile } from "../src/core/ai-file";
 import {
-	DEFAULT_EMAIL_SYSTEM_PROMPT,
+	EMAIL_SYSTEM_PROMPT,
+	RULE_SYSTEM_PROMPT,
 	buildEmailRevisionPrompt,
 	buildEmailUserPrompt,
-	buildRuleSystemPrompt,
-	buildSystemPrompt,
 	emailEditIntent,
-	renderSystemPrompt,
 } from "../src/core/prompt";
 import { assert, assertEqual, suite, test } from "./harness";
 
@@ -135,35 +133,32 @@ test("没有修改意见时给出默认重写指令", () => {
 	assertEqual(emailEditIntent("语气再客气一点"), "modify", "有意见 = 修改");
 });
 
-test("自定义系统提示词替换变量并回退默认", () => {
+test("内置系统提示词只保留代码强绑定契约", () => {
+	for (const field of [
+		"contact_id",
+		"email_summary_zh",
+		"no_suitable_contact_reason",
+		"attachments",
+	]) {
+		assert(EMAIL_SYSTEM_PROMPT.includes(field), `包含字段 ${field}`);
+	}
+	assert(EMAIL_SYSTEM_PROMPT.includes("![["), "保留正文内嵌图写法");
+	assert(EMAIL_SYSTEM_PROMPT.includes("不要写姓名"), "保留不写签名的硬规则");
 	assert(
-		DEFAULT_EMAIL_SYSTEM_PROMPT.includes("{{MAX_EMAILS}}"),
-		"默认模板保留变量占位",
-	);
-	assert(
-		buildSystemPrompt("你是自定义助手，最多 {{MAX_EMAILS}} 封", 3).includes(
-			"最多 3 封",
-		),
-		"替换变量",
-	);
-	assertEqual(
-		buildSystemPrompt("", 2),
-		renderSystemPrompt(DEFAULT_EMAIL_SYSTEM_PROMPT, { maxEmails: 2 }),
-		"留空回退默认",
-	);
-	assert(
-		buildSystemPrompt("  ", 5).includes("最多 5 封"),
-		"纯空白也回退默认",
-	);
-	assertEqual(
-		buildRuleSystemPrompt(" 自定义规则提示 "),
-		"自定义规则提示",
-		"规则系统提示词可配置",
+		EMAIL_SYSTEM_PROMPT.includes("不输出发送时间"),
+		"保留不输出发送时间的硬规则",
 	);
 	assert(
-		buildRuleSystemPrompt("").includes("外贸开发信写作教练"),
-		"空规则提示词回退默认",
+		!EMAIL_SYSTEM_PROMPT.includes("{{"),
+		"内置提示词不再带未替换的占位变量",
 	);
+	assert(
+		!EMAIL_SYSTEM_PROMPT.includes("称呼规则"),
+		"称呼规则只留在用户提示词，不重复",
+	);
+	for (const field of ["rule_title", "rule_text", "scope"]) {
+		assert(RULE_SYSTEM_PROMPT.includes(field), `规则提示词包含 ${field}`);
+	}
 });
 
 test("重新生成时提示词聚焦原联系人", () => {
@@ -238,7 +233,19 @@ test("普通生成时要求为每位带邮箱的联系人各生成一封并含�
 	assert(prompt.includes("称呼规则"), "包含称呼规则");
 	assert(prompt.includes("用对方公司/团队名称称呼"), "不完整时用公司团队称呼");
 	assert(
-		DEFAULT_EMAIL_SYSTEM_PROMPT.includes("为每个带邮箱的联系人各写一封"),
-		"系统提示词硬规则同步为每位带邮箱联系人生成",
+		prompt.includes("体现联系人职责差异"),
+		"同一客户的多封邮件不重复",
+	);
+	assert(
+		prompt.includes("没有任何带邮箱的联系人时返回 emails: []"),
+		"空联系人时给出说明",
+	);
+	assert(
+		!prompt.includes("不要输出发送时间字段"),
+		"发送时间规则只在系统提示词",
+	);
+	assert(
+		!prompt.includes("不要同时放进 attachments"),
+		"附件说明不重复",
 	);
 });

@@ -12,8 +12,8 @@ import {
 import { aiFilePath, isoNow, joinPath, normalizeDir, sanitizeFileName } from "../core/filenames";
 import { guessLanguage, languageLabel } from "../core/language";
 import {
+	EMAIL_SYSTEM_PROMPT,
 	buildEmailUserPrompt,
-	buildSystemPrompt,
 	type KnowledgeBundle,
 	type LanguageRequirement,
 	type PromptCustomer,
@@ -381,7 +381,7 @@ export class Pipeline {
 			emailHistory: existingEmails,
 		});
 		const outcome = await this.requestValidated(
-			buildSystemPrompt(settings.emailSystemPrompt, MAX_EMAILS_PER_CUSTOMER),
+			EMAIL_SYSTEM_PROMPT,
 			emailPrompt,
 			validationContext,
 			options.token,

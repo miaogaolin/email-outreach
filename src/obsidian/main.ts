@@ -49,11 +49,11 @@ import {
 } from "../core/filenames";
 import { guessLanguage, languageLabel } from "../core/language";
 import {
+	EMAIL_SYSTEM_PROMPT,
+	RULE_SYSTEM_PROMPT,
 	buildEmailRevisionPrompt,
 	buildEmailUserPrompt,
-	buildRuleSystemPrompt,
 	buildRuleUserPrompt,
-	buildSystemPrompt,
 	parseRuleDraft,
 	type KnowledgeBundle,
 	type LanguageRequirement,
@@ -1242,10 +1242,7 @@ export default class EmailOutreachPlugin
 			`模型 ${this.settings.model} · 依据已保存的 v${version} · 超时 ${Math.round(this.settings.timeoutMs / 1000)} 秒`,
 		);
 		const raw = await this.client.complete(
-			buildSystemPrompt(
-				this.settings.emailSystemPrompt,
-				MAX_EMAILS_PER_CUSTOMER,
-			),
+			EMAIL_SYSTEM_PROMPT,
 			prompt,
 			undefined,
 			{
@@ -2006,7 +2003,7 @@ export default class EmailOutreachPlugin
 			return;
 		}
 		const raw = await this.client.complete(
-			buildRuleSystemPrompt(this.settings.ruleSystemPrompt),
+			RULE_SYSTEM_PROMPT,
 			buildRuleUserPrompt({
 				knowledge: loaded.bundle,
 				email: row.record,

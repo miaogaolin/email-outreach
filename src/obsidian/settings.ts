@@ -24,10 +24,6 @@ export const DEFAULT_EMAIL_SIGNATURE = `<table style="font-family: 'Segoe UI', '
 </tr>
 </tbody>
 </table>`;
-import {
-	DEFAULT_EMAIL_SYSTEM_PROMPT,
-	DEFAULT_RULE_SYSTEM_PROMPT,
-} from "../core/prompt";
 
 export interface ColumnPreference {
 	key: string;
@@ -82,9 +78,7 @@ export interface Settings {
 	maxKnowledgeFiles: number;
 	knowledgeDepth: number;
 
-	// System prompts（可在设置里动态调整；空字符串表示用内置默认值）
-	emailSystemPrompt: string;
-	ruleSystemPrompt: string;
+	// System prompts 已在代码里固定（core/prompt.ts），不再由设置控制
 
 	// SMTP 发送
 	smtpHost: string;
@@ -139,9 +133,6 @@ export const DEFAULT_SETTINGS: Settings = {
 	maxKnowledgeChars: 60000,
 	maxKnowledgeFiles: 20,
 	knowledgeDepth: 2,
-
-	emailSystemPrompt: DEFAULT_EMAIL_SYSTEM_PROMPT,
-	ruleSystemPrompt: DEFAULT_RULE_SYSTEM_PROMPT,
 
 	smtpHost: "",
 	smtpPort: 587,
