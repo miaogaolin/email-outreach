@@ -78,9 +78,9 @@ npm run build          # 生成 main.js
 ### 发布新版本（维护者）
 
 1. 更新 `package.json` / `manifest.json` 的 `version`，并把同一版本写进 `versions.json`（`"版本": "minAppVersion"`）。
-2. `npm run test && npm run brat`：先构建 `main.js`，再把 BRAT 需要的 `main.js`、`manifest.json`、`styles.css`、`versions.json` 校验并收集到 `release/`（目录已 git 忽略，可用它核对或手动上传 Release 资产）；`npm run brat:check` 只做版本/字段校验。提交。
-3. `git tag 0.2.1 && git push origin main --tags`（tag 必须与 `manifest.json` 的 `version` 一致，允许 `v` 前缀；已发布过的 tag 不能复用）。
-4. GitHub Actions（`.github/workflows/release.yml`）在 tag 上执行 typecheck/test/build/smoke-load/`brat:check`，创建 Release 并上传 `main.js`、`manifest.json`、`styles.css`；BRAT 读取最新 Release。
+2. `npm run test && npm run brat`：先构建 `main.js`，再把 BRAT 需要的 `main.js`、`manifest.json`、`styles.css`、`versions.json` 校验并收集到 `release/`（目录已 git 忽略，可用它核对）；`npm run brat:check` 只做版本/字段校验。提交并推到 `main`。
+3. GitHub Actions（`.github/workflows/release.yml`）在 `main` 上自动读取 `manifest.json` 的 `version`：如果该 tag 还不存在，就执行 typecheck/test/build/smoke-load/`brat:check`，然后用这个版本号自动创建 tag、创建 Release 并上传 `main.js`、`manifest.json`、`styles.css`；如果 tag 已存在则跳过。**不需要手动打 tag**，tag 永远等于 `manifest.json` 的 `version`；想重跑发布可在 Actions 页手动触发 `workflow_dispatch`（仅在版本尚未发布时生效）。
+4. BRAT 读取最新 Release；因为 BRAT 按 Release 版本号判断更新，没改 `manifest.json` 版本、只推代码不会触发新发布。
 
 ## 首次配置
 

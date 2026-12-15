@@ -2,24 +2,45 @@ name: Release
 
 on:
   push:
-    tags:
-      - "*"
+    branches:
+      - main
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  release:
+  prepare:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      skip: ${{ steps.version.outputs.skip }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Check tag matches manifest version
-        env:
-          TAG: ${{ github.ref_name }}
+      - name: Resolve version from manifest.json
+        id: version
         run: |
-          node -e "const m=require('./manifest.json');const t=process.env.TAG.replace(/^v/,'');if(m.version!==t){console.error('manifest version '+m.version+' does not match tag '+t+'；请先提交版本号，再打 tag');process.exit(1)}"
+          VERSION=$(node -p "require('./manifest.json').version")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/$VERSION" >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "tag $VERSION 已存在，跳过发布"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "将发布 $VERSION"
+          fi
+
+  release:
+    needs: prepare
+    if: needs.prepare.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -42,12 +63,22 @@ jobs:
       - name: Smoke load bundle
         run: node scripts/smoke-load.cjs
 
-      - name: Verify BRAT release metadata
+      - name: Verify release metadata
         run: npm run brat:check
 
-      - name: Create release
+      - name: Ensure tag does not exist yet
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/$VERSION" >/dev/null 2>&1; then
+            echo "tag $VERSION 在构建期间已被创建，终止发布" >&2
+            exit 1
+          fi
+
+      - name: Create tag and release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.VERSION }}
+          name: ${{ env.VERSION }}
+          target_commitish: ${{ github.sha }}
           files: |
             main.js
             manifest.json
