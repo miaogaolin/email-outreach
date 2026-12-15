@@ -70,6 +70,8 @@ export interface Settings {
 	workbenchMode: WorkbenchMode;
 	builtinColumns: ColumnPreference[] | null;
 	builtinFilters: FilterConfig;
+	/** 工作台筛选条件区是否折叠（只收起界面，不改变筛选结果）。 */
+	builtinFiltersCollapsed: boolean;
 	builtinSort: { key: string; dir: 1 | -1 } | null;
 	/** 客户列表 / 邮件列表里用户拖过的列宽（px，按列 id）。 */
 	columnWidths: TableColumnWidths;
@@ -129,6 +131,7 @@ export const DEFAULT_SETTINGS: Settings = {
 	workbenchMode: "bases",
 	builtinColumns: null,
 	builtinFilters: { conditions: [], showExcluded: false },
+	builtinFiltersCollapsed: false,
 	builtinSort: null,
 	columnWidths: { customers: {}, emails: {} },
 

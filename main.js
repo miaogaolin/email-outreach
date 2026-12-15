@@ -5042,6 +5042,8 @@ exports.valueToString = valueToString;
 exports.isEmptyValue = isEmptyValue;
 exports.isExcluded = isExcluded;
 exports.matchCondition = matchCondition;
+exports.describeFilterCondition = describeFilterCondition;
+exports.describeFilterConfig = describeFilterConfig;
 exports.matchesFilters = matchesFilters;
 exports.applyFilters = applyFilters;
 exports.inferPropertyType = inferPropertyType;
@@ -5249,6 +5251,32 @@ function matchCondition(record, condition) {
         default:
             return true;
     }
+}
+/** 单条筛选条件的可读摘要，用于折叠状态的紧凑展示。 */
+function describeFilterCondition(condition) {
+    var _a, _b, _c, _d, _e;
+    const key = ((_a = condition.key) === null || _a === void 0 ? void 0 : _a.trim()) || "未选属性";
+    const opLabel = (_b = exports.FILTER_OP_LABELS[condition.op]) !== null && _b !== void 0 ? _b : condition.op;
+    if (condition.op === "empty" || condition.op === "not_empty") {
+        return `${key} ${opLabel}`;
+    }
+    const values = conditionValues(condition);
+    if (condition.op === "between") {
+        const low = (_d = (_c = values[0]) !== null && _c !== void 0 ? _c : condition.value) !== null && _d !== void 0 ? _d : "";
+        const high = (_e = condition.value2) !== null && _e !== void 0 ? _e : "";
+        return `${key} ${opLabel} ${low} ~ ${high}`;
+    }
+    const target = values.length > 0 ? values.join(" / ") : "（空）";
+    return `${key} ${opLabel} ${target}`;
+}
+/** 整块属性筛选的摘要；没有有效条件时返回「无属性条件」。 */
+function describeFilterConfig(config) {
+    const parts = config.conditions
+        .filter((condition) => { var _a; return (_a = condition.key) === null || _a === void 0 ? void 0 : _a.trim(); })
+        .map(describeFilterCondition);
+    if (config.showExcluded)
+        parts.push("显示已排除");
+    return parts.length > 0 ? parts.join("；") : "无属性条件";
 }
 function matchesFilters(record, config) {
     return config.conditions.every((condition) => {
@@ -16368,6 +16396,7 @@ exports.DEFAULT_SETTINGS = {
     workbenchMode: "bases",
     builtinColumns: null,
     builtinFilters: { conditions: [], showExcluded: false },
+    builtinFiltersCollapsed: false,
     builtinSort: null,
     columnWidths: { customers: {}, emails: {} },
     truncateBodyChars: 6000,
@@ -17618,7 +17647,10 @@ class WorkbenchView extends obsidian_1.ItemView {
         });
         addButton("邮件列表", () => plugin.openEmailList());
         addButton("生成示例 Base", () => plugin.openBaseStarter());
-        const filterBox = container.createDiv({ cls: "eo-filter-box" });
+        const collapsed = plugin.settings.builtinFiltersCollapsed;
+        const filterBox = container.createDiv({
+            cls: collapsed ? "eo-filter-box eo-filter-collapsed" : "eo-filter-box",
+        });
         this.renderFilters(filterBox, records);
         // 最近生成时间来自 AI 开发信息文件。一次渲染只建一次索引，
         // 并且必须用全量客户，否则 basename 唯一性判断会失真。
@@ -17901,8 +17933,28 @@ class WorkbenchView extends obsidian_1.ItemView {
         const plugin = this.plugin;
         const config = plugin.settings.builtinFilters;
         const keys = (0, filters_1.collectPropertyKeys)(records);
+        const collapsed = plugin.settings.builtinFiltersCollapsed;
         const head = box.createDiv({ cls: "eo-filter-head" });
-        head.createSpan({ text: "筛选条件" });
+        const toggle = head.createEl("button", {
+            cls: "eo-filter-toggle",
+            text: `${collapsed ? "▸" : "▾"} 筛选条件`,
+            attr: {
+                "aria-expanded": collapsed ? "false" : "true",
+                "aria-label": collapsed ? "展开筛选条件" : "折叠筛选条件",
+            },
+        });
+        toggle.addEventListener("click", () => {
+            plugin.settings.builtinFiltersCollapsed = !collapsed;
+            void plugin.saveSettings();
+            this.render();
+        });
+        if (collapsed) {
+            head.createSpan({
+                cls: "eo-filter-summary",
+                text: `${(0, filters_1.describeFilterConfig)(config)} · 最近生成：${(0, generation_1.describeGenerationFilter)(plugin.settings.generationFilter)}`,
+            });
+            return;
+        }
         const presets = head.createDiv({ cls: "eo-filter-presets" });
         const addPreset = (label, condition) => {
             presets

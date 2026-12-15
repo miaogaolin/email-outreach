@@ -245,6 +245,32 @@ export function matchCondition(
 	}
 }
 
+/** 单条筛选条件的可读摘要，用于折叠状态的紧凑展示。 */
+export function describeFilterCondition(condition: FilterCondition): string {
+	const key = condition.key?.trim() || "未选属性";
+	const opLabel = FILTER_OP_LABELS[condition.op] ?? condition.op;
+	if (condition.op === "empty" || condition.op === "not_empty") {
+		return `${key} ${opLabel}`;
+	}
+	const values = conditionValues(condition);
+	if (condition.op === "between") {
+		const low = values[0] ?? condition.value ?? "";
+		const high = condition.value2 ?? "";
+		return `${key} ${opLabel} ${low} ~ ${high}`;
+	}
+	const target = values.length > 0 ? values.join(" / ") : "（空）";
+	return `${key} ${opLabel} ${target}`;
+}
+
+/** 整块属性筛选的摘要；没有有效条件时返回「无属性条件」。 */
+export function describeFilterConfig(config: FilterConfig): string {
+	const parts = config.conditions
+		.filter((condition) => condition.key?.trim())
+		.map(describeFilterCondition);
+	if (config.showExcluded) parts.push("显示已排除");
+	return parts.length > 0 ? parts.join("；") : "无属性条件";
+}
+
 export function matchesFilters(
 	record: CustomerRecord,
 	config: FilterConfig,

@@ -3,6 +3,7 @@ import {
 	applyFilters,
 	collectPropertyKeys,
 	conditionValues,
+	describeFilterConfig,
 	distinctValues,
 	FILTER_OP_LABELS,
 	inferPropertyType,
@@ -144,7 +145,10 @@ export class WorkbenchView extends ItemView {
 		addButton("邮件列表", () => plugin.openEmailList());
 		addButton("生成示例 Base", () => plugin.openBaseStarter());
 
-		const filterBox = container.createDiv({ cls: "eo-filter-box" });
+		const collapsed = plugin.settings.builtinFiltersCollapsed;
+		const filterBox = container.createDiv({
+			cls: collapsed ? "eo-filter-box eo-filter-collapsed" : "eo-filter-box",
+		});
 		this.renderFilters(filterBox, records);
 
 		// 最近生成时间来自 AI 开发信息文件。一次渲染只建一次索引，
@@ -473,8 +477,30 @@ export class WorkbenchView extends ItemView {
 		const config = plugin.settings.builtinFilters;
 		const keys = collectPropertyKeys(records);
 
+		const collapsed = plugin.settings.builtinFiltersCollapsed;
 		const head = box.createDiv({ cls: "eo-filter-head" });
-		head.createSpan({ text: "筛选条件" });
+		const toggle = head.createEl("button", {
+			cls: "eo-filter-toggle",
+			text: `${collapsed ? "▸" : "▾"} 筛选条件`,
+			attr: {
+				"aria-expanded": collapsed ? "false" : "true",
+				"aria-label": collapsed ? "展开筛选条件" : "折叠筛选条件",
+			},
+		});
+		toggle.addEventListener("click", () => {
+			plugin.settings.builtinFiltersCollapsed = !collapsed;
+			void plugin.saveSettings();
+			this.render();
+		});
+		if (collapsed) {
+			head.createSpan({
+				cls: "eo-filter-summary",
+				text: `${describeFilterConfig(config)} · 最近生成：${describeGenerationFilter(
+					plugin.settings.generationFilter,
+				)}`,
+			});
+			return;
+		}
 		const presets = head.createDiv({ cls: "eo-filter-presets" });
 		const addPreset = (label: string, condition: FilterCondition | null): void => {
 			presets

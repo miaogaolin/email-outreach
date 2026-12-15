@@ -53,12 +53,44 @@
 	background: var(--background-secondary);
 }
 
+.eo-filter-box.eo-filter-collapsed {
+	padding: 4px 10px;
+}
+
 .eo-filter-head {
 	display: flex;
 	align-items: center;
 	gap: 10px;
 	flex-wrap: wrap;
 	font-weight: 600;
+}
+
+.eo-filter-toggle {
+	font-weight: 600;
+	font-size: 12px;
+	height: 24px;
+	padding: 0 6px;
+	min-width: 0;
+	background: transparent;
+	border: 1px solid transparent;
+	box-shadow: none;
+	color: var(--text-normal);
+	cursor: pointer;
+}
+
+.eo-filter-toggle:hover {
+	background: var(--background-modifier-hover);
+}
+
+.eo-filter-summary {
+	font-weight: 400;
+	font-size: 12px;
+	color: var(--text-muted);
+	flex: 1 1 auto;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
 }
 
 .eo-filter-presets {

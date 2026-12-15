@@ -2,6 +2,8 @@ import {
 	applyFilters,
 	collectPropertyKeys,
 	conditionValues,
+	describeFilterCondition,
+	describeFilterConfig,
 	distinctValues,
 	inferPropertyType,
 	isExcluded,
@@ -65,6 +67,35 @@ const records: CustomerRecord[] = [
 ];
 
 suite("filters");
+test("筛选摘要：多值、空值、区间与显示已排除", () => {
+	assertEqual(
+		describeFilterCondition({ key: "tags", op: "contains", values: ["五星", "开发触达"], value: "" }),
+		"tags 包含 五星 / 开发触达",
+		"多值用斜杠分隔",
+	);
+	assertEqual(
+		describeFilterCondition({ key: "进度", op: "empty", value: "" }),
+		"进度 为空",
+		"空值条件不带值",
+	);
+	assertEqual(
+		describeFilterCondition({ key: "fit", op: "between", value: "3", value2: "8" }),
+		"fit 区间 3 ~ 8",
+		"区间用波浪号",
+	);
+	assertEqual(describeFilterConfig({ conditions: [], showExcluded: false }), "无属性条件", "空配置");
+	assertEqual(
+		describeFilterConfig({
+			conditions: [
+				{ key: "", op: "eq", value: "x" },
+				{ key: "地区", op: "eq", values: ["美国", "德国"], value: "" },
+			],
+			showExcluded: true,
+		}),
+		"地区 等于 美国 / 德国；显示已排除",
+		"忽略未选属性的条件并追加已排除",
+	);
+});
 test("default exclusion hides 公海/共享", () => {
 	const rules = { tags: ["公海", "共享"], progressPrefixes: [] };
 	assert(isExcluded(records[2]!, rules), "公海应被排除");
