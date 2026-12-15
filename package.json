@@ -8,7 +8,9 @@
     "dev": "node scripts/build.mjs --dev",
     "build": "node scripts/build.mjs",
     "typecheck": "node node_modules/typescript/bin/tsc --noEmit",
-    "test": "node scripts/test.mjs"
+    "test": "node scripts/test.mjs",
+    "brat": "node scripts/build.mjs && node scripts/brat-release.mjs",
+    "brat:check": "node scripts/brat-release.mjs --check"
   },
   "keywords": [
     "obsidian",
