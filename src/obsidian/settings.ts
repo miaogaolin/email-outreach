@@ -1,6 +1,8 @@
 import type { FilterConfig } from "../core/filters";
 import type { GenerationFilter } from "../core/generation";
 import type { TableColumnWidths } from "../core/column-widths";
+import type { ChannelConfig } from "../core/channel-config";
+import { normalizeChannelConfigs } from "../core/channel-config";
 import { MAX_SIGNATURE_CHARS } from "../core/signature";
 import type { SmtpSecurity } from "../core/smtp";
 
@@ -78,6 +80,12 @@ export interface Settings {
 	maxKnowledgeFiles: number;
 	knowledgeDepth: number;
 
+	// 渠道破冰（#Contact/... 渠道按优先级生成打招呼文案）
+	/** 总开关：关 = 不生成新的破冰文案，也不改动已有区段。 */
+	channelGreetingEnabled: boolean;
+	/** 每行一个渠道：指导文件、优先级（数值越小越优先）、开关。 */
+	channelConfigs: ChannelConfig[];
+
 	// System prompts 已在代码里固定（core/prompt.ts），不再由设置控制
 
 	// SMTP 发送
@@ -133,6 +141,9 @@ export const DEFAULT_SETTINGS: Settings = {
 	maxKnowledgeChars: 60000,
 	maxKnowledgeFiles: 20,
 	knowledgeDepth: 2,
+
+	channelGreetingEnabled: false,
+	channelConfigs: [],
 
 	smtpHost: "",
 	smtpPort: 587,
@@ -219,6 +230,12 @@ function clampNumber(
 	const parsed = Number(value);
 	if (!Number.isFinite(parsed)) return fallback;
 	return Math.min(max, Math.max(min, Math.round(parsed)));
+}
+
+/** 渠道破冰配置容错：手改坏的 data.json 不能把列表变成非法值。 */
+export function normalizeChannelSettings(settings: Settings): void {
+	settings.channelGreetingEnabled = Boolean(settings.channelGreetingEnabled);
+	settings.channelConfigs = normalizeChannelConfigs(settings.channelConfigs);
 }
 
 /**

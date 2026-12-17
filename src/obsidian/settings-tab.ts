@@ -12,9 +12,11 @@ import {
 } from "../core/ai-log";
 import { getConfigProblems, getSmtpProblems, DEFAULT_EMAIL_SIGNATURE, type WorkbenchMode } from "./settings";
 import { signaturePreviewHtml } from "../core/signature";
+import { moveChannelConfig } from "../core/channel-config";
 import type { OutreachPluginApi } from "./plugin-api";
 import { confirm } from "./modals/confirm";
 import { VaultPathSuggest } from "./path-suggest";
+import { ChannelInputSuggest } from "./channel-suggest";
 import type { PathSuggestMode } from "../core/path-suggest";
 
 export interface SettingsHost extends OutreachPluginApi {
@@ -65,6 +67,7 @@ async function copyText(text: string): Promise<void> {
 export class EmailOutreachSettingTab extends PluginSettingTab {
 	private signatureSaveTimer: number | null = null;
 	private pathSuggests: VaultPathSuggest[] = [];
+	private channelSuggests: ChannelInputSuggest[] = [];
 
 	constructor(
 		app: App,
@@ -82,6 +85,28 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 	private disposePathSuggests(): void {
 		for (const suggest of this.pathSuggests) suggest.dispose();
 		this.pathSuggests = [];
+		for (const suggest of this.channelSuggests) suggest.dispose();
+		this.channelSuggests = [];
+	}
+
+	/**
+	 * 重建设置页并还原滚动位置。
+	 * 直接 `display()` 会让设置弹窗滚回顶部（添加/移动/删除渠道时最明显）。
+	 */
+	private redisplay(): void {
+		const tops: Array<[HTMLElement, number]> = [];
+		let el: HTMLElement | null = this.containerEl;
+		while (el) {
+			if (el.scrollTop > 0) tops.push([el, el.scrollTop]);
+			el = el.parentElement;
+		}
+		this.display();
+		const apply = (): void => {
+			for (const [node, top] of tops) node.scrollTop = top;
+		};
+		apply();
+		window.requestAnimationFrame(apply);
+		window.setTimeout(apply, 0);
 	}
 
 	/** 给路径输入框挂上 vault 文件/目录的模糊下拉提示。 */
@@ -504,6 +529,7 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 					}),
 			);
 
+		this.renderChannelGreetingSection(containerEl);
 		this.renderSmtpSection(containerEl);
 
 		new Setting(containerEl).setName("工具").setHeading();
@@ -547,6 +573,141 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 			);
 
 		this.renderAdvancedSection(containerEl);
+	}
+
+	/** 渠道破冰：按 `#Contact/...` 渠道配指导文件、优先级与开关。 */
+	private renderChannelGreetingSection(containerEl: HTMLElement): void {
+		const settings = this.host.settings;
+		new Setting(containerEl).setName("渠道破冰").setHeading();
+
+		new Setting(containerEl)
+			.setName("启用渠道破冰文案")
+			.setDesc(
+				"开启后按优先级选一个已开启的渠道生成破冰文案；关闭后不再生成，已有内容不改动。",
+			)
+			.addToggle((toggle) =>
+				toggle
+					.setValue(settings.channelGreetingEnabled)
+					.onChange(async (value) => {
+						settings.channelGreetingEnabled = value;
+						await this.host.saveSettings();
+					}),
+			);
+
+		settings.channelConfigs.forEach((config, index) => {
+			const row = new Setting(containerEl).setName(`渠道 ${index + 1}`);
+			row.addText((text) => {
+				text
+					.setPlaceholder("渠道")
+					.setValue(config.channel)
+					.onChange(async (value) => {
+						config.channel = value.trim();
+						await this.host.saveSettings();
+					});
+				text.inputEl.style.width = "110px";
+				this.channelSuggests.push(
+					new ChannelInputSuggest(this.app, text.inputEl, {
+						customerDir: this.host.settings.customerDir,
+						onPick: (value) => {
+							config.channel = value;
+							void this.host.saveSettings();
+						},
+					}),
+				);
+			});
+			row.addText((text) => {
+				text
+					.setPlaceholder("指导文件")
+					.setValue(config.instructionFile)
+					.onChange(async (value) => {
+						config.instructionFile = value.trim();
+						await this.host.saveSettings();
+					});
+				this.attachPathSuggest(text.inputEl, {
+					mode: "file",
+					extensions: ["md"],
+					onPick: (value) => {
+						config.instructionFile = value;
+						void this.host.saveSettings();
+					},
+				});
+				text.inputEl.style.width = "240px";
+			});
+			row.addExtraButton((button) =>
+				button
+					.setIcon("chevron-up")
+					.setTooltip("上移（越靠前越优先）")
+					.setDisabled(index === 0)
+					.onClick(async () => {
+						settings.channelConfigs = moveChannelConfig(
+							settings.channelConfigs,
+							index,
+							-1,
+						);
+						await this.host.saveSettings();
+						this.redisplay();
+					}),
+			);
+			row.addExtraButton((button) =>
+				button
+					.setIcon("chevron-down")
+					.setTooltip("下移")
+					.setDisabled(index === settings.channelConfigs.length - 1)
+					.onClick(async () => {
+						settings.channelConfigs = moveChannelConfig(
+							settings.channelConfigs,
+							index,
+							1,
+						);
+						await this.host.saveSettings();
+						this.redisplay();
+					}),
+			);
+			row.addToggle((toggle) =>
+				toggle
+					.setTooltip("启用该渠道")
+					.setValue(config.enabled)
+					.onChange(async (value) => {
+						config.enabled = value;
+						await this.host.saveSettings();
+					}),
+			);
+			row.addExtraButton((button) =>
+				button
+					.setIcon("trash")
+					.setTooltip("删除该渠道")
+					.onClick(async () => {
+						settings.channelConfigs = settings.channelConfigs.filter(
+							(_item, i) => i !== index,
+						);
+						await this.host.saveSettings();
+						this.redisplay();
+					}),
+			);
+		});
+
+		if (settings.channelConfigs.length === 0) {
+			const empty = containerEl.createEl("p", {
+				cls: "eo-muted",
+				text: "还没有配置渠道。",
+			});
+			empty.style.fontSize = "12px";
+		}
+
+		new Setting(containerEl).addButton((button) =>
+			button.setButtonText("添加渠道").onClick(async () => {
+				settings.channelConfigs = [
+					...settings.channelConfigs,
+					{
+						channel: "",
+						instructionFile: "",
+						enabled: true,
+					},
+				];
+				await this.host.saveSettings();
+				this.redisplay();
+			}),
+		);
 	}
 
 	/** 设置页「SMTP 发送」区段。 */

@@ -45,6 +45,8 @@ export interface EmailReminderInput {
 	attachments?: string[];
 	/** 联系人的 `#Contact/...` 渠道。 */
 	channels?: ContactChannel[];
+	/** 渠道破冰文案（按渠道名匹配），命中时写到对应的渠道任务上。 */
+	channelGreetings?: Array<{ channel: string; text: string }>;
 	/** 联系人除主邮箱外的其它邮箱（备用邮箱），只写进提醒备注，不单独发。 */
 	alternateEmails?: string[];
 }
@@ -192,6 +194,14 @@ export function buildEmailReminders(input: EmailReminderInput): EmailReminderSet
 	const channels = (input.channels ?? []).filter(
 		(channel) => oneLine(channel.tag) !== "",
 	);
+	const greetingFor = (label: string): string => {
+		const key = label.toLowerCase().replace(/[\s_-]+/g, "");
+		const hit = (input.channelGreetings ?? []).find(
+			(item) =>
+				item.channel.toLowerCase().replace(/[\s_-]+/g, "") === key,
+		);
+		return oneLine(hit?.text);
+	};
 	const contacts: EmailReminder[] = [];
 	for (const channel of channels) {
 		const label = channelDisplayLabel(oneLine(channel.tag));
@@ -201,6 +211,8 @@ export function buildEmailReminders(input: EmailReminderInput): EmailReminderSet
 		];
 		const content = oneLine(channel.content);
 		if (content) lines.push(`    - ${content}`);
+		const greeting = greetingFor(label);
+		if (greeting) lines.push(`    - 文案：${greeting}`);
 		const marker = contactReminderMarker(emailId);
 		lines.push(marker);
 		contacts.push({

@@ -68,9 +68,17 @@ export class KnowledgeLoader {
 	}
 
 	async load(): Promise<KnowledgeLoadResult> {
+		return this.loadFor(this.getSettings().instructionFile);
+	}
+
+	/**
+	 * 按指定路径加载一份指令文件（含它的双链文章）。
+	 * 渠道破冰用：每个开启的渠道各自一份指导文件。
+	 */
+	async loadFor(rawInstructionPath: string): Promise<KnowledgeLoadResult> {
 		const settings = this.getSettings();
 		const errors: string[] = [];
-		const rawPath = settings.instructionFile.trim();
+		const rawPath = (rawInstructionPath ?? "").trim();
 		if (!rawPath) {
 			return { bundle: null, errors: ["未设置 AI 指令文件"] };
 		}

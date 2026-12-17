@@ -45,6 +45,30 @@ export function channelDisplayLabel(tag: string): string {
 	return CHANNEL_LABELS[normalizeSuffix(suffix)] ?? suffix;
 }
 
+/** 把用户输入（`WA`、`#Contact/WA`、`WhatsApp`…）拼成标准标签。 */
+export function toContactTag(value: string): string {
+	const raw = (value ?? "").trim().replace(/^#/, "");
+	if (!raw) return "";
+	if (/^contact\//i.test(raw)) return `#${raw}`;
+	if (/^contact$/i.test(raw)) return `#${raw}`;
+	return `#Contact/${raw}`;
+}
+
+/**
+ * 渠道的稳定比较键：把 `WA` / `#Contact/wa` / `WhatsApp` 归到同一个键。
+ * 空值、`#Contact`（无后缀）返回 null。
+ */
+export function channelKey(value: string): string | null {
+	const tag = toContactTag(value);
+	if (!tag) return null;
+	const match = CONTACT_TAG_RE.exec(tag);
+	const suffix = (match?.[1] ?? "").trim();
+	if (!suffix) return null;
+	const label = CHANNEL_LABELS[normalizeSuffix(suffix)] ?? suffix;
+	const key = label.toLowerCase().replace(/[\s_-]+/g, "");
+	return key || null;
+}
+
 /** 是否为 WhatsApp 渠道（`#Contact/WA`、`#Contact/WhatsApp`）。 */
 export function isWhatsAppChannel(tag: string): boolean {
 	const match = CONTACT_TAG_RE.exec((tag ?? "").trim());

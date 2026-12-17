@@ -113,6 +113,8 @@ export interface CustomerDevStatus {
 	kind: CustomerDevStatusKind;
 	customerName: string;
 	emailCount: number;
+	/** 本次生成的渠道破冰文案条数；旧数据没有该字段。 */
+	greetingCount?: number;
 	message: string;
 	at: string;
 }
@@ -139,6 +141,8 @@ export interface EmailRunResult {
 	contactWarnings: ParseWarning[];
 	/** 本次已落盘的邮件（可能不止一封）。 */
 	emails: EmailRecord[];
+	/** 本次写入/保留的渠道破冰文案（仅执行了破冰阶段时有）。 */
+	greetings?: import("./channel-greeting").ChannelGreetingRecord[];
 	errors: string[];
 	warnings: string[];
 	rawEmail: string | null;

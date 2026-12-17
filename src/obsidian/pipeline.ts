@@ -9,16 +9,35 @@ import {
 	createEmailRecord,
 	parseCustomerAIFile,
 } from "../core/ai-file";
+import {
+	groupContactsByChannel,
+	selectContactChannel,
+	type ChannelConfig,
+} from "../core/channel-config";
+import { channelKey } from "../core/channel-labels";
+import {
+	parseChannelGreetings,
+	setChannelGreetingsInContent,
+	type ChannelGreetingRecord,
+} from "../core/channel-greeting";
 import { aiFilePath, isoNow, joinPath, normalizeDir, sanitizeFileName } from "../core/filenames";
 import { guessLanguage, languageLabel } from "../core/language";
 import {
 	EMAIL_SYSTEM_PROMPT,
+	GREETING_SYSTEM_PROMPT,
 	buildEmailUserPrompt,
+	buildGreetingUserPrompt,
 	type KnowledgeBundle,
 	type LanguageRequirement,
 	type PromptCustomer,
 } from "../core/prompt";
-import { parseJsonLoose, validateAIResult } from "../core/schema";
+import {
+	parseJsonLoose,
+	validateAIResult,
+	validateGreetingResult,
+	type GreetingDraft,
+	type GreetingValidationContext,
+} from "../core/schema";
 import {
 	planSendTime,
 	sendHistoryFrom,
@@ -56,6 +75,12 @@ export interface PipelineDeps {
 	repo: CustomerRepo;
 	client: AIClient;
 	state: StateStore;
+	channelConfigs: ChannelConfig[];
+	channelGreetingsEnabled: boolean;
+	/** channelKey → 该渠道指导文件的 KnowledgeBundle。 */
+	greetingKnowledge: Map<string, KnowledgeBundle>;
+	/** channelKey → 指导文件加载失败的原因。 */
+	greetingKnowledgeErrors: Map<string, string>;
 }
 
 export interface PipelineOptions {
@@ -71,6 +96,14 @@ interface RequestOutcome {
 	ok: boolean;
 	emails: EmailDraft[];
 	noSuitableContactReason: string | null;
+	errors: string[];
+	warnings: string[];
+}
+
+interface GreetingRequestOutcome {
+	raw: string;
+	ok: boolean;
+	greetings: GreetingDraft[];
 	errors: string[];
 	warnings: string[];
 }
@@ -275,7 +308,17 @@ export class Pipeline {
 		const emailContacts = contacts.filter(
 			(contact) => contact.emails.length > 0,
 		);
-		if (emailContacts.length === 0) {
+		const greetingEnabled =
+			this.deps.channelGreetingsEnabled &&
+			this.deps.channelConfigs.length > 0;
+		const channelGroups = greetingEnabled
+			? groupContactsByChannel(
+					contacts,
+					this.deps.channelConfigs,
+					true,
+				)
+			: [];
+		if (emailContacts.length === 0 && channelGroups.length === 0) {
 			const message =
 				contacts.length === 0
 					? "没有解析到联系人区段，未调用 AI"
@@ -368,145 +411,277 @@ export class Pipeline {
 					}
 				: null;
 
-		const emailPrompt = buildEmailUserPrompt({
-			knowledge: this.deps.knowledge,
-			feedbackRules: this.deps.feedbackRules,
-			customer: promptCustomer,
-			contacts,
-			analysis: existingAnalysis,
-			language,
-			maxEmails: MAX_EMAILS_PER_CUSTOMER,
-			attachmentCatalog,
-			focusContactId: null,
-			emailHistory: existingEmails,
-		});
-		const outcome = await this.requestValidated(
-			EMAIL_SYSTEM_PROMPT,
-			emailPrompt,
-			validationContext,
-			options.token,
-			{
-				kind: "email",
-				label: `${customer.name} · 生成开发邮件`,
-				customerName: customer.name,
-				customerPath: customer.path,
-			},
-		);
-		errors.push(...outcome.errors);
-		warnings.push(...outcome.warnings);
-		if (!outcome.ok) {
-			await this.deps.state.saveRaw(
-				batchId,
-				customer.name,
-				"email",
-				outcome.raw,
-			);
-			const message = `AI 返回未通过校验：${outcome.errors
-				.map((error) => error)
-				.join("；")}`;
-			return this.resultWith(
-				customer,
-				contacts,
-				payload.contacts.warnings,
-				[],
-				errors.length > 0 ? errors : [message],
-				warnings,
-				outcome.raw,
-				null,
-				this.failedStatus(customer, message),
-			);
-		}
-
-		if (outcome.emails.length === 0) {
-			const reason =
-				outcome.noSuitableContactReason ??
-				"AI 未找到适合发送开发邮件的联系人";
-			const status: CustomerDevStatus = {
-				kind: "no_suitable",
-				customerName: customer.name,
-				emailCount: 0,
-				message: reason,
-				at: isoNow(),
-			};
-			return this.resultWith(
-				customer,
-				contacts,
-				payload.contacts.warnings,
-				[],
-				errors,
-				[...warnings, reason],
-				outcome.raw,
-				null,
-				status,
-			);
-		}
-
-		const now = new Date();
-		const history = sendHistoryFrom(customer.fm, existingEmails);
+		// ---- 邮件阶段（流程与之前一致，只是不再中途返回，好让破冰阶段继续）----
 		const records: EmailRecord[] = [];
-		outcome.emails.forEach((draft, index) => {
-			const contact = findContact(contacts, draft.contactId);
-			if (!contact || contact.emails.length === 0) {
-				errors.push(`找不到联系人 ${draft.contactId} 的邮箱，已跳过这封邮件`);
-				return;
-			}
-			const plan = planSendTime({
-				region,
-				now,
-				history,
-				sequence: index,
-			});
-			records.push(
-				createEmailRecord({
-					contactRaw: contact.raw,
-					email: contact.emails[0]!,
-					language: draft.language,
-					languageLabel: languageLabel(draft.language),
-					summaryZh: draft.emailSummaryZh,
-					subject: draft.subject,
-					body: draft.body,
-					suggestedTime: plan.suggestedTime,
-					timezone: plan.timezone,
-					timeReason: plan.timeReason,
-					attachments: draft.attachments,
-				}),
-			);
-		});
-
-		if (records.length === 0) {
-			const message = "校验通过但没有可落盘的邮件";
-			errors.push(message);
-			await this.deps.state.saveRaw(
-				batchId,
-				customer.name,
-				"email",
-				outcome.raw,
-			);
-			return this.resultWith(
-				customer,
+		let emailPhaseError: string | null = null;
+		let noSuitableReason: string | null = null;
+		let rawEmail: string | null = null;
+		if (emailContacts.length > 0) {
+			const emailPrompt = buildEmailUserPrompt({
+				knowledge: this.deps.knowledge,
+				feedbackRules: this.deps.feedbackRules,
+				customer: promptCustomer,
 				contacts,
-				payload.contacts.warnings,
-				[],
-				errors,
-				warnings,
-				outcome.raw,
-				null,
-				this.failedStatus(customer, message),
+				analysis: existingAnalysis,
+				language,
+				maxEmails: MAX_EMAILS_PER_CUSTOMER,
+				attachmentCatalog,
+				focusContactId: null,
+				emailHistory: existingEmails,
+			});
+			const outcome = await this.requestValidated(
+				EMAIL_SYSTEM_PROMPT,
+				emailPrompt,
+				validationContext,
+				options.token,
+				{
+					kind: "email",
+					label: `${customer.name} · 生成开发邮件`,
+					customerName: customer.name,
+					customerPath: customer.path,
+				},
 			);
+			errors.push(...outcome.errors);
+			warnings.push(...outcome.warnings);
+			rawEmail = outcome.raw;
+			if (!outcome.ok) {
+				await this.deps.state.saveRaw(
+					batchId,
+					customer.name,
+					"email",
+					outcome.raw,
+				);
+				emailPhaseError = `AI 返回未通过校验：${outcome.errors
+					.map((error) => error)
+					.join("；")}`;
+				errors.push(emailPhaseError);
+			} else if (outcome.emails.length === 0) {
+				noSuitableReason =
+					outcome.noSuitableContactReason ??
+					"AI 未找到适合发送开发邮件的联系人";
+			} else {
+				const now = new Date();
+				const history = sendHistoryFrom(customer.fm, existingEmails);
+				outcome.emails.forEach((draft, index) => {
+					const contact = findContact(contacts, draft.contactId);
+					if (!contact || contact.emails.length === 0) {
+						errors.push(
+							`找不到联系人 ${draft.contactId} 的邮箱，已跳过这封邮件`,
+						);
+						return;
+					}
+					const plan = planSendTime({
+						region,
+						now,
+						history,
+						sequence: index,
+					});
+					records.push(
+						createEmailRecord({
+							contactRaw: contact.raw,
+							email: contact.emails[0]!,
+							language: draft.language,
+							languageLabel: languageLabel(draft.language),
+							summaryZh: draft.emailSummaryZh,
+							subject: draft.subject,
+							body: draft.body,
+							suggestedTime: plan.suggestedTime,
+							timezone: plan.timezone,
+							timeReason: plan.timeReason,
+							attachments: draft.attachments,
+						}),
+					);
+				});
+				if (records.length === 0) {
+					emailPhaseError = "校验通过但没有可落盘的邮件";
+					errors.push(emailPhaseError);
+					await this.deps.state.saveRaw(
+						batchId,
+						customer.name,
+						"email",
+						outcome.raw,
+					);
+				}
+			}
 		}
 
-		try {
-			const content = appendEmailsToContent(
-				existingFileContent,
+		// ---- 渠道破冰阶段（独立于邮件，按优先级选渠道 + 各自指导文件）----
+		const existingGreetings = parseChannelGreetings(
+			existingFileContent ?? "",
+		);
+		const freshGreetings = new Map<string, ChannelGreetingRecord>();
+		const greetingPhaseRan = channelGroups.length > 0;
+		if (greetingPhaseRan) {
+			for (const group of channelGroups) {
+				const first = group[0]!;
+				const label = first.chosen.label;
+				const key = channelKey(first.chosen.config.channel);
+				const bundle = key
+					? this.deps.greetingKnowledge.get(key)
+					: undefined;
+				const setupError = key
+					? this.deps.greetingKnowledgeErrors.get(key)
+					: undefined;
+				if (!bundle) {
+					errors.push(
+						`渠道 ${label} 的指导文件不可用：${
+							setupError ?? "未加载"
+						}`,
+					);
+					continue;
+				}
+				const prompt = buildGreetingUserPrompt({
+					knowledge: bundle,
+					customer: promptCustomer,
+					channelLabel: label,
+					contacts: group.map((item) => ({
+						contact: item.contact,
+						channel: {
+							tag: item.chosen.tag,
+							label: item.chosen.label,
+							content: item.chosen.content,
+						},
+					})),
+					language,
+					existingTexts: existingGreetings
+						.filter((record) =>
+							group.some(
+								(item) => item.contact.id === record.contactId,
+							),
+						)
+						.map((record) => record.text),
+				});
+				const greetingOutcome = await this.requestGreetings(
+					prompt,
+					{
+						contactIds: new Set(
+							group.map((item) => item.contact.id),
+						),
+						channelLabel: label,
+						language: language?.code ?? null,
+					},
+					options.token,
+					{
+						kind: "greeting",
+						label: `${customer.name} · ${label} 破冰文案`,
+						customerName: customer.name,
+						customerPath: customer.path,
+					},
+				);
+				errors.push(...greetingOutcome.errors);
+				warnings.push(...greetingOutcome.warnings);
+				if (!greetingOutcome.ok) {
+					await this.deps.state.saveRaw(
+						batchId,
+						customer.name,
+						`greeting-${key ?? "channel"}`,
+						greetingOutcome.raw,
+					);
+					errors.push(`渠道 ${label} 破冰文案未通过校验`);
+					continue;
+				}
+				for (const draft of greetingOutcome.greetings) {
+					const item = group.find(
+						(entry) => entry.contact.id === draft.contactId,
+					);
+					if (!item) continue;
+					const previous = existingGreetings.find(
+						(record) => record.contactId === item.contact.id,
+					);
+					const unchanged =
+						previous !== undefined &&
+						previous.text === draft.text &&
+						previous.channel === label &&
+						previous.content === item.chosen.content &&
+						previous.language === draft.language;
+					freshGreetings.set(item.contact.id, {
+						contactId: item.contact.id,
+						contact: item.contact.name || item.contact.raw,
+						channel: label,
+						content: item.chosen.content,
+						language: draft.language,
+						text: draft.text,
+						updatedAt: unchanged
+							? previous!.updatedAt
+							: isoNow(),
+					});
+				}
+			}
+		}
+
+		// 最终破冰列表：本次选中的联系人 -> 新文案；生成失败/没返回 -> 保留旧记录；
+		// 联系人没了或不再有可用（已开启）渠道 -> 旧记录被清掉。
+		const greetingRecords: ChannelGreetingRecord[] = [];
+		if (greetingPhaseRan) {
+			for (const contact of contacts) {
+				const chosen = selectContactChannel(
+					contact,
+					this.deps.channelConfigs,
+					true,
+				);
+				if (!chosen) continue;
+				const fresh = freshGreetings.get(contact.id);
+				if (fresh) {
+					greetingRecords.push(fresh);
+					continue;
+				}
+				const old = existingGreetings.find(
+					(record) => record.contactId === contact.id,
+				);
+				if (old) greetingRecords.push(old);
+			}
+		}
+
+		// ---- 一次写盘：邮件追加 + 破冰区段替换 ----
+		let nextContent: string | null = existingFileContent;
+		if (records.length > 0) {
+			nextContent = appendEmailsToContent(
+				nextContent,
 				customer.name,
 				records,
 			);
-			await adapter.write(aiPath, content);
-		} catch (error) {
-			const message = `写入 AI 文件失败：${
-				error instanceof Error ? error.message : String(error)
-			}`;
-			errors.push(message);
+		}
+		if (greetingPhaseRan) {
+			const unchanged =
+				JSON.stringify(existingGreetings) ===
+				JSON.stringify(greetingRecords);
+			if (!unchanged) {
+				if (nextContent) {
+					nextContent = setChannelGreetingsInContent(
+						nextContent,
+						greetingRecords,
+					);
+				} else if (greetingRecords.length > 0) {
+					nextContent = setChannelGreetingsInContent(
+						appendEmailsToContent(null, customer.name, []),
+						greetingRecords,
+					);
+				}
+			}
+		}
+		let writeError: string | null = null;
+		if (nextContent !== null && nextContent !== existingFileContent) {
+			try {
+				await adapter.write(aiPath, nextContent);
+			} catch (error) {
+				writeError = `写入 AI 文件失败：${
+					error instanceof Error ? error.message : String(error)
+				}`;
+				errors.push(writeError);
+			}
+		}
+
+		const greetingCount = freshGreetings.size;
+		const greetingWarningsPartial =
+			greetingCount > 0 &&
+			warnings.some(
+				(warning) =>
+					warning.includes("已跳过") ||
+					warning.includes("只保留第一"),
+			);
+
+		if (emailPhaseError || writeError) {
+			const message = emailPhaseError ?? writeError!;
 			return this.resultWith(
 				customer,
 				contacts,
@@ -514,36 +689,134 @@ export class Pipeline {
 				[],
 				errors,
 				warnings,
-				outcome.raw,
+				rawEmail,
 				null,
 				this.failedStatus(customer, message),
 			);
 		}
 
-		const partial = outcome.warnings.some(
-			(warning) =>
-				warning.includes("已跳过") || warning.includes("只采用前"),
-		);
-		const status: CustomerDevStatus = {
-			kind: "generated",
-			customerName: customer.name,
-			emailCount: records.length,
-			message: partial
-				? `已生成 ${records.length} 封（部分邮件未通过校验）`
-				: `已生成 ${records.length} 封`,
-			at: isoNow(),
-		};
-		return this.resultWith(
+		let status: CustomerDevStatus;
+		if (
+			records.length === 0 &&
+			greetingCount === 0 &&
+			noSuitableReason !== null
+		) {
+			status = {
+				kind: "no_suitable",
+				customerName: customer.name,
+				emailCount: 0,
+				message: noSuitableReason,
+				at: isoNow(),
+			};
+			warnings.push(noSuitableReason);
+		} else if (records.length === 0 && greetingCount === 0) {
+			const message =
+				emailContacts.length === 0
+					? "AI 未返回破冰文案"
+					: "没有生成任何内容";
+			warnings.push(message);
+			status = {
+				kind: "generated",
+				customerName: customer.name,
+				emailCount: 0,
+				greetingCount: 0,
+				message,
+				at: isoNow(),
+			};
+		} else {
+			const parts: string[] = [];
+			if (records.length > 0) {
+				const emailPartial = warnings.some(
+					(warning) =>
+						warning.includes("已跳过") ||
+						warning.includes("只采用前"),
+				);
+				parts.push(
+					emailPartial
+						? `已生成 ${records.length} 封（部分邮件未通过校验）`
+						: `已生成 ${records.length} 封`,
+				);
+			}
+			if (greetingCount > 0) {
+				parts.push(
+					greetingWarningsPartial
+						? `生成 ${greetingCount} 条破冰文案（部分未通过校验）`
+						: `生成 ${greetingCount} 条破冰文案`,
+				);
+			}
+			status = {
+				kind: "generated",
+				customerName: customer.name,
+				emailCount: records.length,
+				greetingCount,
+				message: parts.join("，"),
+				at: isoNow(),
+			};
+		}
+
+		const result = this.resultWith(
 			customer,
 			contacts,
 			payload.contacts.warnings,
 			records,
 			errors,
 			warnings,
-			outcome.raw,
-			aiPath,
+			rawEmail,
+			nextContent !== null && nextContent !== existingFileContent
+				? aiPath
+				: null,
 			status,
 		);
+		if (greetingPhaseRan) result.greetings = greetingRecords;
+		return result;
+	}
+
+	private async requestGreetings(
+		prompt: string,
+		context: GreetingValidationContext,
+		token: CancelToken,
+		meta: AIRequestMeta,
+	): Promise<GreetingRequestOutcome> {
+		const client = this.deps.client;
+		let raw = await client.complete(
+			GREETING_SYSTEM_PROMPT,
+			prompt,
+			token,
+			meta,
+		);
+		let validation = validateGreetingResult(parseJsonLoose(raw), context);
+		if (!validation.ok) {
+			const detail = validation.errors
+				.map((error) => `${error.field}: ${error.message}`)
+				.join("；");
+			const repairPrompt =
+				`${prompt}\n\n## 上一次输出未通过程序校验\n` +
+				`错误：${detail}\n` +
+				`上次输出（已截断）：\n${raw.slice(0, 4000)}\n\n` +
+				"请根据错误修正，仍然只输出完整 JSON。";
+			raw = await client.complete(
+				GREETING_SYSTEM_PROMPT,
+				repairPrompt,
+				token,
+				{
+					...meta,
+					kind: "greeting-repair",
+					label: meta.customerName
+						? `${meta.customerName} · 破冰文案校验失败后自动修复`
+						: "破冰文案校验失败后自动修复",
+				},
+			);
+			validation = validateGreetingResult(parseJsonLoose(raw), context);
+		}
+		return {
+			raw,
+			ok: validation.ok,
+			greetings: validation.greetings,
+			errors: validation.errors.map(
+				(error) => `${error.field}: ${error.message}`,
+			),
+			warnings: validation.warnings,
+		};
 	}
 
 	private async requestValidated(

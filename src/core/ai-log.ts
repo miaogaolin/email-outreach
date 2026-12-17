@@ -18,6 +18,8 @@ export const AI_LOG_FILE_NAME = "ai-log.jsonl";
 export type AILogKind =
 	| "email"
 	| "email-repair"
+	| "greeting"
+	| "greeting-repair"
 	| "regenerate"
 	| "rule";
 
@@ -188,6 +190,8 @@ function isKind(value: unknown): value is AILogKind {
 	return (
 		value === "email" ||
 		value === "email-repair" ||
+		value === "greeting" ||
+		value === "greeting-repair" ||
 		value === "regenerate" ||
 		value === "rule"
 	);
@@ -308,6 +312,10 @@ export function aiLogKindLabel(kind: AILogKind): string {
 			return "生成开发邮件";
 		case "email-repair":
 			return "校验失败后自动修复";
+		case "greeting":
+			return "生成渠道破冰文案";
+		case "greeting-repair":
+			return "破冰文案校验失败后自动修复";
 		case "regenerate":
 			return "重新生成邮件";
 		case "rule":

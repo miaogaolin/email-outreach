@@ -16,7 +16,7 @@ import { findWhatsAppPhoneInLine } from "../core/whatsapp-line";
  */
 
 /** 提醒里这些子项不是渠道内容，即使有数字也不加链接。 */
-const SKIP_LINE_RE = /^\s*(?:邮件|摘要|客户当地时间)[：:]/;
+const SKIP_LINE_RE = /^\s*(?:邮件|摘要|客户当地时间|文案)[：:]/;
 const LINK_CLASS = "eo-wa-link";
 const LINK_TEXT = "打开聊天";
 const TASK_ITEM_SELECTOR = "li[data-task], li.task-list-item";
@@ -57,6 +57,18 @@ function decorateWhatsAppLinks(root: HTMLElement): void {
 			linkifyFirstPhone(childLine);
 		}
 	}
+}
+
+/** 所属提醒任务块里的 `- 文案：…` 子项（非任务行返回 null）。 */
+function taskGreetingText(line: HTMLElement): string | null {
+	const task = line.closest(TASK_ITEM_SELECTOR);
+	if (!task) return null;
+	for (const child of Array.from(task.querySelectorAll("li"))) {
+		const text = ownText(child as HTMLElement).trim();
+		const match = text.match(/^文案[：:]\s*(.+)$/);
+		if (match && (match[1] ?? "").trim()) return (match[1] ?? "").trim();
+	}
+	return null;
 }
 
 /** 提醒任务行，或任务下的二级项（往上层找任务项）。 */
@@ -123,9 +135,14 @@ function linkifyFirstPhone(line: HTMLElement): void {
 	const rest = match.start > 0 ? node.splitText(match.start) : node;
 	const tail = rest.splitText(match.end - match.start);
 
+	const greeting = taskGreetingText(line);
+	const href = greeting
+		? `${match.href}?text=${encodeURIComponent(greeting)}`
+		: match.href;
+
 	const anchor = line.ownerDocument.createElement("a");
 	anchor.className = LINK_CLASS;
-	anchor.setAttribute("href", match.href);
+	anchor.setAttribute("href", href);
 	anchor.setAttribute("target", "_blank");
 	anchor.setAttribute("rel", "noopener");
 	anchor.setAttribute("aria-label", "在 WhatsApp 中打开");

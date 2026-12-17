@@ -8,6 +8,31 @@ import { summaryWarnings } from "./summary";
 import type { EmailDraft } from "./types";
 import { MAX_EMAILS_PER_CUSTOMER } from "./types";
 
+/** 渠道破冰文案草稿（由 `validateGreetingResult` 校验通过）。 */
+export interface GreetingDraft {
+	contactId: string;
+	channel: string;
+	language: string;
+	text: string;
+}
+
+export interface GreetingValidationContext {
+	contactIds: Set<string>;
+	/** 本次请求指定的渠道名（可读名称）。 */
+	channelLabel: string;
+	/** 请求时的语言代码；非空时 AI 返回的 language 必须一致。 */
+	language: string | null;
+}
+
+export interface GreetingValidationResult {
+	ok: boolean;
+	errors: ValidationIssue[];
+	warnings: string[];
+	greetings: GreetingDraft[];
+}
+
+export const GREETING_MAX_CHARS = 400;
+
 export interface ValidationContext {
 	contactIds: Set<string>;
 	contactEmails: Map<string, string[]>;
@@ -338,4 +363,97 @@ export function validateAIResult(
 		emails,
 		noSuitableContactReason,
 	};
+}
+
+function normalizeChannelText(value: string): string {
+	return value.toLowerCase().replace(/[\s_-]+/g, "");
+}
+
+/**
+ * 校验渠道破冰文案返回。
+ *
+ * - `contact_id` 必须在本组联系人里，`channel` 必须等于请求的渠道名；
+ * - `text` 非空、转成单行，超过 400 字截断并告警；
+ * - `language` 必须合法且等于请求语言（有指定时）；
+ * - 拼错的那条跳过并告警，全部无效则 ok=false，由调用方触发一次修复重试。
+ */
+export function validateGreetingResult(
+	raw: unknown,
+	ctx: GreetingValidationContext,
+): GreetingValidationResult {
+	const errors: ValidationIssue[] = [];
+	const warnings: string[] = [];
+	const greetings: GreetingDraft[] = [];
+	if (!isRecord(raw)) {
+		return {
+			ok: false,
+			errors: [{ field: "$", message: "返回内容不是 JSON 对象" }],
+			warnings,
+			greetings,
+		};
+	}
+	const list = Array.isArray(raw.greetings) ? raw.greetings : null;
+	if (!list) {
+		errors.push({ field: "greetings", message: "返回内容缺少 greetings 数组" });
+		return { ok: false, errors, warnings, greetings };
+	}
+	const expectedChannel = normalizeChannelText(ctx.channelLabel);
+	const seen = new Set<string>();
+	list.forEach((item, index) => {
+		const field = `greetings[${index}]`;
+		const entry = asRecord(item);
+		const contactId = asString(entry.contact_id) ?? asString(entry.contactId);
+		if (!contactId || !ctx.contactIds.has(contactId)) {
+			warnings.push(
+				`${field}.contact_id：${contactId ?? "（空）"} 不在本次联系人列表中，已跳过`,
+			);
+			return;
+		}
+		if (seen.has(contactId)) {
+			warnings.push(`${field}.contact_id：联系人 ${contactId} 重复返回，只保留第一条`);
+			return;
+		}
+		const channel = asString(entry.channel) ?? "";
+		if (!channel || normalizeChannelText(channel) !== expectedChannel) {
+			warnings.push(
+				`${field}.channel：渠道 ${channel || "（空）"} 与本次渠道 ${ctx.channelLabel} 不一致，已跳过`,
+			);
+			return;
+		}
+		const languageRaw = (asString(entry.language) ?? "").toLowerCase();
+		if (!languageRaw || !isPlausibleLanguageCode(languageRaw)) {
+			warnings.push(`${field}.language：语言代码不合法，已跳过`);
+			return;
+		}
+		if (ctx.language && languageRaw !== ctx.language.toLowerCase()) {
+			warnings.push(
+				`${field}.language：${languageRaw} 与要求语言 ${ctx.language} 不一致，已跳过`,
+			);
+			return;
+		}
+		if (!isKnownLanguage(languageRaw)) {
+			warnings.push(`${field}.language：${languageRaw} 不在内置语言表中`);
+		}
+		let text = asString(entry.text) ?? "";
+		if (!text) {
+			warnings.push(`${field}.text：缺少破冰文案，已跳过`);
+			return;
+		}
+		if (/[\r\n]/.test(text)) {
+			warnings.push(`${field}.text：包含换行，已合并为一行`);
+			text = text.replace(/\s*[\r\n]+\s*/g, " ").trim();
+		}
+		if (text.length > GREETING_MAX_CHARS) {
+			warnings.push(
+				`${field}.text：超过 ${GREETING_MAX_CHARS} 字，已截断`,
+			);
+			text = text.slice(0, GREETING_MAX_CHARS).trim();
+		}
+		seen.add(contactId);
+		greetings.push({ contactId, channel: ctx.channelLabel, language: languageRaw, text });
+	});
+	if (list.length > 0 && greetings.length === 0) {
+		errors.push({ field: "greetings", message: "返回的破冰文案全部未通过校验" });
+	}
+	return { ok: errors.length === 0, errors, warnings, greetings };
 }

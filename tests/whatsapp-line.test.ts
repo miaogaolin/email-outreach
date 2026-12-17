@@ -83,3 +83,75 @@ test("非 WhatsApp 渠道、摘要、正文不误加", () => {
 	const noNumber = lines(["- [ ] WhatsApp 联系 张三 · [[客户]] (@2026-12-03 22:30)"]);
 	assertEqual(whatsAppLinkInLines(noNumber, 0), null, "没有号码");
 });
+
+test("提醒任务里的破冰文案作为 ?text= 参数带上", () => {
+	const doc = lines([
+		"## 发送提醒",
+		"",
+		"- [ ] WhatsApp 联系 Ron Downing · [[Airgas Store]] (@2026-12-03 22:30)",
+		"    - 邮件：[[#邮件 001 · Ron Downing · Accepted]]",
+		"    - +19185514828",
+		"    - 文案：Hola Ron, le escribo de PPEMAX.",
+		"<!-- eo-reminder-contact: 001 -->",
+	]);
+	const link = whatsAppLinkInLines(doc, 4);
+	assertEqual(
+		link?.href,
+		`https://wa.me/19185514828?text=${encodeURIComponent("Hola Ron, le escribo de PPEMAX.")}`,
+		"号码链接带文案",
+	);
+	assertEqual(
+		link?.end,
+		"    - +19185514828".length,
+		"只在号码末尾插入链接",
+	);
+});
+
+test("没有文案时链接不变；客户笔记联系人行与文案行都不带 ?text=", () => {
+	const noGreeting = lines([
+		"- [ ] WhatsApp 联系 Ron Dowling · [[Airgas Store]] (@2026-12-03 22:30)",
+		"    - 51 957 011 912",
+		"<!-- eo-reminder-contact: 001 -->",
+	]);
+	assertEqual(
+		whatsAppLinkInLines(noGreeting, 1)?.href,
+		"https://wa.me/51957011912",
+		"没有文案就是普通链接",
+	);
+
+	const contactLine = lines([
+		"- +51991851749 #Contact/WA",
+		"    - 文案：51 957 011 912 这个号码也可用",
+	]);
+	assertEqual(
+		whatsAppLinkInLines(contactLine, 0)?.href,
+		"https://wa.me/51991851749",
+		"客户笔记联系人行不带文案",
+	);
+	assertEqual(
+		whatsAppLinkInLines(contactLine, 1),
+		null,
+		"文案行本身不插入链接",
+	);
+});
+
+test("文案在另一个任务的块里不会被误用", () => {
+	const doc = lines([
+		"- [ ] WhatsApp 联系 A · [[客户]] (@2026-12-03 22:30)",
+		"    - 文案：给 A 的文案",
+		"<!-- eo-reminder-contact: 001 -->",
+		"- [ ] WhatsApp 联系 B · [[客户]] (@2026-12-03 22:30)",
+		"    - +19185514828",
+		"<!-- eo-reminder-contact: 002 -->",
+	]);
+	assertEqual(
+		whatsAppLinkInLines(doc, 4)?.href,
+		"https://wa.me/19185514828",
+		"B 的任务没有文案，不带 ?text=",
+	);
+	assertEqual(
+		whatsAppLinkInLines(doc, 1),
+		null,
+		"文案行不识别为号码链接",
+	);
+});

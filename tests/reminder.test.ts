@@ -518,3 +518,63 @@ test("删除/重新写入时不会留下孤立标记", () => {
 		"主标记不重复",
 	);
 });
+
+test("渠道破冰文案：写到对应渠道任务的「文案」子项，不影响其他渠道", () => {
+	const set = buildEmailReminders({
+		...input(),
+		channelGreetings: [
+			{ channel: "WhatsApp", text: "Hola Ron, le escribo de PPEMAX." },
+		],
+	});
+	assertEqual(set.contacts.length, 2, "两条渠道任务");
+	const wa = set.contacts[0]!;
+	const linkedin = set.contacts[1]!;
+	assert(
+		wa.block.includes("    - +19185514828"),
+		"号码子项仍在",
+	);
+	assert(
+		wa.block.includes("    - 文案：Hola Ron, le escribo de PPEMAX."),
+		`渠道任务要有文案子项（实际：${wa.block}）`,
+	);
+	assert(
+		!linkedin.block.includes("- 文案："),
+		"没匹配到的渠道不加文案",
+	);
+	assert(
+		wa.block.indexOf("文案：") < wa.block.indexOf("eo-reminder-contact"),
+		"文案在 marker 之前",
+	);
+
+	const plain = buildEmailReminders(input());
+	assertEqual(
+		plain.contacts[0]!.block,
+		buildEmailReminders({ ...input(), channelGreetings: [] }).contacts[0]!.block,
+		"没有文案时与现状一致",
+	);
+});
+
+test("带文案的渠道任务重复验收时整块替换，不重复文案", () => {
+	const first = upsertEmailRemindersInContent(
+		emailContent(),
+		buildEmailReminders({
+			...input(),
+			channelGreetings: [{ channel: "wa", text: "旧文案" }],
+		}),
+	);
+	const second = upsertEmailRemindersInContent(
+		first,
+		buildEmailReminders({
+			...input(),
+			channelGreetings: [{ channel: "WhatsApp", text: "新文案" }],
+		}),
+	);
+	assertEqual(
+		second.match(/文案：/g)?.length ?? 0,
+		1,
+		"只保留一条文案",
+	);
+	assert(second.includes("新文案"), "换成新文案");
+	assert(!second.includes("旧文案"), "旧文案被替换");
+	assertEqual(listEmailReminderTasks(second).length, 3, "任务数量不变");
+});

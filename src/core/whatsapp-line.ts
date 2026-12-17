@@ -30,7 +30,8 @@ export function findWhatsAppPhoneInLine(
 	);
 }
 
-const SKIP_LINE_RE = /^\s*(?:[-*+]\s+)?(?:邮件|邮箱|摘要|客户当地时间)[：:]/;
+const SKIP_LINE_RE = /^\s*(?:[-*+]\s+)?(?:邮件|邮箱|摘要|客户当地时间|文案)[：:]/;
+const GREETING_LINE_RE = /^\s*(?:[-*+]\s+)?文案[：:]\s*(.+)$/;
 const TASK_RE = /^(\s*)[-*+]\s+\[[ xX]\]\s+/;
 const LIST_RE = /^(\s*)(?:[-*+]|\d+[.)])\s+/;
 const WHATSAPP_LABEL_RE = /^\s*(?:[-*+]\s+)?WhatsApp\s*[：:]/i;
@@ -75,5 +76,42 @@ export function whatsAppLinkInLines(
 
 	const match = findWhatsAppPhoneInLine(text);
 	if (!match) return null;
-	return { href: match.href, end: match.end };
+	// 只有提醒任务块里的号田才带 `?text=`：文案就在同一任务块的 `- 文案：…` 子项里。
+	const greeting = inTask ? taskGreetingText(lines, index, isTask) : null;
+	const href = greeting
+		? `${match.href}?text=${encodeURIComponent(greeting)}`
+		: match.href;
+	return { href, end: match.end };
+}
+
+/** 找到包含该行的提醒任务块（从任务行到下一个顶级内容），取其中的 `- 文案：…`。 */
+function taskGreetingText(
+	lines: string[],
+	index: number,
+	isTask: boolean,
+): string | null {
+	let start = index;
+	if (!isTask) {
+		const width = indentWidth(lines[index] ?? "");
+		start = -1;
+		for (let cursor = index - 1; cursor >= 0; cursor--) {
+			const line = lines[cursor] ?? "";
+			if (line.trim() === "") continue;
+			if (/^#{1,6}\s/.test(line)) break;
+			if (indentWidth(line) >= width) continue;
+			if (TASK_RE.test(line)) {
+				start = cursor;
+			}
+			break;
+		}
+		if (start < 0) return null;
+	}
+	for (let cursor = start + 1; cursor < lines.length; cursor++) {
+		const line = lines[cursor] ?? "";
+		if (TASK_RE.test(line) || /^#{1,6}\s/.test(line)) break;
+		if (!/^\s/.test(line) && line.trim() !== "") break;
+		const match = line.match(GREETING_LINE_RE);
+		if (match && (match[1] ?? "").trim()) return (match[1] ?? "").trim();
+	}
+	return null;
 }

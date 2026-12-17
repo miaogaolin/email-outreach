@@ -21,8 +21,16 @@ export function isDevStatusKind(value: unknown): value is CustomerDevStatusKind 
 
 export function statusLabel(status: CustomerDevStatus): string {
 	switch (status.kind) {
-		case "generated":
+		case "generated": {
+			const greetings = status.greetingCount ?? 0;
+			if (greetings > 0) {
+				const parts: string[] = [];
+				if (status.emailCount > 0) parts.push(`已生成 ${status.emailCount} 封`);
+				parts.push(`破冰文案 ${greetings} 条`);
+				return parts.join("，");
+			}
 			return `已生成 ${status.emailCount} 封`;
+		}
 		case "no_contact":
 			return "无可用联系人";
 		case "no_suitable":
@@ -52,6 +60,8 @@ export function statusNeedsAttention(status: CustomerDevStatus): boolean {
 export interface RunStatusSummary {
 	generatedCustomers: number;
 	generatedEmailCount: number;
+	/** 本次生成的渠道破冰文案条数（旧状态没有该字段）。 */
+	greetingCount: number;
 	noContact: number;
 	noSuitable: number;
 	failed: number;
@@ -62,6 +72,7 @@ export function summarizeRunStatuses(map: DevStatusMap): RunStatusSummary {
 	const summary: RunStatusSummary = {
 		generatedCustomers: 0,
 		generatedEmailCount: 0,
+		greetingCount: 0,
 		noContact: 0,
 		noSuitable: 0,
 		failed: 0,
@@ -72,6 +83,7 @@ export function summarizeRunStatuses(map: DevStatusMap): RunStatusSummary {
 			case "generated":
 				summary.generatedCustomers++;
 				summary.generatedEmailCount += status.emailCount;
+				summary.greetingCount += status.greetingCount ?? 0;
 				break;
 			case "no_contact":
 				summary.noContact++;
@@ -105,7 +117,14 @@ function parseStatus(value: unknown): CustomerDevStatus | null {
 		: 0;
 	const message = typeof record.message === "string" ? record.message : "";
 	const at = typeof record.at === "string" ? record.at : "";
-	return { kind, customerName, emailCount, message, at };
+	const rawGreetings = Number(record.greetingCount);
+	const greetingCount =
+		Number.isFinite(rawGreetings) && rawGreetings > 0
+			? Math.floor(rawGreetings)
+			: undefined;
+	return greetingCount === undefined
+		? { kind, customerName, emailCount, message, at }
+		: { kind, customerName, emailCount, greetingCount, message, at };
 }
 
 /**

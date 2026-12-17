@@ -48,6 +48,11 @@ import {
 	normalizeDir,
 } from "../core/filenames";
 import { guessLanguage, languageLabel } from "../core/language";
+import { channelKey } from "../core/channel-labels";
+import {
+	findChannelGreeting,
+	parseChannelGreetings,
+} from "../core/channel-greeting";
 import {
 	EMAIL_SYSTEM_PROMPT,
 	RULE_SYSTEM_PROMPT,
@@ -124,6 +129,7 @@ import {
 	DEFAULT_SETTINGS,
 	getConfigProblems,
 	getSmtpProblems,
+	normalizeChannelSettings,
 	normalizeSmtpSettings,
 	type Settings,
 } from "./settings";
@@ -493,6 +499,8 @@ export default class EmailOutreachPlugin
 				: DEFAULT_SETTINGS.generateCooldownHours;
 		// SMTP 字段容错：手改坏的 data.json 不能把端口/上限搞成 NaN。
 		normalizeSmtpSettings(merged);
+		// 渠道破冰配置同理：空行、重复渠道、非法优先级丢弃或夹紧。
+		normalizeChannelSettings(merged);
 		this.settings = merged;
 
 		const secret = this.secretStorage();
@@ -937,12 +945,14 @@ export default class EmailOutreachPlugin
 				return;
 			}
 
+			const greetingKnowledge = await this.loadGreetingKnowledge();
+
 			const feedbackRules = await this.readFeedbackRules();
 			// 已经用冷却弹窗确认过的批次不再弹第二个确认框。
 			if (cooldown.cooling.length === 0) {
 				const confirmed = await confirm(this.app, {
 					title: "生成开发邮件",
-					confirmText: `开始生成（最多 ${chosen.length} 个请求）`,
+					confirmText: `开始生成（${chosen.length} 家客户）`,
 					build: (container) => {
 						container.createEl("p", { text: `客户数量：${chosen.length} 家` });
 						const list = container.createEl("ul");
@@ -955,6 +965,18 @@ export default class EmailOutreachPlugin
 						list.createEl("li", {
 							text: "没有可用联系人的客户不会调用 AI，并会在列表里标记",
 						});
+						if (
+							this.settings.channelGreetingEnabled &&
+							this.settings.channelConfigs.some(
+								(config) =>
+									config.enabled &&
+									config.instructionFile.trim() !== "",
+							)
+						) {
+							list.createEl("li", {
+								text: "渠道破冰：每个联系人按优先级选一个已开启的 #Contact 渠道，用各自的指导文件生成破冰文案",
+							});
+						}
 						container.createEl("p", {
 							cls: "eo-muted",
 							text: `知识库：${knowledge.mainPath} + ${knowledge.articles.length} 篇关联文章（${knowledge.totalChars} 字）`,
@@ -986,6 +1008,10 @@ export default class EmailOutreachPlugin
 				repo: this.repo,
 				client: this.client,
 				state: this.state,
+				channelConfigs: this.settings.channelConfigs,
+				channelGreetingsEnabled: this.settings.channelGreetingEnabled,
+				greetingKnowledge: greetingKnowledge.bundles,
+				greetingKnowledgeErrors: greetingKnowledge.errors,
 			});
 
 			let outcome: RunOutcome;
@@ -1025,9 +1051,20 @@ export default class EmailOutreachPlugin
 			const summary = summarizeRunStatuses(this.lastRunStatusFile?.customers ?? {});
 			const parts: string[] = [];
 			if (summary.generatedCustomers > 0) {
-				parts.push(
-					`已生成 ${summary.generatedEmailCount} 封（${summary.generatedCustomers} 家）`,
-				);
+				if (summary.generatedEmailCount > 0) {
+					parts.push(
+						`已生成 ${summary.generatedEmailCount} 封（${summary.generatedCustomers} 家）`,
+					);
+				}
+				if (summary.greetingCount > 0) {
+					parts.push(`破冰文案 ${summary.greetingCount} 条`);
+				}
+				if (
+					summary.generatedEmailCount === 0 &&
+					summary.greetingCount === 0
+				) {
+					parts.push(`已处理 ${summary.generatedCustomers} 家`);
+				}
 			}
 			if (summary.noContact > 0) {
 				parts.push(`${summary.noContact} 家无可用联系人`);
@@ -1335,6 +1372,10 @@ export default class EmailOutreachPlugin
 
 		const contact = await this.loadContactForRow(customer, row);
 		const channels = contact?.channels ?? [];
+		const channelGreetings = await this.readChannelGreetings(
+			row.filePath,
+			contact,
+		);
 		const alternateEmails = (contact?.emails ?? []).filter(
 			(address) =>
 				address.toLowerCase() !==
@@ -1386,6 +1427,7 @@ export default class EmailOutreachPlugin
 			timezone: updated.timezone,
 			attachments: emailAttachments(updated),
 			channels,
+			channelGreetings,
 			alternateEmails,
 		});
 
@@ -1674,6 +1716,7 @@ export default class EmailOutreachPlugin
 					const contacts = customer
 						? (await this.repo.load(customer, 500)).contacts.contacts
 						: [];
+					const greetingRecords = parseChannelGreetings(content);
 
 					for (const task of tasks) {
 						const record = parsed.file.emails.find(
@@ -1712,6 +1755,14 @@ export default class EmailOutreachPlugin
 							timezone: record.timezone,
 							attachments: emailAttachments(record),
 							channels,
+							channelGreetings: greetingRecords
+								.filter(
+									(item) => contact && item.contactId === contact.id,
+								)
+								.map((item) => ({
+									channel: item.channel,
+									text: item.text,
+								})),
 						});
 						if (!reminders.email) {
 							warnings.push(
@@ -1961,6 +2012,25 @@ export default class EmailOutreachPlugin
 	}
 
 	/** 读取邮件对应当前联系人（渠道与备用邮箱都从它来）；失败时返回 null。 */
+	/** 读取该客户 AI 文件里属于这位联系人的渠道破冰文案（验收时写到提醒上）。 */
+	private async readChannelGreetings(
+		path: string,
+		contact: Contact | null,
+	): Promise<Array<{ channel: string; text: string }>> {
+		if (!contact) return [];
+		try {
+			const content = await this.adapter.read(path);
+			return parseChannelGreetings(content)
+				.filter((record) => record.contactId === contact.id)
+				.map((record) => ({
+					channel: record.channel,
+					text: record.text,
+				}));
+		} catch {
+			return [];
+		}
+	}
+
 	private async loadContactForRow(
 		customer: CustomerRecord | null,
 		row: EmailRow,
@@ -2099,6 +2169,36 @@ export default class EmailOutreachPlugin
 		} catch {
 			return "";
 		}
+	}
+
+	/**
+	 * 每个开启的渠道各自加载一份指导文件（含它的双链文章）。
+	 * 失败只记录在 errors 里，不阻断邮件生成。
+	 */
+	async loadGreetingKnowledge(): Promise<{
+		bundles: Map<string, KnowledgeBundle>;
+		errors: Map<string, string>;
+	}> {
+		const bundles = new Map<string, KnowledgeBundle>();
+		const errors = new Map<string, string>();
+		if (!this.settings.channelGreetingEnabled) return { bundles, errors };
+		for (const config of this.settings.channelConfigs) {
+			if (!config.enabled || !config.instructionFile.trim()) continue;
+			const key = channelKey(config.channel);
+			if (!key || bundles.has(key) || errors.has(key)) continue;
+			const loaded = await this.knowledgeLoader.loadFor(
+				config.instructionFile,
+			);
+			if (loaded.bundle) {
+				bundles.set(key, loaded.bundle);
+			} else {
+				errors.set(
+					key,
+					loaded.errors.join("；") || "知识库加载失败",
+				);
+			}
+		}
+		return { bundles, errors };
 	}
 
 	// ------------------------------------------------------------- diagnostics

@@ -141,3 +141,48 @@ test("parseCustomerStatusFile 读取新文件结构", () => {
 		"坏条目被跳过但仍返回 map",
 	);
 });
+
+test("渠道破冰条数：文案、汇总与解析往返", () => {
+	const greetingOnly: DevStatusMap = {
+		"e.md": {
+			kind: "generated",
+			customerName: "E",
+			emailCount: 0,
+			greetingCount: 2,
+			message: "生成 2 条破冰文案",
+			at: "2026-11-13T10:00:00+08:00",
+		},
+	};
+	assertEqual(
+		statusLabel(greetingOnly["e.md"]!),
+		"破冰文案 2 条",
+		"只有破冰文案时的展示文案",
+	);
+	const summary = summarizeRunStatuses(greetingOnly);
+	assertEqual(summary.greetingCount, 2, "汇总破冰条数");
+	assertEqual(summary.generatedEmailCount, 0, "邮件数为 0");
+
+	const mixed: DevStatusMap = {
+		"f.md": {
+			kind: "generated",
+			customerName: "F",
+			emailCount: 1,
+			greetingCount: 3,
+			message: "已生成 1 封，生成 3 条破冰文案",
+			at: "2026-11-13T10:00:00+08:00",
+		},
+	};
+	assertEqual(
+		statusLabel(mixed["f.md"]!),
+		"已生成 1 封，破冰文案 3 条",
+		"邮件 + 破冰同时存在",
+	);
+
+	const parsed = parseDevStatusMap(greetingOnly);
+	assertEqual(parsed["e.md"]?.greetingCount, 2, "greetingCount 解析保留");
+	assertEqual(
+		parseDevStatusMap(map())["a.md"]?.greetingCount,
+		undefined,
+		"旧状态没有 greetingCount",
+	);
+});
