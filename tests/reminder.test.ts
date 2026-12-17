@@ -4,6 +4,7 @@ import {
 	emailHeadingText,
 	parseCustomerAIFile,
 	removeEmailsFromContent,
+	setEmailSent,
 	setEmailStatus,
 	updateEmailInContent,
 } from "../src/core/ai-file";
@@ -13,6 +14,7 @@ import {
 	isLegacyReminderBlock,
 	listEmailReminderTasks,
 	markEmailReminderSentInContent,
+	reconcileSentEmailRemindersInContent,
 	removeEmailReminderFromContent,
 	reminderMarker,
 	reminderSentMarker,
@@ -337,6 +339,48 @@ test("sent 标记让任务保持勾选并可被取消恢复", () => {
 		listEmailReminderTasks(unchecked).every((task) => !task.done),
 		"不再标记为已处理",
 	);
+});
+
+test("已有 sent 标记但复选框被勾掉时，重新标记会补勾且保留推迟时间", () => {
+	let content = withReminders();
+	content = markEmailReminderSentInContent(content, "001");
+	// 模拟 Reminder 插件「稍后提醒」：去掉勾、改时间，隐藏标记不动。
+	const snoozed = content
+		.replace("- [x] 发送邮件给", "- [ ] 发送邮件给")
+		.replace("(@2026-11-17 22:30)", "(@2026-11-18 10:21)");
+	assert(snoozed.includes(reminderSentMarker("001")), "模拟仍保留 sent 标记");
+
+	const fixed = markEmailReminderSentInContent(snoozed, "001");
+	assert(fixed.includes("- [x] 发送邮件给"), "已发送邮件补勾");
+	assert(fixed.includes("(@2026-11-18 10:21)"), "用户推迟的时间保留");
+	assertEqual(
+		fixed.match(/<!-- eo-reminder-sent: 001 -->/g)?.length ?? 0,
+		1,
+		"sent 标记不重复",
+	);
+	assertEqual(markEmailReminderSentInContent(fixed, "001"), fixed, "幂等");
+});
+
+test("reconcile 只修正已发送邮件的提醒", () => {
+	let content = withReminders();
+	assertEqual(
+		reconcileSentEmailRemindersInContent(content),
+		content,
+		"未发送的邮件不动",
+	);
+
+	const record = parseCustomerAIFile(content).file.emails[0]!;
+	const sent = updateEmailInContent(
+		content,
+		setEmailSent(record, new Date("2026-11-17T14:30:00Z")),
+	);
+	const snoozed = sent.replace("(@2026-11-17 22:30)", "(@2026-11-18 10:21)");
+	const fixed = reconcileSentEmailRemindersInContent(snoozed);
+	assert(fixed.includes("- [x] 发送邮件给"), "已发送邮件补勾");
+	assert(fixed.includes(reminderSentMarker("001")), "补 sent 标记");
+	assert(fixed.includes("(@2026-11-18 10:21)"), "推迟时间保留");
+	assert(fixed.includes("- [ ] WhatsApp 联系"), "渠道任务不受影响");
+	assertEqual(reconcileSentEmailRemindersInContent(fixed), fixed, "幂等");
 });
 
 test("取消勾选只影响目标任务，其他提醒保留", () => {

@@ -71,6 +71,7 @@ node scripts/smoke-load.cjs
 - WhatsApp 跳转链接**不写进 Markdown**：阅读视图由 `src/obsidian/whatsapp-links.ts` 的 Markdown 后处理器生成，Live Preview / 源码模式由 `src/obsidian/whatsapp-editor.ts` 的 CodeMirror 扩展生成（`registerMarkdownPostProcessor` 在 Live Preview 不会执行）。两处都按文本模式识别电话——带 `#Contact/WA` 标签的联系人行、写着 WhatsApp 的提醒任务（旧 `WhatsApp：号码` 与新 `WhatsApp 联系 …` + 二级项号码都支持）。手动写的行同样生效；链接号码只保留数字（去掉 `+`、空格、括号），原文展示不变。识别逻辑在 `src/core/whatsapp-line.ts`，提醒时间 `(@…)` 里的数字不算号码。提醒任务块里有 `- 文案：…` 子项时，链接追加 `?text=<encodeURIComponent(文案)>`；客户笔记联系人行不带文案。
 - 渠道破冰：设置页 `channelGreetingEnabled`（总开关）+ `channelConfigs`（渠道 / 指导文件 / 列表上下位置就是优先级，越靠前越优先 / enabled）决定每位联系人选哪个 `#Contact/...` 渠道（`src/core/channel-config.ts`，Email 不参与，关闭顺延到下一条）。生成时按客户 + 渠道分组调 AI（`GREETING_SYSTEM_PROMPT` + `buildGreetingUserPrompt`，`validateGreetingResult` 校验），文案存在 AI 开发信息文件 trailing 的 `## 渠道破冰` 区段（`src/core/channel-greeting.ts`，整段重写：重跑覆盖、失效清理、AI 失败保留旧记录）。验收邮件时按「联系人 id + 渠道名」把文案写成原渠道提醒任务的 `- 文案：…` 子项；总开关关闭时不生成也不改已有内容。
 - 插件加载时自动把未勾选的旧格式提醒迁移成新格式，并用 `cleanupOrphanReminderMarkersInContent` 清理没有对应任务的孤立标记；已勾选/已带 sent 标记的提醒保持原样。勾选新格式主任务会直接经 `adapter.updateFrontmatter` 写 `最近联系时间`（`YYYY-MM-DD`），不弹确认框、不改 `跟进次数`，并写 `<!-- eo-reminder-sent: ID -->` 防重复。
+- 邮件 `sent: true` 时提醒任务必须保持勾选：加载和 AI 文件被修改时用 `reconcileSentEmailRemindersInContent` 按 `sent` 对账。Reminder 插件「稍后提醒」会把任务改回未勾选（隐藏的 sent 标记仍在），对账只补勾并补 sent 标记，保留用户推迟的时间，不动未发送的邮件；`markEmailReminderSentInContent` 在已有 sent 标记但复选框被勾掉时也要补勾。
 - 不写 `customer_path`；客户定位只用 `customer: "[[...]]"`。
 - 旧 AI 文件的分析区段仍按原格式解析；新生成不再写分析字段。
 - `email_summary_zh` 必须简体中文，30–60 字仅告警、不拦截。

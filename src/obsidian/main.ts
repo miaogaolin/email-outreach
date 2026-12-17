@@ -71,6 +71,7 @@ import {
 	isLegacyReminderBlock,
 	listEmailReminderTasks,
 	markEmailReminderSentInContent,
+	reconcileSentEmailRemindersInContent,
 	removeEmailReminderFromContent,
 	stripInsertedWhatsAppLinksInContent,
 	uncheckEmailReminderInContent,
@@ -1677,6 +1678,7 @@ export default class EmailOutreachPlugin
 	/**
 	 * 把升级前已生成、仍未勾选的旧格式提醒转换为新格式，并清掉上一版误写
 	 * 进正文的 WhatsApp 链接。已勾选或已带 sent 标记的提醒不参与格式转换；
+	 * 已发送邮件的提醒若被勾掉（如 Reminder 插件推迟）会恢复勾选；
 	 * 失败时只记录警告，不影响插件加载。
 	 */
 	private async migrateLegacyReminders(): Promise<void> {
@@ -1696,16 +1698,18 @@ export default class EmailOutreachPlugin
 				);
 				// 上一版把 WhatsApp 链接写进了正文；渲染层接管前幂等清掉。
 				const stripped = stripInsertedWhatsAppLinksInContent(cleaned);
-				const parsed = parseCustomerAIFile(stripped);
-				const tasks = listEmailReminderTasks(stripped).filter(
+				// 已发送邮件的提醒被 Reminder 插件「稍后提醒」勾掉时补回完成状态。
+				const reconciled = reconcileSentEmailRemindersInContent(stripped);
+				const parsed = parseCustomerAIFile(reconciled);
+				const tasks = listEmailReminderTasks(reconciled).filter(
 					(task) =>
 						task.kind === "email" &&
 						!task.checked &&
 						!task.done &&
 						isLegacyReminderBlock(task.block),
 				);
-				let updated = stripped;
-				let changed = stripped !== content;
+				let updated = reconciled;
+				let changed = reconciled !== content;
 				let fileMigrated = 0;
 
 				if (tasks.length > 0) {
@@ -1808,6 +1812,12 @@ export default class EmailOutreachPlugin
 			content = await this.adapter.read(path);
 		} catch {
 			return;
+		}
+		// 邮件已发送却因 Reminder 插件推迟而变成未勾选时，先恢复勾选。
+		const reconciled = reconcileSentEmailRemindersInContent(content);
+		if (reconciled !== content) {
+			await this.adapter.write(path, reconciled);
+			content = reconciled;
 		}
 		const parsed = parseCustomerAIFile(content);
 		const candidates = listEmailReminderTasks(content).filter(

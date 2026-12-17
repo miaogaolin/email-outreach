@@ -561,7 +561,12 @@ export function removeEmailReminderFromContent(
 	return renderCustomerAIFile(parsed.file);
 }
 
-/** 在已勾选的主任务标记下一行写入 sent 标记；幂等。 */
+/**
+ * 在已勾选的主任务标记下一行写入 sent 标记；幂等。
+ *
+ * 已存在 sent 标记但复选框被改回未勾选（例如 Reminder 插件的「稍后提醒」
+ * 会把任务勾掉）时，仍然要补勾，不能让「已发送」与任务状态不一致。
+ */
 export function markEmailReminderSentInContent(
 	content: string,
 	emailId: string,
@@ -571,7 +576,6 @@ export function markEmailReminderSentInContent(
 		? parsed.file.trailing.split("\n")
 		: [];
 	const doneMarker = reminderSentMarker(emailId);
-	if (lines.some((line) => line.trim() === doneMarker)) return content;
 
 	const ref = findMarkerRefs(lines).find(
 		(item) => item.kind === "email" && item.emailId === emailId,
@@ -579,13 +583,40 @@ export function markEmailReminderSentInContent(
 	if (!ref) return content;
 	const start = findTaskStart(lines, ref.index);
 	if (start < 0) return content;
+
+	let changed = false;
 	if (!CHECKED_TASK_RE.test(lines[start] ?? "")) {
 		lines[start] = (lines[start] ?? "").replace(/^- \[ \] /, "- [x] ");
+		changed = true;
 	}
+	if (!lines.some((line) => line.trim() === doneMarker)) {
+		lines.splice(ref.index + 1, 0, doneMarker);
+		changed = true;
+	}
+	if (!changed) return content;
 
-	lines.splice(ref.index + 1, 0, doneMarker);
 	parsed.file.trailing = joinTrailing(lines);
 	return renderCustomerAIFile(parsed.file);
+}
+
+/**
+ * 把已发送邮件的主任务重新勾选并补上 sent 标记。
+ *
+ * 邮件真的发出后，提醒任务就必须是完成状态。Reminder 插件的「稍后提醒」
+ * 会把勾去掉但保留隐藏标记，用户在界面上再也不会看到这个提醒本该已完成；
+ * 所以在插件加载和 AI 文件被改动时按 `sent: true` 做一次对账。
+ * 未发送的邮件提醒不受影响，用户自己推迟的时间也保留。
+ */
+export function reconcileSentEmailRemindersInContent(content: string): string {
+	const parsed = parseCustomerAIFile(content);
+	const sentIds = parsed.file.emails
+		.filter((record) => record.sent)
+		.map((record) => record.id);
+	let next = content;
+	for (const emailId of sentIds) {
+		next = markEmailReminderSentInContent(next, emailId);
+	}
+	return next;
 }
 
 /**

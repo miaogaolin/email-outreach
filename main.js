@@ -1353,6 +1353,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
     /**
      * 把升级前已生成、仍未勾选的旧格式提醒转换为新格式，并清掉上一版误写
      * 进正文的 WhatsApp 链接。已勾选或已带 sent 标记的提醒不参与格式转换；
+     * 已发送邮件的提醒若被勾掉（如 Reminder 插件推迟）会恢复勾选；
      * 失败时只记录警告，不影响插件加载。
      */
     async migrateLegacyReminders() {
@@ -1371,13 +1372,15 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
                 const cleaned = (0, ai_file_1.removeLegacyMailMetaInContent)((0, reminder_1.cleanupOrphanReminderMarkersInContent)(content));
                 // 上一版把 WhatsApp 链接写进了正文；渲染层接管前幂等清掉。
                 const stripped = (0, reminder_1.stripInsertedWhatsAppLinksInContent)(cleaned);
-                const parsed = (0, ai_file_1.parseCustomerAIFile)(stripped);
-                const tasks = (0, reminder_1.listEmailReminderTasks)(stripped).filter((task) => task.kind === "email" &&
+                // 已发送邮件的提醒被 Reminder 插件「稍后提醒」勾掉时补回完成状态。
+                const reconciled = (0, reminder_1.reconcileSentEmailRemindersInContent)(stripped);
+                const parsed = (0, ai_file_1.parseCustomerAIFile)(reconciled);
+                const tasks = (0, reminder_1.listEmailReminderTasks)(reconciled).filter((task) => task.kind === "email" &&
                     !task.checked &&
                     !task.done &&
                     (0, reminder_1.isLegacyReminderBlock)(task.block));
-                let updated = stripped;
-                let changed = stripped !== content;
+                let updated = reconciled;
+                let changed = reconciled !== content;
                 let fileMigrated = 0;
                 if (tasks.length > 0) {
                     const link = parsed.file.customerLink;
@@ -1458,6 +1461,12 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         }
         catch (_a) {
             return;
+        }
+        // 邮件已发送却因 Reminder 插件推迟而变成未勾选时，先恢复勾选。
+        const reconciled = (0, reminder_1.reconcileSentEmailRemindersInContent)(content);
+        if (reconciled !== content) {
+            await this.adapter.write(path, reconciled);
+            content = reconciled;
         }
         const parsed = (0, ai_file_1.parseCustomerAIFile)(content);
         const candidates = (0, reminder_1.listEmailReminderTasks)(content).filter((task) => task.kind === "email" &&
@@ -7987,6 +7996,7 @@ exports.isLegacyReminderBlock = isLegacyReminderBlock;
 exports.upsertEmailRemindersInContent = upsertEmailRemindersInContent;
 exports.removeEmailReminderFromContent = removeEmailReminderFromContent;
 exports.markEmailReminderSentInContent = markEmailReminderSentInContent;
+exports.reconcileSentEmailRemindersInContent = reconcileSentEmailRemindersInContent;
 exports.uncheckEmailReminderInContent = uncheckEmailReminderInContent;
 const ai_file_1 = require("src/core/ai-file.ts");
 const channel_labels_1 = require("src/core/channel-labels.ts");
@@ -8455,7 +8465,12 @@ function removeEmailReminderFromContent(content, emailId) {
     parsed.file.trailing = joinTrailing(next);
     return (0, ai_file_1.renderCustomerAIFile)(parsed.file);
 }
-/** 在已勾选的主任务标记下一行写入 sent 标记；幂等。 */
+/**
+ * 在已勾选的主任务标记下一行写入 sent 标记；幂等。
+ *
+ * 已存在 sent 标记但复选框被改回未勾选（例如 Reminder 插件的「稍后提醒」
+ * 会把任务勾掉）时，仍然要补勾，不能让「已发送」与任务状态不一致。
+ */
 function markEmailReminderSentInContent(content, emailId) {
     var _a, _b;
     const parsed = (0, ai_file_1.parseCustomerAIFile)(content);
@@ -8463,20 +8478,44 @@ function markEmailReminderSentInContent(content, emailId) {
         ? parsed.file.trailing.split("\n")
         : [];
     const doneMarker = reminderSentMarker(emailId);
-    if (lines.some((line) => line.trim() === doneMarker))
-        return content;
     const ref = findMarkerRefs(lines).find((item) => item.kind === "email" && item.emailId === emailId);
     if (!ref)
         return content;
     const start = findTaskStart(lines, ref.index);
     if (start < 0)
         return content;
+    let changed = false;
     if (!CHECKED_TASK_RE.test((_a = lines[start]) !== null && _a !== void 0 ? _a : "")) {
         lines[start] = ((_b = lines[start]) !== null && _b !== void 0 ? _b : "").replace(/^- \[ \] /, "- [x] ");
+        changed = true;
     }
-    lines.splice(ref.index + 1, 0, doneMarker);
+    if (!lines.some((line) => line.trim() === doneMarker)) {
+        lines.splice(ref.index + 1, 0, doneMarker);
+        changed = true;
+    }
+    if (!changed)
+        return content;
     parsed.file.trailing = joinTrailing(lines);
     return (0, ai_file_1.renderCustomerAIFile)(parsed.file);
+}
+/**
+ * 把已发送邮件的主任务重新勾选并补上 sent 标记。
+ *
+ * 邮件真的发出后，提醒任务就必须是完成状态。Reminder 插件的「稍后提醒」
+ * 会把勾去掉但保留隐藏标记，用户在界面上再也不会看到这个提醒本该已完成；
+ * 所以在插件加载和 AI 文件被改动时按 `sent: true` 做一次对账。
+ * 未发送的邮件提醒不受影响，用户自己推迟的时间也保留。
+ */
+function reconcileSentEmailRemindersInContent(content) {
+    const parsed = (0, ai_file_1.parseCustomerAIFile)(content);
+    const sentIds = parsed.file.emails
+        .filter((record) => record.sent)
+        .map((record) => record.id);
+    let next = content;
+    for (const emailId of sentIds) {
+        next = markEmailReminderSentInContent(next, emailId);
+    }
+    return next;
 }
 /**
  * 把指定主任务恢复为未勾选，并移除 sent 标记。
