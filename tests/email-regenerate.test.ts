@@ -1,7 +1,6 @@
 import { currentEmailVersion, parseCustomerAIFile } from "../src/core/ai-file";
 import {
 	EMAIL_SYSTEM_PROMPT,
-	RULE_SYSTEM_PROMPT,
 	buildEmailRevisionPrompt,
 	buildEmailUserPrompt,
 	emailEditIntent,
@@ -172,9 +171,6 @@ test("内置系统提示词只保留代码强绑定契约", () => {
 		!EMAIL_SYSTEM_PROMPT.includes("称呼规则"),
 		"称呼规则只留在用户提示词，不重复",
 	);
-	for (const field of ["rule_title", "rule_text", "scope"]) {
-		assert(RULE_SYSTEM_PROMPT.includes(field), `规则提示词包含 ${field}`);
-	}
 });
 
 test("重新生成时提示词聚焦原联系人", () => {
@@ -187,7 +183,6 @@ test("重新生成时提示词聚焦原联系人", () => {
 			truncated: false,
 			totalChars: 4,
 		},
-		feedbackRules: "",
 		customer: {
 			name: "Airgas Store",
 			path: "Airgas Store.md",
@@ -229,7 +224,6 @@ test("普通生成时要求为每位带邮箱的联系人各生成一封并含�
 			truncated: false,
 			totalChars: 4,
 		},
-		feedbackRules: "",
 		customer: {
 			name: "Airgas Store",
 			path: "Airgas Store.md",

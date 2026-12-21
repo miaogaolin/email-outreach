@@ -59,10 +59,9 @@ export interface EmailDetailHost {
 	acceptEmail(
 		row: EmailRow,
 		draft?: EmailDraftValues,
-		options?: { skipConfirm?: boolean },
+		options?: { skipConfirm?: boolean; silent?: boolean },
 	): Promise<boolean>;
 	rejectEmail(row: EmailRow): Promise<void>;
-	saveRuleFromEmail(row: EmailRow, comment: string): Promise<void>;
 	openFile(path: string): void;
 	refreshEmails(): Promise<void>;
 }
@@ -677,12 +676,6 @@ export class EmailDetailModal extends Modal {
 			record.status === "Rejected" || record.sent,
 		);
 
-		addButton("保存为长期规则", async () => {
-			const comment = this.commentInput?.value.trim() ?? "";
-			await this.host.saveRuleFromEmail(this.row, comment);
-			await this.afterAction();
-		});
-
 		if (record.status === "Accepted") {
 			addButton(
 				record.sent ? "已发送" : "立即发送",
@@ -908,7 +901,7 @@ export class EmailDetailModal extends Modal {
 				}
 				el.createEl("p", {
 					cls: "eo-muted",
-					text: "发送成功后会把邮件标记为已发送，并更新客户「最近联系时间」。",
+					text: "发送成功后会把邮件标记为已发送，更新客户「最近联系时间」，未开发的进度会提升为「2.初步开发」。",
 				});
 			},
 		});

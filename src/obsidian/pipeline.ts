@@ -70,7 +70,6 @@ const EMAIL_MAX_CHARS = 8000;
 export interface PipelineDeps {
 	settings: Settings;
 	knowledge: KnowledgeBundle;
-	feedbackRules: string;
 	adapter: VaultAdapter;
 	repo: CustomerRepo;
 	client: AIClient;
@@ -419,7 +418,6 @@ export class Pipeline {
 		if (emailContacts.length > 0) {
 			const emailPrompt = buildEmailUserPrompt({
 				knowledge: this.deps.knowledge,
-				feedbackRules: this.deps.feedbackRules,
 				customer: promptCustomer,
 				contacts,
 				analysis: existingAnalysis,

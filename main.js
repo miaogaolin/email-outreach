@@ -24,6 +24,7 @@ const contact_parser_1 = require("src/core/contact-parser.ts");
 const contact_log_1 = require("src/core/contact-log.ts");
 const filters_1 = require("src/core/filters.ts");
 const generation_1 = require("src/core/generation.ts");
+const email_list_1 = require("src/core/email-list.ts");
 const filenames_1 = require("src/core/filenames.ts");
 const language_1 = require("src/core/language.ts");
 const channel_labels_1 = require("src/core/channel-labels.ts");
@@ -59,18 +60,11 @@ const confirm_1 = require("src/obsidian/modals/confirm.ts");
 const contacts_1 = require("src/obsidian/modals/contacts.ts");
 const email_detail_1 = require("src/obsidian/modals/email-detail.ts");
 const language_2 = require("src/obsidian/modals/language.ts");
-const rule_1 = require("src/obsidian/modals/rule.ts");
 const self_check_1 = require("src/obsidian/modals/self-check.ts");
 const WORKBENCH_VIEW_TYPE = "email-outreach-workbench";
 const EMAIL_LIST_VIEW_TYPE = "email-outreach-emails";
 const SECRET_KEY = "email-outreach-api-key";
 const SMTP_SECRET_KEY = "email-outreach-smtp-password";
-const FEEDBACK_HEADER = [
-    "# 开发邮件经验规则",
-    "",
-    "> 由 Email Outreach 插件维护。每条规则都经过人工确认，生成邮件时会自动参考。",
-    "",
-].join("\n");
 class EmailOutreachPlugin extends obsidian_1.Plugin {
     constructor() {
         super(...arguments);
@@ -132,6 +126,11 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             id: "send-due-emails",
             name: "发送到期的开发邮件",
             callback: () => void this.sendDueEmails(),
+        });
+        this.addCommand({
+            id: "sync-sent-progress",
+            name: "同步已发送客户的进度为初步开发",
+            callback: () => void this.syncSentCustomersProgress(),
         });
         this.addCommand({
             id: "test-smtp",
@@ -756,7 +755,6 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
                 return;
             }
             const greetingKnowledge = await this.loadGreetingKnowledge();
-            const feedbackRules = await this.readFeedbackRules();
             // 已经用冷却弹窗确认过的批次不再弹第二个确认框。
             if (cooldown.cooling.length === 0) {
                 const confirmed = await (0, confirm_1.confirm)(this.app, {
@@ -785,12 +783,6 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
                             cls: "eo-muted",
                             text: `知识库：${knowledge.mainPath} + ${knowledge.articles.length} 篇关联文章（${knowledge.totalChars} 字）`,
                         });
-                        if (feedbackRules.trim()) {
-                            container.createEl("p", {
-                                cls: "eo-muted",
-                                text: "本次会参考已确认的 Feedback 规则。",
-                            });
-                        }
                     },
                 });
                 if (!confirmed)
@@ -806,7 +798,6 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             const pipeline = new pipeline_1.Pipeline({
                 settings: this.settings,
                 knowledge,
-                feedbackRules,
                 adapter: this.adapter,
                 repo: this.repo,
                 client: this.client,
@@ -1001,7 +992,6 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             : null;
         const basePrompt = (0, prompt_1.buildEmailUserPrompt)({
             knowledge: loaded.bundle,
-            feedbackRules: await this.readFeedbackRules(),
             customer: promptCustomer,
             contacts,
             analysis: (0, ai_file_1.analysisRecordToResult)(parsed.file.analysis),
@@ -1144,70 +1134,71 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         const attachmentsChanged = Boolean(draft &&
             draft.attachments.trim() !==
                 ((_h = diskRecord.extraMeta["attachments"]) !== null && _h !== void 0 ? _h : ""));
-        const confirmed = await (0, confirm_1.confirm)(this.app, {
-            title: "验收通过",
-            confirmText: "确认验收",
-            build: (container) => {
-                var _a;
-                container.createEl("p", {
-                    text: "验收通过代表邮件内容审核通过，不代表已经发送。",
-                });
-                if (draft && contentChanged) {
+        const confirmed = (options === null || options === void 0 ? void 0 : options.skipConfirm) ||
+            (await (0, confirm_1.confirm)(this.app, {
+                title: "验收通过",
+                confirmText: "确认验收",
+                build: (container) => {
+                    var _a;
                     container.createEl("p", {
-                        text: `Subject / Body 有未保存的修改，会先保存为 v${diskRecord.versions.length + 1} 再验收。`,
+                        text: "验收通过代表邮件内容审核通过，不代表已经发送。",
                     });
-                }
-                if (draft && attachmentsChanged) {
-                    container.createEl("p", {
-                        text: "附件修改会一起保存。",
-                    });
-                }
-                if (draft && timeEdited) {
-                    const beijing = (0, send_time_1.formatBeijingTime)(draft.suggestedTime.trim(), (_a = draft.timezone) !== null && _a !== void 0 ? _a : diskRecord.timezone);
-                    container.createEl("p", {
-                        text: `发送时间会改为客户当地时间 ${draft.suggestedTime.trim()}${beijing ? `（北京时间 ${beijing}）` : ""}。`,
-                    });
-                }
-                if (reminders.email) {
-                    container.createEl("p", {
-                        text: `会在 AI 开发信息文件生成发送提醒（北京时间 ${reminders.email.time}）。`,
-                    });
-                    if (reminders.contacts.length > 0) {
+                    if (draft && contentChanged) {
                         container.createEl("p", {
-                            cls: "eo-muted",
-                            text: `联系人带 ${reminders.contacts.length} 个其它渠道，会按渠道各生成一条提醒。`,
+                            text: `Subject / Body 有未保存的修改，会先保存为 v${diskRecord.versions.length + 1} 再验收。`,
                         });
                     }
-                    container.createEl("p", {
-                        cls: "eo-muted",
-                        text: "发送后勾选发送提醒主任务，会直接把客户最近联系时间更新为当天，不改跟进次数。",
-                    });
-                }
-                else {
-                    container.createEl("p", {
-                        cls: "eo-muted",
-                        text: "这封邮件没有可用的建议发送时间，本次不会生成发送提醒。",
-                    });
-                }
-                if (willWriteLink && customer) {
-                    container.createEl("p", {
-                        text: `会把客户属性「${propertyName}」写为 ${(0, wikilinks_1.toWikilink)(linkPath)}。`,
-                    });
-                }
-                if (existingLink) {
-                    container.createEl("p", {
-                        cls: "eo-warning-box",
-                        text: `客户属性「${propertyName}」已有其他值，不会覆盖：${existingLink}`,
-                    });
-                }
-                if (customer && !this.settings.writeCustomerLink) {
-                    container.createEl("p", {
-                        cls: "eo-muted",
-                        text: "设置里关闭了「验收时写入客户双链」，本次不改客户文件。",
-                    });
-                }
-            },
-        });
+                    if (draft && attachmentsChanged) {
+                        container.createEl("p", {
+                            text: "附件修改会一起保存。",
+                        });
+                    }
+                    if (draft && timeEdited) {
+                        const beijing = (0, send_time_1.formatBeijingTime)(draft.suggestedTime.trim(), (_a = draft.timezone) !== null && _a !== void 0 ? _a : diskRecord.timezone);
+                        container.createEl("p", {
+                            text: `发送时间会改为客户当地时间 ${draft.suggestedTime.trim()}${beijing ? `（北京时间 ${beijing}）` : ""}。`,
+                        });
+                    }
+                    if (reminders.email) {
+                        container.createEl("p", {
+                            text: `会在 AI 开发信息文件生成发送提醒（北京时间 ${reminders.email.time}）。`,
+                        });
+                        if (reminders.contacts.length > 0) {
+                            container.createEl("p", {
+                                cls: "eo-muted",
+                                text: `联系人带 ${reminders.contacts.length} 个其它渠道，会按渠道各生成一条提醒。`,
+                            });
+                        }
+                        container.createEl("p", {
+                            cls: "eo-muted",
+                            text: "发送后勾选发送提醒主任务，会直接把客户最近联系时间更新为当天，进度从待筛选/待开发提升为「2.初步开发」，不改跟进次数。",
+                        });
+                    }
+                    else {
+                        container.createEl("p", {
+                            cls: "eo-muted",
+                            text: "这封邮件没有可用的建议发送时间，本次不会生成发送提醒。",
+                        });
+                    }
+                    if (willWriteLink && customer) {
+                        container.createEl("p", {
+                            text: `会把客户属性「${propertyName}」写为 ${(0, wikilinks_1.toWikilink)(linkPath)}。`,
+                        });
+                    }
+                    if (existingLink) {
+                        container.createEl("p", {
+                            cls: "eo-warning-box",
+                            text: `客户属性「${propertyName}」已有其他值，不会覆盖：${existingLink}`,
+                        });
+                    }
+                    if (customer && !this.settings.writeCustomerLink) {
+                        container.createEl("p", {
+                            cls: "eo-muted",
+                            text: "设置里关闭了「验收时写入客户双链」，本次不改客户文件。",
+                        });
+                    }
+                },
+            }));
         if (!confirmed)
             return false;
         const hasReminder = Boolean(reminders.email || reminders.contacts.length);
@@ -1251,7 +1242,9 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
                 messages.push(`及 ${reminders.contacts.length} 条渠道提醒`);
             }
         }
-        new obsidian_1.Notice(messages.join("；"), reminderError ? 9000 : undefined);
+        if (!(options === null || options === void 0 ? void 0 : options.silent)) {
+            new obsidian_1.Notice(messages.join("；"), reminderError ? 9000 : undefined);
+        }
         this.repo.invalidate();
         this.refreshWorkbenchViews();
         await this.refreshEmailList();
@@ -1349,6 +1342,120 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
     }
     getSendFailure(key) {
         return this.mailSender.failureMessage(key);
+    }
+    /**
+     * 一次性修复命令：旧版本发信成功 / 勾选提醒时没有同步进度，
+     * 把已经有已发送邮件的客户从待筛选/待开发提升到「2.初步开发」。
+     * 只改进度，不动最近联系时间和跟进次数；已到初步开发或更后的跳过。
+     */
+    async syncSentCustomersProgress() {
+        if (!this.settings.outputDir.trim()) {
+            new obsidian_1.Notice("请先在设置里填写输出目录");
+            return;
+        }
+        const files = this.adapter
+            .listMarkdown(this.settings.outputDir)
+            .filter((file) => file.basename.includes(filenames_1.AI_FILE_SUFFIX));
+        const seen = new Set();
+        const candidates = [];
+        const missing = [];
+        for (const file of files) {
+            let parsed;
+            try {
+                const content = await this.adapter.read(file.path);
+                parsed = (0, ai_file_1.parseCustomerAIFile)(content).file;
+            }
+            catch (error) {
+                console.error("[email-outreach] 读取 AI 开发信息文件失败", file.path, error);
+                continue;
+            }
+            if (!parsed.emails.some((item) => item.sent))
+                continue;
+            const customer = await this.resolveCustomer(file.path, parsed.customerLink);
+            if (!customer) {
+                missing.push(file.basename);
+                continue;
+            }
+            if (seen.has(customer.path))
+                continue;
+            seen.add(customer.path);
+            const frontmatter = this.adapter.getFrontmatter(customer.path);
+            if (!frontmatter)
+                continue;
+            const current = frontmatter[contact_log_1.CONTACT_LOG_PROGRESS_KEY];
+            if (!(0, contact_log_1.advanceProgressValue)(current).changed)
+                continue;
+            candidates.push({
+                path: customer.path,
+                name: customer.name,
+                from: (0, contact_log_1.formatProgressValue)(current),
+            });
+        }
+        if (candidates.length === 0) {
+            const extra = missing.length > 0
+                ? `；另有 ${missing.length} 个 AI 文件找不到对应客户`
+                : "";
+            new obsidian_1.Notice(`没有需要同步进度的已发送客户${extra}`);
+            return;
+        }
+        const confirmed = await (0, confirm_1.confirm)(this.app, {
+            title: "同步已发送客户的进度",
+            confirmText: `更新 ${candidates.length} 家客户`,
+            build: (container) => {
+                container.createEl("p", {
+                    text: `以下 ${candidates.length} 家客户已有发送成功的邮件，进度仍是未开发阶段；确认后改为「${contact_log_1.CONTACT_LOG_PROGRESS_TARGET}」，不改最近联系时间和跟进次数。`,
+                });
+                const list = container.createEl("ul");
+                for (const item of candidates.slice(0, 15)) {
+                    list.createEl("li", {
+                        text: `${item.name}：${item.from} → ${contact_log_1.CONTACT_LOG_PROGRESS_TARGET}`,
+                    });
+                }
+                if (candidates.length > 15) {
+                    container.createEl("p", {
+                        cls: "eo-muted",
+                        text: `…等共 ${candidates.length} 家客户`,
+                    });
+                }
+                if (missing.length > 0) {
+                    container.createEl("p", {
+                        cls: "eo-warning-box",
+                        text: `${missing.length} 个 AI 文件找不到对应客户，会跳过：${missing.slice(0, 5).join("、")}${missing.length > 5 ? "…" : ""}`,
+                    });
+                }
+            },
+        });
+        if (!confirmed)
+            return;
+        let updated = 0;
+        const failures = [];
+        for (const item of candidates) {
+            try {
+                await this.adapter.updateFrontmatter(item.path, (frontmatter) => {
+                    const advanced = (0, contact_log_1.advanceProgressValue)(frontmatter[contact_log_1.CONTACT_LOG_PROGRESS_KEY]);
+                    if (advanced.changed) {
+                        frontmatter[contact_log_1.CONTACT_LOG_PROGRESS_KEY] =
+                            advanced.value;
+                    }
+                });
+                updated++;
+            }
+            catch (error) {
+                console.error("[email-outreach] 同步客户进度失败", item.path, error);
+                failures.push(`${item.name}：${error instanceof Error ? error.message : String(error)}`);
+            }
+        }
+        this.repo.invalidate();
+        this.refreshWorkbenchViews();
+        await this.refreshEmailList();
+        const parts = [`已把 ${updated} 家客户进度更新为「${contact_log_1.CONTACT_LOG_PROGRESS_TARGET}」`];
+        if (failures.length > 0) {
+            parts.push(`${failures.length} 家失败：${failures.slice(0, 3).join("；")}`);
+        }
+        if (missing.length > 0) {
+            parts.push(`${missing.length} 个 AI 文件找不到对应客户`);
+        }
+        new obsidian_1.Notice(parts.join("；"), failures.length > 0 ? 9000 : undefined);
     }
     /**
      * 把升级前已生成、仍未勾选的旧格式提醒转换为新格式，并清掉上一版误写
@@ -1451,7 +1558,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             new obsidian_1.Notice(`已转换 ${migrated} 条旧格式发送提醒`);
         }
     }
-    /** 文件里的主任务被勾选后，直接把客户最近联系时间更新为当天。 */
+    /** 文件里的主任务被勾选后，把客户最近联系时间更新为当天，并把未开发的进度提升到初步开发。 */
     async checkCheckedReminders(path) {
         if (!this.settings.outputDir.trim())
             return;
@@ -1510,7 +1617,8 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             await this.restoreReminderUnchecked(path, record.id);
             return;
         }
-        const lastContact = (0, contact_log_1.formatContactLogDate)(new Date());
+        const now = new Date();
+        const lastContact = (0, contact_log_1.formatContactLogDate)(now);
         // 先写 sent 标记，避免同一任务在保存期间重复触发。
         try {
             const latest = await this.adapter.read(path);
@@ -1533,7 +1641,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         }
         try {
             await this.adapter.updateFrontmatter(customer.path, (frontmatter) => {
-                frontmatter[contact_log_1.CONTACT_LOG_LAST_CONTACT_KEY] = lastContact;
+                (0, contact_log_1.applyContactLogToFrontmatter)(frontmatter, now);
             });
         }
         catch (error) {
@@ -1564,6 +1672,51 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         await this.emailStore.saveRecord(row.filePath, updated, this.reminderRemoval(row.record.id));
         new obsidian_1.Notice("已拒绝这封邮件");
         await this.refreshEmailList();
+    }
+    /**
+     * 批量验收通过：逐封走完整验收流程（写状态、生成提醒、写客户双链），
+     * 已验收 / 已发送的自动跳过；最后统一汇总提示并刷新列表与工作台。
+     */
+    async acceptEmails(rows) {
+        var _a;
+        if (this.isRunning()) {
+            new obsidian_1.Notice("生成任务正在运行，完成后再验收邮件。");
+            return;
+        }
+        const candidates = (0, email_list_1.batchAcceptCandidates)(rows);
+        if (candidates.length === 0) {
+            new obsidian_1.Notice("选中的邮件里没有可验收的（已验收或已发送的会跳过）");
+            return;
+        }
+        let accepted = 0;
+        const failures = [];
+        for (const row of candidates) {
+            try {
+                const ok = await this.acceptEmail(row, undefined, {
+                    skipConfirm: true,
+                    silent: true,
+                });
+                if (ok)
+                    accepted++;
+                else {
+                    failures.push(`${row.customerName} · 邮件 ${row.record.id}：未能验收`);
+                }
+            }
+            catch (error) {
+                failures.push(`${row.customerName} · 邮件 ${row.record.id}：${error instanceof Error ? error.message : String(error)}`);
+            }
+        }
+        const skipped = rows.length - candidates.length;
+        const parts = [`已验收 ${accepted} 封邮件`];
+        if (skipped > 0)
+            parts.push(`跳过 ${skipped} 封已验收/已发送的`);
+        if (failures.length > 0) {
+            parts.push(`${failures.length} 封失败：${failures[0]}`);
+        }
+        new obsidian_1.Notice(parts.join("；"), failures.length > 0 ? 9000 : undefined);
+        this.refreshWorkbenchViews();
+        await this.refreshEmailList();
+        (_a = this.sendScheduler) === null || _a === void 0 ? void 0 : _a.trigger();
     }
     /**
      * 批量永久删除开发邮件：按文件分组，一次写盘删掉邮件块并清理提醒。
@@ -1684,56 +1837,6 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             }
         };
     }
-    async saveRuleFromEmail(row, comment) {
-        const loaded = await this.knowledgeLoader.load();
-        if (!loaded.bundle) {
-            new obsidian_1.Notice("知识库加载失败，无法整理规则");
-            return;
-        }
-        const raw = await this.client.complete(prompt_1.RULE_SYSTEM_PROMPT, (0, prompt_1.buildRuleUserPrompt)({
-            knowledge: loaded.bundle,
-            email: row.record,
-            userComments: comment,
-        }), undefined, {
-            kind: "rule",
-            label: `${row.customerName} · 提炼经验规则`,
-            customerName: row.customerName,
-        });
-        const draft = (0, prompt_1.parseRuleDraft)((0, schema_1.parseJsonLoose)(raw));
-        if (!draft) {
-            new obsidian_1.Notice("AI 没有返回可用的规则，请重试");
-            return;
-        }
-        new rule_1.RuleModal(this.app, draft, `${row.customerName} · 邮件 ${row.record.id}`, (final) => {
-            void this.appendFeedbackRule(final, row);
-        }).open();
-    }
-    async appendFeedbackRule(draft, row) {
-        const path = (0, filenames_1.feedbackFilePath)(this.settings.outputDir, this.settings.feedbackFile);
-        let content = "";
-        try {
-            content = this.adapter.exists(path)
-                ? await this.adapter.read(path)
-                : FEEDBACK_HEADER;
-        }
-        catch (_a) {
-            content = FEEDBACK_HEADER;
-        }
-        if (!content.trim())
-            content = FEEDBACK_HEADER;
-        const block = [
-            `## ${(0, filenames_1.localStamp)().date} · ${draft.ruleTitle}`,
-            "",
-            `- 适用范围：${draft.scope}`,
-            `- 来源：${(0, wikilinks_1.toWikilink)(row.filePath.replace(/\.md$/i, ""))} · 邮件 ${row.record.id} · 客户 ${(0, wikilinks_1.toWikilink)(row.customerName)}`,
-            "",
-            draft.ruleText,
-            "",
-        ].join("\n");
-        const updated = `${content.trimEnd()}\n\n${block}`;
-        await this.adapter.write(path, updated);
-        new obsidian_1.Notice("规则已写入 Feedback.md");
-    }
     async reloadAIFile(path) {
         try {
             const content = await this.adapter.read(path);
@@ -1759,17 +1862,6 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         if (byName.length === 1)
             return byName[0];
         return null;
-    }
-    async readFeedbackRules() {
-        const path = (0, filenames_1.feedbackFilePath)(this.settings.outputDir, this.settings.feedbackFile);
-        try {
-            if (!this.adapter.exists(path))
-                return "";
-            return (await this.adapter.read(path)).trim();
-        }
-        catch (_a) {
-            return "";
-        }
     }
     /**
      * 每个开启的渠道各自加载一份指导文件（含它的双链文章）。
@@ -3080,8 +3172,7 @@ function isKind(value) {
         value === "email-repair" ||
         value === "greeting" ||
         value === "greeting-repair" ||
-        value === "regenerate" ||
-        value === "rule");
+        value === "regenerate");
 }
 function isStatus(value) {
     return value === "ok" || value === "error" || value === "canceled";
@@ -3196,8 +3287,6 @@ function aiLogKindLabel(kind) {
             return "破冰文案校验失败后自动修复";
         case "regenerate":
             return "重新生成邮件";
-        case "rule":
-            return "提炼经验规则";
     }
 }
 function aiLogStatusLabel(status) {
@@ -4644,16 +4733,70 @@ function sumColumnWidths(ids, widths) {
 __modules["src/core/contact-log.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.CONTACT_LOG_LAST_CONTACT_KEY = void 0;
+exports.CONTACT_LOG_PROGRESS_TARGET = exports.CONTACT_LOG_PROGRESS_KEY = exports.CONTACT_LOG_LAST_CONTACT_KEY = void 0;
 exports.formatContactLogDate = formatContactLogDate;
+exports.formatProgressValue = formatProgressValue;
+exports.advanceProgressValue = advanceProgressValue;
+exports.applyContactLogToFrontmatter = applyContactLogToFrontmatter;
 /** 客户 frontmatter 里记录最近联系时间的字段。 */
 exports.CONTACT_LOG_LAST_CONTACT_KEY = "最近联系时间";
+/** 客户 frontmatter 里记录进度的字段。 */
+exports.CONTACT_LOG_PROGRESS_KEY = "进度";
+/**
+ * 第一次真正联系（发信成功 / 勾选发送提醒）后要落到的进度。
+ * 只有还停留在「待筛选 / 待开发」这类未开发阶段的客户才提升，
+ * 已经到初步开发或更后面（报价、样品、订单…）的不回退。
+ */
+exports.CONTACT_LOG_PROGRESS_TARGET = "2.初步开发";
 function pad(value) {
     return String(value).padStart(2, "0");
 }
 /** 本机日期，只到天：`YYYY-MM-DD`。 */
 function formatContactLogDate(now = new Date()) {
     return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+}
+function progressTexts(value) {
+    if (value === undefined || value === null)
+        return [];
+    const items = Array.isArray(value) ? value : [value];
+    return items
+        .map((item) => (item === undefined || item === null ? "" : String(item).trim()))
+        .filter(Boolean);
+}
+/** 未进入开发阶段的进度：空、`0.` / `1.` 开头，或旧的「已筛选」。 */
+function isPreDevelopment(text) {
+    return (text.startsWith("0.") || text.startsWith("1.") || text === "已筛选");
+}
+/** 当前进度展示文本（用于确认框预览）。 */
+function formatProgressValue(value) {
+    const texts = progressTexts(value);
+    return texts.length > 0 ? texts.join("、") : "（空）";
+}
+/**
+ * 计算联系后应写入的进度值。
+ * 保持原有写法：数组仍是数组，字符串仍是字符串；空值按数组写（vault 里多数如此）。
+ */
+function advanceProgressValue(value) {
+    const texts = progressTexts(value);
+    if (!texts.every(isPreDevelopment)) {
+        return { value, changed: false };
+    }
+    const next = exports.CONTACT_LOG_PROGRESS_TARGET;
+    const nextValue = typeof value === "string" && value.trim() !== "" ? next : [next];
+    const changed = texts.length !== 1 || texts[0] !== next;
+    return { value: nextValue, changed };
+}
+/**
+ * 更新最近联系时间，并把还未开发的客户进度提升到「2.初步开发」。
+ */
+function applyContactLogToFrontmatter(frontmatter, now = new Date()) {
+    const lastContact = formatContactLogDate(now);
+    frontmatter[exports.CONTACT_LOG_LAST_CONTACT_KEY] = lastContact;
+    const advanced = advanceProgressValue(frontmatter[exports.CONTACT_LOG_PROGRESS_KEY]);
+    if (advanced.changed) {
+        frontmatter[exports.CONTACT_LOG_PROGRESS_KEY] = advanced.value;
+    }
+    return { lastContact, progressAdvanced: advanced.changed };
 }
 
 };
@@ -5232,6 +5375,8 @@ __modules["src/core/email-list.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.isPendingStatus = isPendingStatus;
+exports.isBatchAcceptable = isBatchAcceptable;
+exports.batchAcceptCandidates = batchAcceptCandidates;
 exports.normalizeEmail = normalizeEmail;
 exports.emailRecencyMs = emailRecencyMs;
 exports.matchesCustomerFilter = matchesCustomerFilter;
@@ -5241,6 +5386,14 @@ const ai_file_1 = require("src/core/ai-file.ts");
 const generation_1 = require("src/core/generation.ts");
 function isPendingStatus(status) {
     return status === "Generated";
+}
+/** 批量验收时可被选中的邮件：未发送，且还没验收通过。 */
+function isBatchAcceptable(row) {
+    return !row.record.sent && row.record.status !== "Accepted";
+}
+/** 从勾选的邮件里挑出批量验收要处理的，顺序保持不变。 */
+function batchAcceptCandidates(rows) {
+    return rows.filter(isBatchAcceptable);
 }
 function normalizeEmail(value) {
     return (value !== null && value !== void 0 ? value : "").trim().toLowerCase();
@@ -5420,7 +5573,6 @@ exports.normalizeDir = normalizeDir;
 exports.fileSettingCandidates = fileSettingCandidates;
 exports.joinPath = joinPath;
 exports.aiFilePath = aiFilePath;
-exports.feedbackFilePath = feedbackFilePath;
 exports.localStamp = localStamp;
 exports.isoNow = isoNow;
 exports.shortStamp = shortStamp;
@@ -5484,12 +5636,6 @@ function joinPath(...parts) {
 }
 function aiFilePath(outputDir, customerBaseName) {
     return joinPath(normalizeDir(outputDir), `${aiFileName(customerBaseName)}.md`);
-}
-function feedbackFilePath(outputDir, configuredPath) {
-    if (configuredPath && configuredPath.trim()) {
-        return configuredPath.replace(/\\/g, "/").replace(/\.md$/i, "") + ".md";
-    }
-    return joinPath(normalizeDir(outputDir), "Feedback.md");
 }
 function localStamp(now = new Date()) {
     const pad = (value) => String(value).padStart(2, "0");
@@ -7643,12 +7789,10 @@ function pathSuggestionInsertText(entry, mode = "both") {
 __modules["src/core/prompt.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.GREETING_SYSTEM_PROMPT = exports.RULE_SYSTEM_PROMPT = exports.EMAIL_SYSTEM_PROMPT = void 0;
+exports.GREETING_SYSTEM_PROMPT = exports.EMAIL_SYSTEM_PROMPT = void 0;
 exports.buildEmailUserPrompt = buildEmailUserPrompt;
 exports.emailEditIntent = emailEditIntent;
 exports.buildEmailRevisionPrompt = buildEmailRevisionPrompt;
-exports.buildRuleUserPrompt = buildRuleUserPrompt;
-exports.parseRuleDraft = parseRuleDraft;
 exports.describeEmailTask = describeEmailTask;
 exports.buildGreetingUserPrompt = buildGreetingUserPrompt;
 const DELIMITER_OPEN = "<<<BUSINESS_KNOWLEDGE>>>";
@@ -7794,11 +7938,6 @@ function buildEmailUserPrompt(args) {
         }));
         parts.push(JSON.stringify(compact, null, 2));
     }
-    if (args.feedbackRules.trim()) {
-        parts.push("");
-        parts.push("## 已确认的长期经验规则（必须遵守）");
-        parts.push(args.feedbackRules.trim());
-    }
     parts.push("");
     parts.push("## 联系人选择");
     parts.push("每个 has_email=true 的联系人都要生成一封邮件，不要跳过；按适合程度排序（优先采购、品类经理、老板/总经理等能影响采购的人）。");
@@ -7852,52 +7991,6 @@ function buildEmailRevisionPrompt(args) {
     parts.push("没有具体修改意见，请重新写这封邮件：保持联系人、语言和核心事实准确，换一个更有说服力的切入点和表达，不要照抄原句。");
     parts.push("请输出重新生成后的完整邮件 JSON；contact_id 使用联系人列表中的 id。attachments 按「可选附件清单」重新判断，除非确有理由，否则保持与原文一致。");
     return parts.join("\n");
-}
-function buildRuleUserPrompt(args) {
-    const parts = [];
-    parts.push("把下面这封开发邮件的修改过程，提炼成一条可复用的长期写作规则。");
-    parts.push("");
-    parts.push("## 原始邮件");
-    parts.push(`联系人：${args.email.contact}`);
-    parts.push(`语言：${args.email.languageLabel}（${args.email.language}）`);
-    parts.push(`Subject：${args.email.subject}`);
-    parts.push("Body：");
-    parts.push(args.email.body);
-    parts.push("");
-    parts.push("## 用户修改意见");
-    parts.push(args.userComments.trim() || "（无）");
-    parts.push("");
-    parts.push("## 最终版本");
-    parts.push(`Subject：${args.email.subject}`);
-    parts.push("Body：");
-    parts.push(args.email.body);
-    parts.push("");
-    parts.push("## 业务知识库（用于对齐术语，不要照抄）");
-    parts.push(DELIMITER_OPEN);
-    parts.push(renderKnowledge(args.knowledge));
-    parts.push(DELIMITER_CLOSE);
-    return parts.join("\n");
-}
-/** 内置的规则提炼系统提示词：只保留输出契约。 */
-exports.RULE_SYSTEM_PROMPT = [
-    "只输出一个 JSON 对象，不要代码围栏与解释。",
-    '字段固定为 {"rule_title":"不超过 20 字","rule_text":"1-3 句可执行的写作规则","scope":"适用范围"}，不得增删字段。',
-    "rule_text 必须具体、可检验，不复述邮件内容。",
-].join("\n");
-function parseRuleDraft(raw) {
-    if (typeof raw !== "object" || raw === null)
-        return null;
-    const data = raw;
-    const title = typeof data.rule_title === "string" ? data.rule_title.trim() : "";
-    const text = typeof data.rule_text === "string" ? data.rule_text.trim() : "";
-    const scope = typeof data.scope === "string" ? data.scope.trim() : "";
-    if (!text)
-        return null;
-    return {
-        ruleTitle: title.slice(0, 40) || "未命名规则",
-        ruleText: text,
-        scope: scope || "通用",
-    };
 }
 /** A compact description used in prompts and progress UI. */
 function describeEmailTask() {
@@ -12526,6 +12619,7 @@ class EmailListView extends obsidian_1.ItemView {
         // 批量删除：选中键只对当前可见行有意义，筛选变化后自动裁剪。
         this.selected = new Set();
         this.busy = false;
+        this.acceptButton = null;
         this.deleteButton = null;
         this.selectAllInput = null;
         this.visibleKeys = [];
@@ -12615,6 +12709,15 @@ class EmailListView extends obsidian_1.ItemView {
         this.dedupeLabelEl = dedupeWrap.createSpan({ text: "显示重复待审" });
         this.dedupeWrap = dedupeWrap;
         dedupeWrap.style.display = "none";
+        this.acceptButton = actions.createEl("button", {
+            text: "批量验收通过",
+            cls: "mod-cta eo-accept-emails",
+        });
+        this.acceptButton.disabled = true;
+        this.acceptButton.setAttr("title", "把勾选的待审邮件批量标记为已验收（会生成发送提醒）");
+        this.acceptButton.addEventListener("click", () => {
+            void this.acceptSelected();
+        });
         this.deleteButton = actions.createEl("button", {
             text: "删除选中",
             cls: "mod-warning eo-delete-emails",
@@ -12691,7 +12794,7 @@ class EmailListView extends obsidian_1.ItemView {
                 }
                 el.createEl("p", {
                     cls: "eo-muted",
-                    text: "发送成功后会把邮件标记为已发送，并更新客户「最近联系时间」。",
+                    text: "发送成功后会把邮件标记为已发送，更新客户「最近联系时间」，未开发的进度会提升为「2.初步开发」。",
                 });
             },
         });
@@ -12961,11 +13064,88 @@ class EmailListView extends obsidian_1.ItemView {
             }
             element.tr.classList.toggle("is-selected", checked);
         }
+        if (this.acceptButton) {
+            const selectedRows = this.plugin.emailStore
+                .getRows()
+                .filter((row) => this.selected.has(row.key));
+            const acceptCount = (0, email_list_1.batchAcceptCandidates)(selectedRows).length;
+            // 按钮上的数字是勾选的邮件数量（行数），不是客户文件数。
+            const emailCount = summary.selectedCount;
+            this.acceptButton.disabled = this.busy || acceptCount === 0;
+            this.acceptButton.setText(emailCount > 0
+                ? `批量验收通过（${emailCount} 封）`
+                : "批量验收通过");
+        }
         if (!this.deleteButton)
             return;
         const count = this.selected.size;
         this.deleteButton.disabled = this.busy || count === 0;
         this.deleteButton.setText(count > 0 ? `删除选中（${count}）` : "删除选中");
+    }
+    /** 批量验收：只对未发送、未验收的选中邮件生效，单个弹框确认后逐封执行。 */
+    async acceptSelected() {
+        if (this.busy)
+            return;
+        if (this.plugin.isRunning()) {
+            new obsidian_1.Notice("生成任务正在运行，完成后再验收邮件。");
+            return;
+        }
+        const rows = this.plugin.emailStore
+            .getRows()
+            .filter((row) => this.selected.has(row.key));
+        const candidates = (0, email_list_1.batchAcceptCandidates)(rows);
+        if (candidates.length === 0) {
+            this.syncSelectionUi();
+            return;
+        }
+        const skipped = rows.length - candidates.length;
+        this.busy = true;
+        this.syncSelectionUi();
+        try {
+            const confirmed = await (0, confirm_1.confirm)(this.app, {
+                title: "批量验收通过",
+                confirmText: `确认验收（${candidates.length} 封）`,
+                build: (container) => {
+                    container.createEl("p", {
+                        text: `将把 ${candidates.length} 封邮件标记为已验收。`,
+                    });
+                    container.createEl("p", {
+                        text: "验收通过代表邮件内容审核通过，不代表已经发送。会为每封邮件生成发送提醒，已过期的建议发送时间会自动重算，必要时写入客户「AI开发信息」双链。",
+                    });
+                    if (skipped > 0) {
+                        container.createEl("p", {
+                            cls: "eo-muted",
+                            text: `已验收或已发送的 ${skipped} 封会自动跳过。`,
+                        });
+                    }
+                    const list = container.createEl("ul");
+                    for (const row of candidates.slice(0, 5)) {
+                        list.createEl("li", {
+                            text: `${row.customerName} · 邮件 ${row.record.id} · ${row.record.contact || row.record.email || "（无联系人）"}`,
+                        });
+                    }
+                    if (candidates.length > 5) {
+                        container.createEl("p", {
+                            cls: "eo-muted",
+                            text: `等 ${candidates.length} 封`,
+                        });
+                    }
+                },
+            });
+            if (!confirmed)
+                return;
+            await this.plugin.acceptEmails(rows);
+            for (const row of candidates)
+                this.selected.delete(row.key);
+        }
+        catch (error) {
+            new obsidian_1.Notice(error instanceof Error ? error.message : String(error));
+            await this.refresh();
+        }
+        finally {
+            this.busy = false;
+            this.syncSelectionUi();
+        }
     }
     async deleteSelected() {
         if (this.busy)
@@ -13625,7 +13805,8 @@ class MailSender {
     }
     /**
      * 写回：邮件记录 `sent/sent_at` + 提醒勾选与 sent 标记一次写盘，
-     * 再更新客户 `最近联系时间`。后者失败只提示，不回退已发送状态。
+     * 再更新客户 `最近联系时间` 并把未开发的进度提升到「2.初步开发」。
+     * 后者失败只提示，不回退已发送状态。
      */
     async markSent(filePath, record, at, customerLink) {
         // 重新读一次文件：发送期间用户可能刚保存了新版本，别用旧快照覆盖。
@@ -13645,7 +13826,7 @@ class MailSender {
         }
         try {
             await this.host.adapter.updateFrontmatter(customerPath, (frontmatter) => {
-                frontmatter[contact_log_1.CONTACT_LOG_LAST_CONTACT_KEY] = (0, contact_log_1.formatContactLogDate)(at);
+                (0, contact_log_1.applyContactLogToFrontmatter)(frontmatter, at);
             });
         }
         catch (error) {
@@ -14796,12 +14977,6 @@ class EmailDetailModal extends obsidian_1.Modal {
             await this.host.rejectEmail(this.row);
             await this.afterAction();
         }, "mod-warning", record.status === "Rejected" || record.sent);
-        addButton("保存为长期规则", async () => {
-            var _a, _b;
-            const comment = (_b = (_a = this.commentInput) === null || _a === void 0 ? void 0 : _a.value.trim()) !== null && _b !== void 0 ? _b : "";
-            await this.host.saveRuleFromEmail(this.row, comment);
-            await this.afterAction();
-        });
         if (record.status === "Accepted") {
             addButton(record.sent ? "已发送" : "立即发送", async () => this.sendNow(), "mod-cta", record.sent || !this.host.isEmailSendable(this.row));
         }
@@ -15005,7 +15180,7 @@ class EmailDetailModal extends obsidian_1.Modal {
                 }
                 el.createEl("p", {
                     cls: "eo-muted",
-                    text: "发送成功后会把邮件标记为已发送，并更新客户「最近联系时间」。",
+                    text: "发送成功后会把邮件标记为已发送，更新客户「最近联系时间」，未开发的进度会提升为「2.初步开发」。",
                 });
             },
         });
@@ -15208,68 +15383,6 @@ class LanguageModal extends obsidian_1.Modal {
     }
 }
 exports.LanguageModal = LanguageModal;
-
-};
-__modules["src/obsidian/modals/rule.ts"] = function(module, exports, require) {
-"use strict";
-Object.defineProperty(exports, "__esModule", { value: true });
-exports.RuleModal = void 0;
-const obsidian_1 = require("obsidian");
-class RuleModal extends obsidian_1.Modal {
-    constructor(app, draft, sourceLabel, onConfirm) {
-        super(app);
-        this.sourceLabel = sourceLabel;
-        this.onConfirm = onConfirm;
-        this.draft = { ...draft };
-    }
-    onOpen() {
-        const { contentEl } = this;
-        contentEl.addClass("eo-modal", "eo-rule-modal");
-        contentEl.createEl("h2", { text: "保存为长期规则" });
-        contentEl.createEl("p", {
-            cls: "eo-muted",
-            text: `AI 整理出的规则，确认后写入 Feedback.md。来源：${this.sourceLabel}`,
-        });
-        const titleGroup = contentEl.createDiv({ cls: "eo-detail-field" });
-        titleGroup.createEl("label", { text: "规则标题" });
-        const titleInput = titleGroup.createEl("input", {
-            type: "text",
-            value: this.draft.ruleTitle,
-        });
-        const scopeGroup = contentEl.createDiv({ cls: "eo-detail-field" });
-        scopeGroup.createEl("label", { text: "适用范围" });
-        const scopeInput = scopeGroup.createEl("input", {
-            type: "text",
-            value: this.draft.scope,
-        });
-        const textGroup = contentEl.createDiv({ cls: "eo-detail-field" });
-        textGroup.createEl("label", { text: "规则内容" });
-        const textInput = textGroup.createEl("textarea");
-        textInput.value = this.draft.ruleText;
-        textInput.rows = 6;
-        const buttons = contentEl.createDiv({ cls: "eo-modal-buttons" });
-        buttons
-            .createEl("button", { text: "取消" })
-            .addEventListener("click", () => this.close());
-        buttons
-            .createEl("button", { cls: "mod-cta", text: "确认写入 Feedback.md" })
-            .addEventListener("click", () => {
-            const ruleText = textInput.value.trim();
-            if (!ruleText)
-                return;
-            this.onConfirm({
-                ruleTitle: titleInput.value.trim() || this.draft.ruleTitle,
-                ruleText,
-                scope: scopeInput.value.trim() || this.draft.scope,
-            });
-            this.close();
-        });
-    }
-    onClose() {
-        this.contentEl.empty();
-    }
-}
-exports.RuleModal = RuleModal;
 
 };
 __modules["src/obsidian/modals/self-check.ts"] = function(module, exports, require) {
@@ -15676,7 +15789,6 @@ class Pipeline {
         if (emailContacts.length > 0) {
             const emailPrompt = (0, prompt_1.buildEmailUserPrompt)({
                 knowledge: this.deps.knowledge,
-                feedbackRules: this.deps.feedbackRules,
                 customer: promptCustomer,
                 contacts,
                 analysis: existingAnalysis,
@@ -16589,24 +16701,6 @@ class EmailOutreachSettingTab extends obsidian_1.PluginSettingTab {
                 onPick: (value) => void saveOutputDir(value),
             });
         });
-        const saveFeedbackFile = async (value) => {
-            this.host.settings.feedbackFile = value.trim();
-            await this.host.saveSettings();
-        };
-        new obsidian_1.Setting(containerEl)
-            .setName("Feedback 规则文件")
-            .setDesc("留空则使用「输出目录/Feedback.md」。输入时支持模糊提示当前 vault 的文件/目录。")
-            .addText((text) => {
-            text
-                .setPlaceholder("4. AI Output/邮件开发/Feedback.md")
-                .setValue(this.host.settings.feedbackFile)
-                .onChange((value) => saveFeedbackFile(value));
-            this.attachPathSuggest(text.inputEl, {
-                mode: "file",
-                extensions: ["md"],
-                onPick: (value) => void saveFeedbackFile(value),
-            });
-        });
         new obsidian_1.Setting(containerEl).setName("筛选与写回").setHeading();
         new obsidian_1.Setting(containerEl)
             .setName("默认排除标签")
@@ -17214,7 +17308,7 @@ class EmailOutreachSettingTab extends obsidian_1.PluginSettingTab {
             if (entries.length === 0) {
                 listEl.createDiv({
                     cls: "eo-log-empty",
-                    text: "还没有记录。生成邮件、重新生成邮件或提炼规则后，这里会显示发给 AI 的完整内容。",
+                    text: "还没有记录。生成邮件或重新生成邮件后，这里会显示发给 AI 的完整内容。",
                 });
                 return;
             }
@@ -17404,7 +17498,6 @@ exports.DEFAULT_SETTINGS = {
     instructionFile: "",
     customerDir: "",
     outputDir: "",
-    feedbackFile: "",
     excludeTags: ["公海", "共享"],
     excludeProgressPrefixes: [],
     generateCooldownHours: 24,

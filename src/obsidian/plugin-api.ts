@@ -33,6 +33,8 @@ export interface OutreachPluginApi {
 	getLastRunStatus(): RunStatusFile | null;
 	openContacts(record: CustomerRecord): Promise<void>;
 	openEmailDetail(key: string): void;
+	/** 批量验收通过选中的待审邮件（逐封走完整验收流程）；已验收/已发送的自动跳过。 */
+	acceptEmails(rows: EmailRow[]): Promise<void>;
 	/** 永久删除选中的开发邮件（含修改历史与发送提醒），并刷新列表/工作台。 */
 	deleteEmails(rows: EmailRow[]): Promise<void>;
 	openEmailList(): void;

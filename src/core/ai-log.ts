@@ -20,8 +20,7 @@ export type AILogKind =
 	| "email-repair"
 	| "greeting"
 	| "greeting-repair"
-	| "regenerate"
-	| "rule";
+	| "regenerate";
 
 export type AILogStatus = "ok" | "error" | "canceled";
 
@@ -192,8 +191,7 @@ function isKind(value: unknown): value is AILogKind {
 		value === "email-repair" ||
 		value === "greeting" ||
 		value === "greeting-repair" ||
-		value === "regenerate" ||
-		value === "rule"
+		value === "regenerate"
 	);
 }
 
@@ -318,8 +316,6 @@ export function aiLogKindLabel(kind: AILogKind): string {
 			return "破冰文案校验失败后自动修复";
 		case "regenerate":
 			return "重新生成邮件";
-		case "rule":
-			return "提炼经验规则";
 	}
 }
 

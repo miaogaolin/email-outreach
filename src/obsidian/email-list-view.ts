@@ -7,6 +7,7 @@ import {
 } from "../core/ai-file";
 import { mergeColumnWidths } from "../core/column-widths";
 import {
+	batchAcceptCandidates,
 	filterEmailRows,
 	matchesCustomerFilter,
 	type EmailCustomerFilter,
@@ -63,6 +64,7 @@ export class EmailListView extends ItemView {
 	// 批量删除：选中键只对当前可见行有意义，筛选变化后自动裁剪。
 	private selected = new Set<string>();
 	private busy = false;
+	private acceptButton: HTMLButtonElement | null = null;
 	private deleteButton: HTMLButtonElement | null = null;
 	private selectAllInput: HTMLInputElement | null = null;
 	private visibleKeys: string[] = [];
@@ -173,6 +175,19 @@ export class EmailListView extends ItemView {
 		this.dedupeWrap = dedupeWrap;
 		dedupeWrap.style.display = "none";
 
+		this.acceptButton = actions.createEl("button", {
+			text: "批量验收通过",
+			cls: "mod-cta eo-accept-emails",
+		});
+		this.acceptButton.disabled = true;
+		this.acceptButton.setAttr(
+			"title",
+			"把勾选的待审邮件批量标记为已验收（会生成发送提醒）",
+		);
+		this.acceptButton.addEventListener("click", () => {
+			void this.acceptSelected();
+		});
+
 		this.deleteButton = actions.createEl("button", {
 			text: "删除选中",
 			cls: "mod-warning eo-delete-emails",
@@ -259,7 +274,7 @@ export class EmailListView extends ItemView {
 				}
 				el.createEl("p", {
 					cls: "eo-muted",
-					text: "发送成功后会把邮件标记为已发送，并更新客户「最近联系时间」。",
+					text: "发送成功后会把邮件标记为已发送，更新客户「最近联系时间」，未开发的进度会提升为「2.初步开发」。",
 				});
 			},
 		});
@@ -554,12 +569,90 @@ export class EmailListView extends ItemView {
 			}
 			element.tr.classList.toggle("is-selected", checked);
 		}
+		if (this.acceptButton) {
+			const selectedRows = this.plugin.emailStore
+				.getRows()
+				.filter((row) => this.selected.has(row.key));
+			const acceptCount = batchAcceptCandidates(selectedRows).length;
+			// 按钮上的数字是勾选的邮件数量（行数），不是客户文件数。
+			const emailCount = summary.selectedCount;
+			this.acceptButton.disabled = this.busy || acceptCount === 0;
+			this.acceptButton.setText(
+				emailCount > 0
+					? `批量验收通过（${emailCount} 封）`
+					: "批量验收通过",
+			);
+		}
 		if (!this.deleteButton) return;
 		const count = this.selected.size;
 		this.deleteButton.disabled = this.busy || count === 0;
 		this.deleteButton.setText(
 			count > 0 ? `删除选中（${count}）` : "删除选中",
 		);
+	}
+
+	/** 批量验收：只对未发送、未验收的选中邮件生效，单个弹框确认后逐封执行。 */
+	private async acceptSelected(): Promise<void> {
+		if (this.busy) return;
+		if (this.plugin.isRunning()) {
+			new Notice("生成任务正在运行，完成后再验收邮件。");
+			return;
+		}
+		const rows = this.plugin.emailStore
+			.getRows()
+			.filter((row) => this.selected.has(row.key));
+		const candidates = batchAcceptCandidates(rows);
+		if (candidates.length === 0) {
+			this.syncSelectionUi();
+			return;
+		}
+		const skipped = rows.length - candidates.length;
+
+		this.busy = true;
+		this.syncSelectionUi();
+		try {
+			const confirmed = await confirm(this.app, {
+				title: "批量验收通过",
+				confirmText: `确认验收（${candidates.length} 封）`,
+				build: (container) => {
+					container.createEl("p", {
+						text: `将把 ${candidates.length} 封邮件标记为已验收。`,
+					});
+					container.createEl("p", {
+						text: "验收通过代表邮件内容审核通过，不代表已经发送。会为每封邮件生成发送提醒，已过期的建议发送时间会自动重算，必要时写入客户「AI开发信息」双链。",
+					});
+					if (skipped > 0) {
+						container.createEl("p", {
+							cls: "eo-muted",
+							text: `已验收或已发送的 ${skipped} 封会自动跳过。`,
+						});
+					}
+					const list = container.createEl("ul");
+					for (const row of candidates.slice(0, 5)) {
+						list.createEl("li", {
+							text: `${row.customerName} · 邮件 ${row.record.id} · ${
+								row.record.contact || row.record.email || "（无联系人）"
+							}`,
+						});
+					}
+					if (candidates.length > 5) {
+						container.createEl("p", {
+							cls: "eo-muted",
+							text: `等 ${candidates.length} 封`,
+						});
+					}
+				},
+			});
+			if (!confirmed) return;
+			await this.plugin.acceptEmails(rows);
+			for (const row of candidates) this.selected.delete(row.key);
+		} catch (error) {
+			new Notice(error instanceof Error ? error.message : String(error));
+			await this.refresh();
+		} finally {
+			this.busy = false;
+			this.syncSelectionUi();
+		}
 	}
 
 	private async deleteSelected(): Promise<void> {

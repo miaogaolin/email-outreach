@@ -133,7 +133,6 @@ function renderCustomer(customer: PromptCustomer): string {
 
 export interface EmailPromptArgs {
 	knowledge: KnowledgeBundle;
-	feedbackRules: string;
 	customer: PromptCustomer;
 	contacts: Contact[];
 	analysis: AnalysisResult | null;
@@ -198,11 +197,6 @@ export function buildEmailUserPrompt(args: EmailPromptArgs): string {
 			summary_zh: email.summaryZh.slice(0, 200),
 		}));
 		parts.push(JSON.stringify(compact, null, 2));
-	}
-	if (args.feedbackRules.trim()) {
-		parts.push("");
-		parts.push("## 已确认的长期经验规则（必须遵守）");
-		parts.push(args.feedbackRules.trim());
 	}
 	parts.push("");
 	parts.push("## 联系人选择");
@@ -302,67 +296,6 @@ export function buildEmailRevisionPrompt(
 		"请输出重新生成后的完整邮件 JSON；contact_id 使用联系人列表中的 id。attachments 按「可选附件清单」重新判断，除非确有理由，否则保持与原文一致。",
 	);
 	return parts.join("\n");
-}
-
-export interface RulePromptArgs {
-	knowledge: KnowledgeBundle;
-	email: EmailRecord;
-	userComments: string;
-}
-
-export function buildRuleUserPrompt(args: RulePromptArgs): string {
-	const parts: string[] = [];
-	parts.push(
-		"把下面这封开发邮件的修改过程，提炼成一条可复用的长期写作规则。",
-	);
-	parts.push("");
-	parts.push("## 原始邮件");
-	parts.push(`联系人：${args.email.contact}`);
-	parts.push(`语言：${args.email.languageLabel}（${args.email.language}）`);
-	parts.push(`Subject：${args.email.subject}`);
-	parts.push("Body：");
-	parts.push(args.email.body);
-	parts.push("");
-	parts.push("## 用户修改意见");
-	parts.push(args.userComments.trim() || "（无）");
-	parts.push("");
-	parts.push("## 最终版本");
-	parts.push(`Subject：${args.email.subject}`);
-	parts.push("Body：");
-	parts.push(args.email.body);
-	parts.push("");
-	parts.push("## 业务知识库（用于对齐术语，不要照抄）");
-	parts.push(DELIMITER_OPEN);
-	parts.push(renderKnowledge(args.knowledge));
-	parts.push(DELIMITER_CLOSE);
-	return parts.join("\n");
-}
-
-export interface RuleDraft {
-	ruleTitle: string;
-	ruleText: string;
-	scope: string;
-}
-
-/** 内置的规则提炼系统提示词：只保留输出契约。 */
-export const RULE_SYSTEM_PROMPT = [
-	"只输出一个 JSON 对象，不要代码围栏与解释。",
-	'字段固定为 {"rule_title":"不超过 20 字","rule_text":"1-3 句可执行的写作规则","scope":"适用范围"}，不得增删字段。',
-	"rule_text 必须具体、可检验，不复述邮件内容。",
-].join("\n");
-
-export function parseRuleDraft(raw: unknown): RuleDraft | null {
-	if (typeof raw !== "object" || raw === null) return null;
-	const data = raw as Record<string, unknown>;
-	const title = typeof data.rule_title === "string" ? data.rule_title.trim() : "";
-	const text = typeof data.rule_text === "string" ? data.rule_text.trim() : "";
-	const scope = typeof data.scope === "string" ? data.scope.trim() : "";
-	if (!text) return null;
-	return {
-		ruleTitle: title.slice(0, 40) || "未命名规则",
-		ruleText: text,
-		scope: scope || "通用",
-	};
 }
 
 /** A compact description used in prompts and progress UI. */

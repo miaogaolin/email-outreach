@@ -62,16 +62,6 @@ export function aiFilePath(outputDir: string, customerBaseName: string): string 
 	return joinPath(normalizeDir(outputDir), `${aiFileName(customerBaseName)}.md`);
 }
 
-export function feedbackFilePath(
-	outputDir: string,
-	configuredPath?: string | null,
-): string {
-	if (configuredPath && configuredPath.trim()) {
-		return configuredPath.replace(/\\/g, "/").replace(/\.md$/i, "") + ".md";
-	}
-	return joinPath(normalizeDir(outputDir), "Feedback.md");
-}
-
 export interface DailyStamp {
 	date: string;
 	time: string;

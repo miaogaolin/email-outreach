@@ -354,27 +354,6 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 				});
 			});
 
-		const saveFeedbackFile = async (value: string): Promise<void> => {
-			this.host.settings.feedbackFile = value.trim();
-			await this.host.saveSettings();
-		};
-		new Setting(containerEl)
-			.setName("Feedback 规则文件")
-			.setDesc(
-				"留空则使用「输出目录/Feedback.md」。输入时支持模糊提示当前 vault 的文件/目录。",
-			)
-			.addText((text) => {
-				text
-					.setPlaceholder("4. AI Output/邮件开发/Feedback.md")
-					.setValue(this.host.settings.feedbackFile)
-					.onChange((value) => saveFeedbackFile(value));
-				this.attachPathSuggest(text.inputEl, {
-					mode: "file",
-					extensions: ["md"],
-					onPick: (value) => void saveFeedbackFile(value),
-				});
-			});
-
 		new Setting(containerEl).setName("筛选与写回").setHeading();
 
 		new Setting(containerEl)
@@ -1125,7 +1104,7 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 			if (entries.length === 0) {
 				listEl.createDiv({
 					cls: "eo-log-empty",
-					text: "还没有记录。生成邮件、重新生成邮件或提炼规则后，这里会显示发给 AI 的完整内容。",
+					text: "还没有记录。生成邮件或重新生成邮件后，这里会显示发给 AI 的完整内容。",
 				});
 				return;
 			}

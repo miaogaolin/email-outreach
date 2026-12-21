@@ -11,7 +11,7 @@
 | `core/contact-parser.ts` | 解析 `## Contact` / `## 联系人`；两种写法：列表项姓名 + 缩进子项，纯姓名行 + 顶级列表；姓名行支持 `姓名(身份) 备注`（中英文括号、姓名与括号间可有空格，括号后的文字记为备注）；解析 `#Contact/...` 渠道标签与内容；按邮箱/原文定位联系人 |
 | `core/ai-file.ts` | AI 开发信息文件的渲染与解析（往返一致）；邮件块、版本历史；多封邮件批量追加、ID 连续 |
 | `core/schema.ts` | AI JSON 校验：联系人 id、邮箱比对、逐封邮件校验、摘要、语言；部分成功保留有效邮件 |
-| `core/prompt.ts` | 固定 system 契约 + 业务知识注入 + 邮件/规则两类 user prompt |
+| `core/prompt.ts` | 固定 system 契约 + 业务知识注入 + 邮件 user prompt |
 | `core/send-time.ts` | 客户地区 → IANA 时区；按跟进次数、最近联系、旧版已发送记录计算发送时间，多封错峰 |
 | `core/follow-up.ts` | 跟进次数只读解析；供发送时间计算使用，插件不再自动改写 |
 | `core/reminder.ts` | 已验收邮件的 Reminder 任务：客户双链、同文件邮件标题链接、独立渠道任务；在 AI 文件 `## 发送提醒` 区段幂等 upsert/remove；识别旧格式并支持勾选后的 sent 标记 |
@@ -27,7 +27,7 @@
 | `obsidian/bases-view.ts` | 自定义 Bases 视图：复用 Base 的筛选/列/排序，加合并「开发状态」列、生成时间筛选与单一生成按钮 |
 | `obsidian/dev-status-cell.ts` | 两个工作台共用的「开发状态」单元格：两行渲染 + `✉` 角标 + 跳转到该客户的邮件列表 |
 | `obsidian/email-store.ts` | 扫描输出目录，聚合所有 AI 文件中的邮件行；`listFiles()` 供生成索引只读使用 |
-| `obsidian/main.ts` | 生命周期、命令、视图注册、审核动作、上次执行与每客户状态、冷却守卫、规则沉淀 |
+| `obsidian/main.ts` | 生命周期、命令、视图注册、审核动作、上次执行与每客户状态、冷却守卫 |
 | `core/base64.ts` | 零依赖 UTF-8 / Base64（AUTH 与 MIME 共用） |
 | `core/smtp.ts` | SMTP 会话状态机（EHLO/HELO、STARTTLS、AUTH PLAIN/LOGIN、MAIL/RCPT/DATA/QUIT），传输层注入，不 import `net`/`tls` |
 | `core/mime.ts` | MIME 报文：RFC 2047 头部编码、base64 正文、mixed/related/alternative 嵌套、RFC 2231 文件名 |
@@ -90,8 +90,6 @@ AI 文件末尾 upsert `## 发送提醒`：客户双链 + 同文件邮件标题�
    ▼
 用户勾选主任务 → 写客户 `最近联系时间`（YYYY-MM-DD），不改 `跟进次数`
 同时写 AI 文件 `<!-- eo-reminder-sent: ID -->` 防重复；写入失败恢复未勾选
-   ▼
-保存为长期规则 → Feedback.md → 下次生成自动参考
 ```
 
 ## 「最近生成」数据口径

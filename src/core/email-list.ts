@@ -38,6 +38,16 @@ export function isPendingStatus(status: EmailStatus): boolean {
 	return status === "Generated";
 }
 
+/** 批量验收时可被选中的邮件：未发送，且还没验收通过。 */
+export function isBatchAcceptable(row: EmailRow): boolean {
+	return !row.record.sent && row.record.status !== "Accepted";
+}
+
+/** 从勾选的邮件里挑出批量验收要处理的，顺序保持不变。 */
+export function batchAcceptCandidates(rows: EmailRow[]): EmailRow[] {
+	return rows.filter(isBatchAcceptable);
+}
+
 export function normalizeEmail(value: string): string {
 	return (value ?? "").trim().toLowerCase();
 }

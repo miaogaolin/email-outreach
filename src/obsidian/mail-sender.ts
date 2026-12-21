@@ -14,10 +14,7 @@ import {
 	parseCustomerAIFile,
 	setEmailSent,
 } from "../core/ai-file";
-import {
-	CONTACT_LOG_LAST_CONTACT_KEY,
-	formatContactLogDate,
-} from "../core/contact-log";
+import { applyContactLogToFrontmatter } from "../core/contact-log";
 import { isoNow, joinPath } from "../core/filenames";
 import { composeMail } from "../core/mail-compose";
 import { markdownToEmailHtml } from "../core/markdown-html";
@@ -324,7 +321,8 @@ export class MailSender {
 
 	/**
 	 * 写回：邮件记录 `sent/sent_at` + 提醒勾选与 sent 标记一次写盘，
-	 * 再更新客户 `最近联系时间`。后者失败只提示，不回退已发送状态。
+	 * 再更新客户 `最近联系时间` 并把未开发的进度提升到「2.初步开发」。
+	 * 后者失败只提示，不回退已发送状态。
 	 */
 	private async markSent(
 		filePath: string,
@@ -365,7 +363,7 @@ export class MailSender {
 		}
 		try {
 			await this.host.adapter.updateFrontmatter(customerPath, (frontmatter) => {
-				frontmatter[CONTACT_LOG_LAST_CONTACT_KEY] = formatContactLogDate(at);
+				applyContactLogToFrontmatter(frontmatter, at);
 			});
 		} catch (error) {
 			console.error("[email-outreach] 发送后更新最近联系时间失败", error);

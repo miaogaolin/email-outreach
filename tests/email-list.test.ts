@@ -1,7 +1,9 @@
 import {
+	batchAcceptCandidates,
 	dedupePendingRows,
 	emailRecencyMs,
 	filterEmailRows,
+	isBatchAcceptable,
 	isPendingStatus,
 	matchesCustomerFilter,
 	normalizeEmail,
@@ -286,6 +288,24 @@ test("客户筛选与状态筛选叠加", () => {
 		}),
 	);
 	assertEqual(result.visible.map((item) => item.key), [a.key], "只留 A 的已验收");
+});
+
+test("批量验收候选：跳过已验收、已发送与已拒绝外的待审", () => {
+	const pending = row({ id: "1", status: "Generated" });
+	const rejected = row({ id: "2", status: "Rejected", email: "b@acme.com" });
+	const accepted = row({ id: "3", status: "Accepted", email: "c@acme.com" });
+	const sent = row({ id: "4", status: "Accepted", email: "d@acme.com", sent: true });
+	assert(isBatchAcceptable(pending), "待审可验收");
+	assert(isBatchAcceptable(rejected), "已拒绝可重新验收");
+	assert(!isBatchAcceptable(accepted), "已验收跳过");
+	assert(!isBatchAcceptable(sent), "已发送跳过");
+	assertEqual(
+		batchAcceptCandidates([pending, accepted, rejected, sent]).map(
+			(item) => item.key,
+		),
+		[pending.key, rejected.key],
+		"只保留可验收且顺序不变",
+	);
 });
 
 suite("email recency");

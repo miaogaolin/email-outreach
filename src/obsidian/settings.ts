@@ -50,7 +50,6 @@ export interface Settings {
 	instructionFile: string;
 	customerDir: string;
 	outputDir: string;
-	feedbackFile: string;
 
 	// Filtering
 	excludeTags: string[];
@@ -120,7 +119,6 @@ export const DEFAULT_SETTINGS: Settings = {
 	instructionFile: "",
 	customerDir: "",
 	outputDir: "",
-	feedbackFile: "",
 
 	excludeTags: ["公海", "共享"],
 	excludeProgressPrefixes: [],
