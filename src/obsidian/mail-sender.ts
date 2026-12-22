@@ -4,6 +4,9 @@
  * 几条硬性规则：
  * - 发送前重新读文件，不复用列表快照，避免发出已被改状态/已发过的邮件；
  * - 同一封邮件不会并发发送（`sending` 集合）；
+ * - 收件邮箱被标了 `#邮箱状态/<失效>` 就不发（fail-closed），只记发送日志；
+ * - SMTP 在 RCPT 阶段硬退信（550/551/552/553/554 且文本指向收件人）时会回写
+ *   客户笔记里的 `#邮箱状态/<失效>` 标签，其余失败不改任何文件；
  * - 只有服务器返回 250 才写回 `sent: true` + 勾选提醒 + 最近联系时间；
  * - 任何失败都不改文件，只写 `.state/send-log.jsonl` 并按退避重试；
  * - 5xx / 配置错误判为永久失败，不再自动重试（手动发送仍可试）。
@@ -15,6 +18,8 @@ import {
 	setEmailSent,
 } from "../core/ai-file";
 import { applyContactLogToFrontmatter } from "../core/contact-log";
+import { hardBounceOf } from "../core/bounce-rules";
+import { tagOfStatus, type EmailStatusValue } from "../core/email-status";
 import { isoNow, joinPath } from "../core/filenames";
 import { composeMail } from "../core/mail-compose";
 import { markdownToEmailHtml } from "../core/markdown-html";
@@ -29,6 +34,7 @@ import {
 	SEND_LOG_STATE_DIR,
 	serializeSendLogEntry,
 	trimSendLog,
+	truncateReply,
 	type SendLogEntry,
 	type SendTrigger,
 } from "../core/send-log";
@@ -66,6 +72,17 @@ export interface MailSenderHost {
 		aiFilePath: string,
 		customerLink: string,
 	): Promise<string | null>;
+	/** 客户笔记里该邮箱的失效状态（null = 没被标失效）。 */
+	invalidStatusOf(
+		customerPath: string,
+		email: string,
+	): Promise<EmailStatusValue | null>;
+	/** 硬退信后给客户笔记的该邮箱行加 `#邮箱状态/<失效>` 标签。 */
+	markInvalidEmail(
+		customerPath: string,
+		email: string,
+		status: EmailStatusValue,
+	): Promise<{ changed: boolean; reason: string | null }>;
 	notify(message: string, timeout?: number): void;
 	/** 发送结束后刷新视图。 */
 	onFinished(filePath: string): void;
@@ -176,6 +193,8 @@ export class MailSender {
 
 		this.sending.add(key);
 		const startedAt = Date.now();
+		// 硬退信后要回写客户笔记，提前把客户路径记下来供 catch 用。
+		let customerPath: string | null = null;
 		try {
 			// 1. 以文件为准重新解析，别信列表快照。
 			const content = await this.host.adapter.read(row.filePath);
@@ -202,7 +221,25 @@ export class MailSender {
 				return { ok: true, reason: null, permanent: false, skipped: true };
 			}
 
-			// 2. 组装内容（附件、正文图片、签名都在这里处理与校验）。
+			// 2. 收件邮箱被标了失效状态就不发（fail-closed，不改任何文件）。
+			customerPath = await this.host.resolveCustomerPath(
+				row.filePath,
+				parsed.file.customerLink,
+			);
+			if (customerPath) {
+				const invalidStatus = await this.host.invalidStatusOf(
+					customerPath,
+					record.email,
+				);
+				if (invalidStatus) {
+					return await this.fail(row, trigger, "suppress", startedAt, {
+						reason: `收件邮箱 ${record.email} 已标记失效（${invalidStatus}），未发送`,
+						permanent: true,
+					});
+				}
+			}
+
+			// 3. 组装内容（附件、正文图片、签名都在这里处理与校验）。
 			const draft = composeMail({
 				record,
 				resolveImagePath: (target) =>
@@ -285,12 +322,55 @@ export class MailSender {
 		} catch (error) {
 			const failure = describeSmtpFailure(error);
 			console.error("[email-outreach] 发送邮件失败", row.filePath, error);
+			const bounce = hardBounceOf(error, row.record.email);
+			if (bounce && customerPath) {
+				await this.recordHardBounce(
+					customerPath,
+					row.record.email,
+					bounce.status,
+					bounce.reply,
+				);
+			}
 			return await this.fail(row, trigger, failure.stage, startedAt, {
 				reason: failure.message,
 				permanent: failure.permanent,
 			});
 		} finally {
 			this.sending.delete(key);
+		}
+	}
+
+	/** 硬退信：给客户笔记该邮箱行加上 `#邮箱状态/<状态>` 标签并告知用户。 */
+	private async recordHardBounce(
+		customerPath: string,
+		email: string,
+		status: EmailStatusValue,
+		reply: string,
+	): Promise<void> {
+		const tag = tagOfStatus(status);
+		try {
+			const outcome = await this.host.markInvalidEmail(
+				customerPath,
+				email,
+				status,
+			);
+			if (outcome.changed) {
+				this.host.notify(
+					`服务器拒收 ${email}（${truncateReply(reply) ?? status}），已在客户笔记标记 ${tag}`,
+					10000,
+				);
+			} else {
+				this.host.notify(
+					`服务器拒收 ${email}（${status}），但${outcome.reason ?? "客户笔记未改动"}，请手动标记 ${tag}`,
+					10000,
+				);
+			}
+		} catch (error) {
+			console.error("[email-outreach] 标记失效邮箱失败", customerPath, error);
+			this.host.notify(
+				`服务器拒收 ${email}（${status}），但写客户笔记失败，请手动标记 ${tag}`,
+				10000,
+			);
 		}
 	}
 

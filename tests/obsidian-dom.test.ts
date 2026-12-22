@@ -20,6 +20,20 @@ function sourceFiles(dir: string): string[] {
 	return files;
 }
 
+test("联系人岗位用合并的下拉+输入控件，不用原生 datalist", () => {
+	const form = readFileSync(
+		join(OBSIDIAN_SRC, "modals", "contact-form.ts"),
+		"utf8",
+	);
+	assert(form.includes("buildCombo("), "岗位应复用筛选弹窗的 combo 控件");
+	assert(!form.includes("datalist"), "不再使用原生 datalist 下拉");
+	const combo = readFileSync(join(OBSIDIAN_SRC, "combo-input.ts"), "utf8");
+	assert(
+		combo.includes('pickFilterSuggestions('),
+		"候选过滤与新建逻辑复用于筛选弹窗",
+	);
+});
+
 suite("obsidian DOM helpers");
 
 test("开发状态不再同时设置原生 title 与 Obsidian tooltip", () => {

@@ -11,6 +11,7 @@ import {
 } from "../../core/filters";
 import type { GenerationFilter, GenerationFilterMode } from "../../core/generation";
 import type { CustomerRecord } from "../../core/types";
+import { buildCombo } from "../combo-input";
 import type { Settings } from "../settings";
 
 export interface FilterModalOptions {
@@ -19,12 +20,6 @@ export interface FilterModalOptions {
 	records: CustomerRecord[];
 	/** 条件变化后由宿主保存设置并重画工作台表格。 */
 	onChange: () => void;
-}
-
-interface ComboItem {
-	label: string;
-	value: string;
-	create: boolean;
 }
 
 /**
@@ -188,7 +183,7 @@ export class FilterModal extends Modal {
 			: [];
 		const multi = supportsMultipleValues(condition.op);
 		const cell = row.createDiv({ cls: "eo-filter-value" });
-		this.buildCombo(cell, {
+		buildCombo(cell, {
 			multi,
 			suggestions,
 			values: conditionValues(condition),
@@ -227,237 +222,6 @@ export class FilterModal extends Modal {
 				}
 			});
 		}
-	}
-
-	/**
-	 * 「输入 + 已选」一体的值控件：已选值（多选时）以 chip 贴在输入框前面，
-	 * 候选列表在下方展开，随输入过滤，输入没命中时可直接新建。
-	 */
-	private buildCombo(
-		cell: HTMLElement,
-		options: {
-			multi: boolean;
-			suggestions: string[];
-			values: string[];
-			placeholder: string;
-			onChange: (values: string[]) => void;
-		},
-	): void {
-		const { multi, suggestions, placeholder, onChange } = options;
-		let selected = [...options.values];
-		let highlight = -1;
-		let dirty = false;
-
-		const combo = cell.createDiv({ cls: "eo-combo" });
-		if (multi) {
-			combo.addClass("eo-combo-multi");
-		}
-		const chips = combo.createDiv({ cls: "eo-combo-chips" });
-		const input = combo.createEl("input", {
-			type: "text",
-			cls: "eo-combo-input",
-			value: multi ? "" : (selected[0] ?? ""),
-			attr: { placeholder },
-		});
-		const list = combo.createDiv({ cls: "eo-combo-list" });
-		list.hide();
-
-		const setSelected = (next: string[]): void => {
-			selected = next;
-			onChange(next);
-			renderChips();
-			renderList();
-		};
-
-		const renderChips = (): void => {
-			chips.empty();
-			if (!multi || selected.length === 0) {
-				chips.hide();
-				return;
-			}
-			chips.show();
-			for (const value of selected) {
-				const chip = chips.createSpan({ cls: "eo-filter-chip" });
-				chip.createSpan({ text: value });
-				chip
-					.createEl("button", {
-						cls: "eo-filter-chip-remove",
-						text: "×",
-						attr: { type: "button", "aria-label": `移除 ${value}` },
-					})
-					.addEventListener("click", () => {
-						setSelected(selected.filter((item) => item !== value));
-						input.focus();
-					});
-			}
-		};
-
-		const items = (): ComboItem[] => {
-			const query = dirty ? input.value : "";
-			const { matches, createValue } = pickFilterSuggestions(
-				suggestions,
-				query,
-				multi ? selected : [],
-			);
-			// 已选值仍然列出来（带选中标记），点一下就取消。
-			const needle = query.trim().toLowerCase();
-			const picked = multi
-				? selected.filter(
-						(value) => needle === "" || value.toLowerCase().includes(needle),
-					)
-				: [];
-			const result: ComboItem[] = [
-				...picked.map((value) => ({ label: value, value, create: false })),
-				...matches.map((value) => ({ label: value, value, create: false })),
-			];
-			if (createValue) {
-				result.push({
-					label: `使用「${createValue}」`,
-					value: createValue,
-					create: true,
-				});
-			}
-			return result;
-		};
-
-		const renderList = (): void => {
-			if (!open) return;
-			list.empty();
-			const rows = items();
-			if (rows.length === 0) {
-				list.createDiv({ cls: "eo-combo-empty", text: "没有匹配的值" });
-				return;
-			}
-			if (highlight >= rows.length) highlight = rows.length - 1;
-			rows.forEach((item, index) => {
-				const option = list.createDiv({
-					cls: [
-						"eo-combo-option",
-						item.create ? "eo-combo-create" : "",
-						index === highlight ? "is-highlighted" : "",
-						selected.includes(item.value) ? "is-selected" : "",
-					]
-						.filter(Boolean)
-						.join(" "),
-				});
-				option.createSpan({ text: item.label });
-				// mousedown 阻止默认行为：点候选不会让输入框失焦，也不会先收起列表。
-				option.addEventListener("mousedown", (event) => {
-					event.preventDefault();
-					event.stopPropagation();
-				});
-				option.addEventListener("click", () => activate(item));
-			});
-		};
-
-		let open = false;
-		const openList = (): void => {
-			open = true;
-			highlight = -1;
-			list.show();
-			renderList();
-		};
-		const closeList = (): void => {
-			if (!open) return;
-			open = false;
-			highlight = -1;
-			list.hide();
-		};
-
-		const activate = (item: ComboItem): void => {
-			if (multi) {
-				if (item.create) {
-					setSelected([...selected, item.value]);
-				} else {
-					setSelected(
-						selected.includes(item.value)
-							? selected.filter((value) => value !== item.value)
-							: [...selected, item.value],
-					);
-				}
-				input.value = "";
-				dirty = false;
-				openList();
-				input.focus();
-				return;
-			}
-			input.value = item.value;
-			dirty = false;
-			setSelected([item.value]);
-			closeList();
-		};
-
-		const commitTyped = (): void => {
-			const rows = items();
-			if (highlight >= 0 && highlight < rows.length) {
-				activate(rows[highlight]!);
-				return;
-			}
-			const text = input.value.trim();
-			if (!text) return;
-			activate({ label: text, value: text, create: true });
-		};
-
-		input.addEventListener("focus", () => {
-			dirty = false;
-			openList();
-		});
-		// 点控件空白处也能开候选（不用精确点到输入框）。
-		combo.addEventListener("click", (event) => {
-			const target = event.target as HTMLElement | null;
-			if (target === combo || target === chips) input.focus();
-		});
-		input.addEventListener("input", () => {
-			dirty = true;
-			highlight = -1;
-			openList();
-		});
-		input.addEventListener("keydown", (event) => {
-			const rows = items();
-			if (event.key === "ArrowDown") {
-				event.preventDefault();
-				if (!open) openList();
-				highlight = rows.length === 0 ? -1 : Math.min(highlight + 1, rows.length - 1);
-				renderList();
-				return;
-			}
-			if (event.key === "ArrowUp") {
-				event.preventDefault();
-				highlight = Math.max(highlight - 1, -1);
-				renderList();
-				return;
-			}
-			if (event.key === "Enter") {
-				event.preventDefault();
-				commitTyped();
-				return;
-			}
-			if (event.key === "Escape") {
-				event.preventDefault();
-				event.stopPropagation();
-				closeList();
-				return;
-			}
-			if (event.key === "Backspace" && multi && input.value === "" && selected.length > 0) {
-				setSelected(selected.slice(0, -1));
-			}
-		});
-		input.addEventListener("blur", () => {
-			// 失焦即提交已输入的内容（多选/数值类都允许直接打字）。
-			const text = input.value.trim();
-			if (multi) {
-				if (text && !selected.includes(text)) {
-					setSelected([...selected, text]);
-					input.value = "";
-				}
-			} else if (text !== (selected[0] ?? "")) {
-				selected = text ? [text] : [];
-				onChange(selected);
-			}
-			closeList();
-		});
-
-		renderChips();
 	}
 
 	// ------------------------------------------------------------- generation

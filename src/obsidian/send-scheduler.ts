@@ -28,6 +28,8 @@ export interface SendSchedulerHost {
 	listRows(): Promise<EmailRow[]>;
 	sendScheduled(row: EmailRow): Promise<SendOutcome>;
 	blockedKeys(now: Date): Set<string>;
+	/** 收件邮箱被标了失效状态的邮件不进队列。 */
+	isEmailInvalid(row: EmailRow): boolean;
 	notify(message: string, timeout?: number): void;
 }
 
@@ -78,6 +80,7 @@ export class SendScheduler {
 			const due: SendCandidate[] = selectDueEmails(rows, {
 				now,
 				excludeKeys: this.host.blockedKeys(now),
+				isEmailInvalid: (row) => this.host.isEmailInvalid(row),
 			});
 			if (due.length === 0) return 0;
 

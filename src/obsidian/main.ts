@@ -20,10 +20,23 @@ import {
 } from "../core/ai-file";
 import type { AILogEntry } from "../core/ai-log";
 import { normalizeTableColumnWidths } from "../core/column-widths";
-import { findContactByEmail, parseContacts } from "../core/contact-parser";
+import {
+	findContactByEmail,
+	invalidStatusOf,
+	parseContacts,
+	usableEmails,
+} from "../core/contact-parser";
+import {
+	isInvalidStatus,
+	setEmailStatusInContent,
+	summarizeInvalidStatuses,
+	type EmailStatusValue,
+} from "../core/email-status";
 import {
 	advanceProgressValue,
 	applyContactLogToFrontmatter,
+	applyEffectiveContactProgress,
+	CONTACT_LOG_PROGRESS_EFFECTIVE,
 	CONTACT_LOG_PROGRESS_KEY,
 	CONTACT_LOG_PROGRESS_TARGET,
 	formatContactLogDate,
@@ -114,6 +127,24 @@ import {
 	shortLinkTarget,
 	toWikilink,
 } from "../core/wikilinks";
+import {
+	advanceBounceCursor,
+	bounceAccountKey,
+	BOUNCE_MAX_MESSAGES_PER_RUN,
+	clampBounceLookbackDays,
+	firstLookbackDate,
+	nextUidCursor,
+	recentlySentRecipients,
+	touchBounceCheck,
+	type SentRecordLike,
+} from "../core/bounce-state";
+import { parseBounceReport } from "../core/bounce-report";
+import {
+	describeImapFailure,
+	fetchInboxMessages,
+	imapTestConnection,
+	type ImapConfig,
+} from "../core/imap";
 import { AIClient, CanceledError } from "./ai-client";
 import { AILogStore } from "./ai-log-store";
 import { MailSender, type SendOutcome } from "./mail-sender";
@@ -123,18 +154,22 @@ import {
 	refreshBasesViews,
 } from "./bases-view";
 import { CustomerRepo } from "./customer-repo";
+import { createImapTransport } from "./imap-transport";
 import { migrateAILinks } from "./customer-links";
 import { EmailStore } from "./email-store";
 import { EmailListView } from "./email-list-view";
+import { InvalidEmailIndex } from "./invalid-email-index";
 import { KnowledgeLoader } from "./knowledge-loader";
 import type { OutreachPluginApi } from "./plugin-api";
 import { Pipeline } from "./pipeline";
 import {
 	DEFAULT_SETTINGS,
 	getConfigProblems,
+	getImapProblems,
 	getSmtpProblems,
 	normalizeChannelSettings,
 	normalizeSmtpSettings,
+	resolveImapAuth,
 	type Settings,
 } from "./settings";
 import { EmailOutreachSettingTab, type SettingsHost } from "./settings-tab";
@@ -158,6 +193,7 @@ const WORKBENCH_VIEW_TYPE = "email-outreach-workbench";
 const EMAIL_LIST_VIEW_TYPE = "email-outreach-emails";
 const SECRET_KEY = "email-outreach-api-key";
 const SMTP_SECRET_KEY = "email-outreach-smtp-password";
+const IMAP_SECRET_KEY = "email-outreach-imap-password";
 
 type SecretStorageLike = {
 	getSecret(key: string): string | null;
@@ -180,6 +216,7 @@ export default class EmailOutreachPlugin
 	state!: StateStore;
 	mailSender!: MailSender;
 	sendScheduler!: SendScheduler;
+	invalidIndex!: InvalidEmailIndex;
 	basesAvailable = false;
 
 	private selected = new Set<string>();
@@ -196,6 +233,11 @@ export default class EmailOutreachPlugin
 		await this.loadSettings();
 		this.initializeServices();
 		await this.loadDevStatus();
+		try {
+			await this.refreshInvalidIndex();
+		} catch (error) {
+			console.error("[email-outreach] 建立失效邮箱索引失败", error);
+		}
 
 		this.registerView(WORKBENCH_VIEW_TYPE, (leaf: WorkspaceLeaf) =>
 			new WorkbenchView(leaf, this),
@@ -258,6 +300,11 @@ export default class EmailOutreachPlugin
 			callback: () => void this.syncSentCustomersProgress(),
 		});
 		this.addCommand({
+			id: "check-bounces",
+			name: "立即检查退信（IMAP 收件箱）",
+			callback: () => void this.checkBounces({ manual: true }),
+		});
+		this.addCommand({
 			id: "test-smtp",
 			name: "测试 SMTP 连接",
 			callback: () => void this.testSmtp().then((message) => new Notice(message, 9000)),
@@ -273,6 +320,7 @@ export default class EmailOutreachPlugin
 		this.app.workspace.onLayoutReady(() => {
 			this.sendScheduler.trigger();
 			void this.migrateCustomerAILinks();
+			this.startBounceChecks();
 		});
 		this.registerDomEvent(window, "focus", () => this.sendScheduler.trigger());
 
@@ -369,6 +417,10 @@ export default class EmailOutreachPlugin
 				const customer = await this.resolveCustomer(aiFilePath, customerLink);
 				return customer?.path ?? null;
 			},
+			invalidStatusOf: (customerPath, email) =>
+				this.invalidIndex.readStatusFromFile(customerPath, email),
+			markInvalidEmail: (customerPath, email, kind) =>
+				this.markEmailInvalid(customerPath, email, kind),
 			notify: (message, timeout) => new Notice(message, timeout),
 			onFinished: () => {
 				this.repo.invalidate();
@@ -384,8 +436,22 @@ export default class EmailOutreachPlugin
 			listRows: () => this.emailStore.refresh(),
 			sendScheduled: (row) => this.mailSender.send(row, "scheduled"),
 			blockedKeys: (now) => this.mailSender.blockedKeys(now),
+			isEmailInvalid: (row) => this.isEmailInvalid(row),
 			notify: (message, timeout) => new Notice(message, timeout),
 		});
+		this.invalidIndex = new InvalidEmailIndex({
+			getSettings: () => this.settings,
+			adapter: this.adapter,
+		});
+	}
+
+	private invalidIndexDir = "";
+
+	/** 重建失效邮箱索引（客户笔记里的 `#邮箱状态/…` 标签），扫完刷新邮件列表。 */
+	private async refreshInvalidIndex(): Promise<void> {
+		this.invalidIndexDir = this.settings.customerDir.trim();
+		await this.invalidIndex.refresh();
+		await this.refreshEmailList();
 	}
 
 	private async loadDevStatus(): Promise<void> {
@@ -433,6 +499,9 @@ export default class EmailOutreachPlugin
 				if (this.isInside(file.path, this.settings.customerDir)) {
 					this.repo.invalidate();
 					this.scheduleWorkbenchRefresh();
+					void this.invalidIndex
+						.refreshFile(file.path)
+						.then(() => this.refreshEmailList());
 				}
 				if (this.isInside(file.path, this.settings.outputDir)) {
 					this.scheduleEmailRefresh();
@@ -447,6 +516,9 @@ export default class EmailOutreachPlugin
 				if (this.isInside(file.path, this.settings.customerDir)) {
 					this.repo.invalidate();
 					this.scheduleWorkbenchRefresh();
+					void this.invalidIndex
+						.refreshFile(file.path)
+						.then(() => this.refreshEmailList());
 				}
 			}),
 		);
@@ -544,6 +616,8 @@ export default class EmailOutreachPlugin
 				if (key) this.settings.apiKey = key;
 				const smtpPassword = secret.getSecret(SMTP_SECRET_KEY);
 				if (smtpPassword) this.settings.smtpPassword = smtpPassword;
+				const imapPassword = secret.getSecret(IMAP_SECRET_KEY);
+				if (imapPassword) this.settings.imapPassword = imapPassword;
 			} catch (error) {
 				console.error("[email-outreach] 读取 secretStorage 失败", error);
 			}
@@ -609,8 +683,16 @@ export default class EmailOutreachPlugin
 					} else {
 						secret.setSecret(SMTP_SECRET_KEY, "");
 					}
+					if (this.settings.imapPassword) {
+						secret.setSecret(IMAP_SECRET_KEY, this.settings.imapPassword);
+					} else if (secret.deleteSecret) {
+						secret.deleteSecret(IMAP_SECRET_KEY);
+					} else {
+						secret.setSecret(IMAP_SECRET_KEY, "");
+					}
 					payload.apiKey = "";
 					payload.smtpPassword = "";
+					payload.imapPassword = "";
 				} catch (error) {
 					console.error("[email-outreach] 写入 secretStorage 失败", error);
 				}
@@ -620,12 +702,26 @@ export default class EmailOutreachPlugin
 		await this.saveChain;
 		// 设置变了（服务器/退避原因都变了），清掉发送退避，立刻可重试。
 		this.mailSender?.resetFailures();
+		// 客户目录可能变了：失效邮箱索引跟着重建（目录没变就不重扫）。
+		if (
+			this.invalidIndex &&
+			this.settings.customerDir.trim() !== this.invalidIndexDir
+		) {
+			void this.refreshInvalidIndex().catch((error: unknown) =>
+				console.error("[email-outreach] 重建失效邮箱索引失败", error),
+			);
+		}
 		// 刚打开自动发送 / 刚填好 SMTP 时不必等下一轮轮询。
 		this.sendScheduler?.trigger();
 	}
 
 	async clearSmtpPassword(): Promise<void> {
 		this.settings.smtpPassword = "";
+		await this.saveSettings();
+	}
+
+	async clearImapPassword(): Promise<void> {
+		this.settings.imapPassword = "";
 		await this.saveSettings();
 	}
 
@@ -887,11 +983,274 @@ export default class EmailOutreachPlugin
 					this.writeCustomerContent(path, content),
 				roleHistory: () => this.settings.contactRoleHistory.slice(),
 				rememberRole: (role) => this.rememberContactRole(role),
+				onEffectiveContact: () => this.promoteProgressToEffective(record.path),
 			},
 			() => {
 				void this.openFile(record.path);
 			},
 		).open();
+	}
+
+	/**
+	 * 联系人里某个邮箱被标了 `#有效沟通`：把客户进度改成 `3.有效沟通`。
+	 * 只向前推（已到报价/样品/订单等不动），不改最近联系时间，也不动其它字段。
+	 */
+	private async promoteProgressToEffective(
+		customerPath: string,
+	): Promise<void> {
+		let changed = false;
+		let previous = "";
+		try {
+			await this.adapter.updateFrontmatter(customerPath, (frontmatter) => {
+				const result = applyEffectiveContactProgress(frontmatter);
+				changed = result.changed;
+				previous = result.previous;
+			});
+		} catch (error) {
+			new Notice(
+				`写客户进度失败：${
+					error instanceof Error ? error.message : String(error)
+				}`,
+				9000,
+			);
+			return;
+		}
+		if (changed) {
+			new Notice(
+				`已把客户进度${previous ? `从「${previous}」` : ""}改为「${CONTACT_LOG_PROGRESS_EFFECTIVE}」`,
+			);
+		} else if (previous) {
+			new Notice(`客户进度已是「${previous}」，未改动`);
+		}
+		this.repo.invalidate();
+		this.refreshWorkbenchViews();
+		await this.refreshEmailList();
+	}
+
+	// ------------------------------------------------------- 收件（IMAP）查退信
+
+	private bounceCheckInFlight: Promise<string> | null = null;
+
+	/** 启动后查一次 + 之后每 30 分钟查一次（都可以在设置里关掉）。 */
+	private startBounceChecks(): void {
+		const run = (): void => {
+			if (!this.settings.imapEnabled) return;
+			void this.checkBounces().catch((error: unknown) => {
+				console.error("[email-outreach] 检查退信失败", error);
+			});
+		};
+		run();
+		this.registerInterval(window.setInterval(run, 30 * 60 * 1000));
+	}
+
+	private imapConfig(): ImapConfig | null {
+		const settings = this.settings;
+		if (getImapProblems(settings).length > 0) return null;
+		const auth = resolveImapAuth(settings);
+		return {
+			host: settings.imapHost.trim(),
+			port: settings.imapPort,
+			security: settings.imapSecurity,
+			username: auth.username,
+			password: auth.password,
+			timeoutMs: settings.smtpTimeoutMs,
+			clientName:
+				settings.smtpFromEmail.trim().split("@")[1]?.trim() ||
+				"obsidian-email-outreach",
+		};
+	}
+
+	/** 设置页「测试连接」：登录 → 打开 INBOX，返回一句话结果。 */
+	async testImap(): Promise<string> {
+		const problems = getImapProblems(this.settings);
+		if (problems.length > 0) {
+			return `IMAP 尚未配置完整：${problems.map((item) => item.label).join("、")}`;
+		}
+		const config = this.imapConfig();
+		if (!config) return "IMAP 配置不完整";
+		try {
+			await imapTestConnection(await createImapTransport(config), config);
+			return `IMAP 连接成功（${config.host}:${config.port}，已登录 ${config.username}）`;
+		} catch (error) {
+			return describeImapFailure(error).message;
+		}
+	}
+
+	/** 设置页按钮 / 命令面板：手动检查一次退信。 */
+	async checkBouncesNow(): Promise<string> {
+		return await this.checkBounces({ manual: true });
+	}
+
+	/**
+	 * 读 INBOX 最近（或上次之后）的邮件，只解析退信，把认出的失效地址写进客户笔记的
+	 * `#邮箱状态/…` 标签。返回一句话结果（也会在手动/有新标记时弹 Notice）。
+	 */
+	async checkBounces(options: { manual?: boolean } = {}): Promise<string> {
+		if (this.bounceCheckInFlight) return await this.bounceCheckInFlight;
+		const promise = this.runBounceCheck(options);
+		this.bounceCheckInFlight = promise;
+		try {
+			return await promise;
+		} finally {
+			this.bounceCheckInFlight = null;
+		}
+	}
+
+	private async runBounceCheck(options: { manual?: boolean }): Promise<string> {
+		const problems = getImapProblems(this.settings);
+		if (problems.length > 0) {
+			const message = `IMAP 收件尚未配置完整：${problems
+				.map((item) => item.label)
+				.join("、")}`;
+			if (options.manual) new Notice(message, 9000);
+			return message;
+		}
+		const config = this.imapConfig();
+		if (!config) return "IMAP 配置不完整";
+		if (this.running) {
+			const message = "生成任务正在运行，稍后再检查退信";
+			if (options.manual) new Notice(message);
+			return message;
+		}
+
+		const now = new Date();
+		const lookbackDays = clampBounceLookbackDays(this.settings.bounceLookbackDays);
+		const cutoff = firstLookbackDate(now, lookbackDays);
+		// 只查「最近 N 天内真的发过邮件、而且还没被标失效」的地址：
+		// 没发过的不去查，已经标过的不重复查。
+		const candidates = this.bounceCandidates(cutoff);
+		const key = bounceAccountKey(config.username, config.host);
+		const state = await this.state.loadBounceCheckState();
+		const sinceUid = nextUidCursor(state, key);
+		let result;
+		try {
+			result = await fetchInboxMessages(
+				await createImapTransport(config),
+				config,
+				{
+					sinceUid,
+					sinceDate: cutoff,
+					limit: BOUNCE_MAX_MESSAGES_PER_RUN,
+				},
+			);
+		} catch (error) {
+			const failure = describeImapFailure(error);
+			console.error("[email-outreach] 检查退信失败", error);
+			const message = `检查退信失败：${failure.message}`;
+			if (options.manual) new Notice(message, 10000);
+			return message;
+		}
+
+		// 认出退信里的地址 → 状态（同一个地址只取第一条判定）。
+		const found = new Map<string, EmailStatusValue>();
+		for (const message of result.messages) {
+			for (const entry of parseBounceReport(message.raw)) {
+				if (!found.has(entry.address)) found.set(entry.address, entry.status);
+			}
+		}
+		const marked: Array<{ address: string; status: EmailStatusValue }> = [];
+		let skipped = 0;
+		for (const [address, status] of found) {
+			if (!candidates.has(address)) {
+				skipped++;
+				continue;
+			}
+			const customers = await this.markBouncesForAddress(address, status);
+			if (customers.length > 0) marked.push({ address, status });
+			else skipped++;
+		}
+
+		// 只有这一轮真的读完、写完才推进进度。
+		const nextState =
+			result.lastUid !== null
+				? advanceBounceCursor(state, key, result.lastUid)
+				: touchBounceCheck(state, key);
+		await this.state.saveBounceCheckState(nextState);
+
+		const checked = result.messages.length;
+		const skippedNote =
+			skipped > 0
+				? `（跳过 ${skipped} 个超出最近 ${lookbackDays} 天发信范围或已标记的地址）`
+				: "";
+		const message =
+			checked === 0
+				? "收件箱里没有需要检查的新邮件"
+				: marked.length > 0
+					? `已从 ${checked} 封退信里标记 ${marked.length} 个失效邮箱：${marked
+							.map((item) => `${item.address}（${item.status}）`)
+							.join("、")}${skippedNote}`
+					: `检查了 ${checked} 封邮件，没有新的失效邮箱${skippedNote}`;
+		if (options.manual || marked.length > 0) {
+			new Notice(message, marked.length > 0 || options.manual ? 9000 : undefined);
+		}
+		if (marked.length > 0) {
+			this.repo.invalidate();
+			this.refreshWorkbenchViews();
+			await this.refreshEmailList();
+		}
+		return message;
+	}
+
+	/**
+	 * 退信检查的候选地址：最近（`cutoff` 之后）真的发过邮件、且当前还没被标失效的。
+	 * 已经标记过的不再重复查。
+	 */
+	private bounceCandidates(cutoff: Date): Set<string> {
+		const records: SentRecordLike[] = [];
+		for (const { file } of this.emailStore.listFiles()) {
+			for (const record of file.emails) {
+				records.push({
+					email: record.email,
+					sent: record.sent,
+					sentAt: record.sentAt,
+				});
+			}
+		}
+		const recent = recentlySentRecipients(records, cutoff);
+		const alreadyInvalid = new Set(
+			this.invalidIndex.allMarks().map((mark) => mark.email),
+		);
+		const out = new Set<string>();
+		for (const email of recent) {
+			if (alreadyInvalid.has(email)) continue;
+			out.add(email);
+		}
+		return out;
+	}
+
+	/** 把某个失效地址写进所有含它的客户笔记（返回被改动的客户名）。 */
+	private async markBouncesForAddress(
+		address: string,
+		status: EmailStatusValue,
+	): Promise<string[]> {
+		const dir = normalizeDir(this.settings.customerDir);
+		if (!dir) return [];
+		const target = address.trim().toLowerCase();
+		const touched: string[] = [];
+		for (const file of this.adapter.listMarkdown(dir)) {
+			let content: string;
+			try {
+				content = await this.adapter.read(file.path);
+			} catch {
+				continue;
+			}
+			const parsed = parseContacts(content);
+			const hasEmail = parsed.contacts.some((contact) =>
+				contact.emails.some((item) => item.toLowerCase() === target),
+			);
+			if (!hasEmail) continue;
+			// 已经有失效状态就不重复写（保留原来的分类）。
+			const alreadyInvalid = parsed.contacts.some(
+				(contact) => invalidStatusOf(contact, target) !== null,
+			);
+			if (alreadyInvalid) continue;
+			const result = setEmailStatusInContent(content, target, status);
+			if (!result.changed) continue;
+			await this.adapter.write(file.path, result.content);
+			await this.invalidIndex.refreshFile(file.path);
+			touched.push(file.basename.replace(/\.md$/i, ""));
+		}
+		return touched;
 	}
 
 	openEmailDetail(key: string): void {
@@ -1291,13 +1650,13 @@ export default class EmailOutreachPlugin
 			record.email,
 			record.contact,
 		);
-		if (!focusContact || focusContact.emails.length === 0) {
-			throw new Error("找不到原邮件联系人，无法重新生成");
+		if (!focusContact || usableEmails(focusContact).length === 0) {
+			throw new Error("找不到原邮件联系人的可用邮箱，无法重新生成（若邮箱被标了失效状态请先改掉标签）");
 		}
 		const validationContext = {
 			contactIds: new Set(contacts.map((contact) => contact.id)),
 			contactEmails: new Map(
-				contacts.map((contact) => [contact.id, contact.emails]),
+				contacts.map((contact) => [contact.id, usableEmails(contact)]),
 			),
 			maxBodyChars: 8000,
 		};
@@ -1389,7 +1748,7 @@ export default class EmailOutreachPlugin
 			language: draft.language,
 			languageLabel: languageLabel(draft.language),
 			contact: focusContact.raw,
-			email: focusContact.emails[0]!,
+			email: usableEmails(focusContact)[0]!,
 			suggestedTime: plan.suggestedTime,
 			timezone: plan.timezone,
 			timeReason: plan.timeReason,
@@ -1422,6 +1781,19 @@ export default class EmailOutreachPlugin
 			return false;
 		}
 		const customer = await this.resolveCustomer(row.filePath, link);
+		if (customer) {
+			const invalidStatus = await this.invalidIndex.readStatusFromFile(
+				customer.path,
+				diskRecord.email,
+			);
+			if (invalidStatus) {
+				new Notice(
+					`收件邮箱 ${diskRecord.email} 已标记失效（${invalidStatus}），无法验收；先到客户笔记联系人区段改掉 #邮箱状态 标签`,
+					10000,
+				);
+				return false;
+			}
+		}
 		const resolveFromCustomer = (target: string): string | null =>
 			this.adapter.resolveLinkPath(target, customer?.path ?? row.filePath);
 		const linkTarget = shortLinkTarget(row.filePath, resolveFromCustomer);
@@ -1449,7 +1821,7 @@ export default class EmailOutreachPlugin
 			row.filePath,
 			contact,
 		);
-		const alternateEmails = (contact?.emails ?? []).filter(
+		const alternateEmails = (contact ? usableEmails(contact) : []).filter(
 			(address) =>
 				address.toLowerCase() !==
 				(diskRecord.email ?? "").toLowerCase(),
@@ -1667,6 +2039,7 @@ export default class EmailOutreachPlugin
 		const due = selectDueEmails(rows, {
 			now,
 			excludeKeys: this.mailSender.blockedKeys(now),
+			isEmailInvalid: (row) => this.isEmailInvalid(row),
 		});
 		if (due.length === 0) {
 			new Notice("没有到期的开发邮件（已验收且建议发送时间已到的邮件才会出现在这里）");
@@ -1721,16 +2094,36 @@ export default class EmailOutreachPlugin
 		pending: number;
 		unsendable: number;
 		legacy: number;
+		/** 邮箱被标失效状态的已验收未发送邮件数，及按状态的明细。 */
+		suppressed: number;
+		suppressedSummary: string;
 		nextAt: Date | null;
 		sending: Set<string>;
 	} {
 		const rows = this.emailStore.getRows();
 		const blocked = this.mailSender?.blockedKeys() ?? new Set<string>();
+		const invalidRows = rows.filter(
+			(row) =>
+				row.record.status === "Accepted" &&
+				!row.record.sent &&
+				this.isEmailInvalid(row),
+		);
+		const suppressedSummary = summarizeInvalidStatuses(
+			invalidRows.map((row) => ({
+				status: this.emailInvalidStatus(row) ?? "失效",
+			})),
+		);
 		return {
 			pending: countPendingSends(rows),
 			unsendable: countUnsendableAccepted(rows),
 			legacy: countLegacyAcceptedSends(rows),
-			nextAt: nextDueAt(rows, blocked),
+			suppressed: invalidRows.length,
+			suppressedSummary,
+			nextAt: nextDueAt(
+				rows,
+				blocked,
+				(row) => this.isEmailInvalid(row),
+			),
 			sending: this.mailSender?.sendingKeys() ?? new Set<string>(),
 		};
 	}
@@ -1740,7 +2133,51 @@ export default class EmailOutreachPlugin
 	}
 
 	isEmailSendable(row: EmailRow): boolean {
-		return isSendable(row) && !this.mailSender.sendingKeys().has(row.key);
+		return (
+			isSendable(row) &&
+			!this.mailSender.sendingKeys().has(row.key) &&
+			!this.isEmailInvalid(row)
+		);
+	}
+
+	/** 该邮件收件邮箱在客户笔记里是否被标了失效状态（查索引）。 */
+	isEmailInvalid(row: EmailRow): boolean {
+		return this.emailInvalidStatus(row) !== null;
+	}
+
+	/** 失效状态（未标记或有效沟通返回 null）；列表徒标与统计用索引，不读盘。 */
+	emailInvalidStatus(row: EmailRow): EmailStatusValue | null {
+		return this.invalidIndex.statusForCustomer(row.customerName, row.record.email);
+	}
+
+	/** 写客户笔记里的邮箱状态标签（status=null 表示去掉标记），并更新索引。 */
+	async markEmailInvalid(
+		customerPath: string,
+		email: string,
+		status: EmailStatusValue | null,
+	): Promise<{ changed: boolean; reason: string | null }> {
+		let content: string;
+		try {
+			content = await this.adapter.read(customerPath);
+		} catch (error) {
+			return {
+				changed: false,
+				reason: `读取客户笔记失败：${
+					error instanceof Error ? error.message : String(error)
+				}`,
+			};
+		}
+		const result = setEmailStatusInContent(content, email, status);
+		if (result.changed) {
+			await this.adapter.write(customerPath, result.content);
+		}
+		await this.invalidIndex.refreshFile(customerPath);
+		if (result.changed) {
+			this.repo.invalidate();
+			this.refreshWorkbenchViews();
+			await this.refreshEmailList();
+		}
+		return { changed: result.changed, reason: result.reason };
 	}
 
 	isEmailDue(row: EmailRow): boolean {
@@ -2468,13 +2905,23 @@ export default class EmailOutreachPlugin
 		let unreadable = 0;
 		let parseWarnings = 0;
 		let totalContacts = 0;
+		const invalidMarks: Array<{ status: EmailStatusValue }> = [];
 		for (const record of records) {
 			try {
 				const payload = await this.repo.load(record, 2000);
 				if (payload.contacts.headingFound) withHeading++;
 				totalContacts += payload.contacts.contacts.length;
-				if (payload.contacts.contacts.some((contact) => contact.emails.length > 0)) {
+				if (
+					payload.contacts.contacts.some(
+						(contact) => usableEmails(contact).length > 0,
+					)
+				) {
 					withEmail++;
+				}
+				for (const contact of payload.contacts.contacts) {
+					for (const mark of contact.emailStatuses) {
+						if (isInvalidStatus(mark.status)) invalidMarks.push(mark);
+					}
 				}
 				parseWarnings += payload.contacts.warnings.length;
 			} catch {
@@ -2482,6 +2929,9 @@ export default class EmailOutreachPlugin
 			}
 		}
 		lines.push(`[联系人] 有联系人区段 ${withHeading} 家；有可用邮箱 ${withEmail} 家；联系人条目 ${totalContacts} 个`);
+		lines.push(
+			`[失效邮箱] 共 ${invalidMarks.length} 个${invalidMarks.length > 0 ? `（${summarizeInvalidStatuses(invalidMarks)}）` : ""}`,
+		);
 		lines.push(`[联系人] 解析提示 ${parseWarnings} 条；读取失败 ${unreadable} 个文件`);
 
 		lines.push("");
@@ -2508,6 +2958,19 @@ export default class EmailOutreachPlugin
 				`[SMTP] 连接测试：${connection.ok ? "成功" : "失败"} — ${connection.message}`,
 			);
 		}
+		lines.push("");
+		lines.push("[收件（IMAP）查退信]");
+		const imapProblems = getImapProblems(this.settings);
+		lines.push(
+			`[IMAP] 配置：${imapProblems.length === 0 ? "完整" : `缺失 ${imapProblems.length} 项`}；自动检查：${this.settings.imapEnabled ? "已开启" : "已关闭"}`,
+		);
+		for (const problem of imapProblems) {
+			lines.push(`  - ${problem.label}：${problem.message}`);
+		}
+		const bounceState = await this.state.loadBounceCheckState();
+		lines.push(
+			`[IMAP] 已记录的检查进度：${Object.keys(bounceState.accounts).length} 个账号`,
+		);
 		const sendStatus = this.getSendStatus();
 		lines.push(
 			`[发送] 待发送 ${sendStatus.pending} 封；无可用发送时间 ${sendStatus.unsendable} 封；自动发送：${this.settings.autoSendEnabled ? "已开启" : "已关闭"}`,

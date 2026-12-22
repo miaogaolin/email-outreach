@@ -140,3 +140,25 @@ test("旧版本已验收但没有 auto_send 的邮件不自动发送，只能手
 	assertEqual(hasAutoSendEligibility(fresh), true, "新验收邮件有资格");
 	assertEqual(selectDueEmails([old, fresh], { now: AFTER_DUE }).length, 1, "只发新验收的");
 });
+
+test("收件邮箱失效的邮件不进入到期队列，也不算下一封到期", () => {
+	const invalid = row("001");
+	const ok = row("002");
+	const isEmailInvalid = (candidate: EmailRow): boolean =>
+		candidate.key === invalid.key;
+	assertEqual(
+		selectDueEmails([invalid, ok], { now: AFTER_DUE, isEmailInvalid }).length,
+		1,
+		"只选可用的那封",
+	);
+	assertEqual(
+		nextDueAt([invalid], undefined, isEmailInvalid),
+		null,
+		"下一封到期不算失效邮件",
+	);
+	assertEqual(
+		selectDueEmails([invalid], { now: AFTER_DUE }).length,
+		1,
+		"不传回调时行为不变",
+	);
+});

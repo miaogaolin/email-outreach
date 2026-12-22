@@ -198,6 +198,7 @@ test("重新生成时提示词聚焦原联系人", () => {
 				name: "Daniel Mueller",
 				role: "采购",
 				emails: ["daniel@airgas.com"],
+				emailStatuses: [],
 				phones: [],
 				links: [],
 				notes: [],

@@ -1,4 +1,11 @@
 import { isoNow, joinPath, sanitizeFileName } from "../core/filenames";
+import {
+	BOUNCE_CHECK_FILE_NAME,
+	emptyBounceCheckState,
+	parseBounceCheckState,
+	serializeBounceCheckState,
+	type BounceCheckState,
+} from "../core/bounce-state";
 import { parseCustomerStatusFile, parseRunStatusFile } from "../core/run-status";
 import type { DevStatusMap, RunStatusFile } from "../core/types";
 import { VaultAdapter } from "./vault-adapter";
@@ -97,6 +104,32 @@ export class StateStore {
 		} catch (error) {
 			console.error("[email-outreach] 读取每客户开发状态失败", error);
 			return null;
+		}
+	}
+
+	/** 退信检查进度（`.state/bounce-check.json`）；读不到返回空状态。 */
+	async loadBounceCheckState(): Promise<BounceCheckState> {
+		if (!this.getOutputDir().trim()) return emptyBounceCheckState();
+		try {
+			const raw = await this.adapter.readStateFile(
+				joinPath(this.dir(), ".state", BOUNCE_CHECK_FILE_NAME),
+			);
+			return parseBounceCheckState(raw);
+		} catch (error) {
+			console.error("[email-outreach] 读取退信检查进度失败", error);
+			return emptyBounceCheckState();
+		}
+	}
+
+	async saveBounceCheckState(state: BounceCheckState): Promise<void> {
+		if (!this.getOutputDir().trim()) return;
+		try {
+			await this.adapter.writeStateFile(
+				joinPath(this.dir(), ".state", BOUNCE_CHECK_FILE_NAME),
+				serializeBounceCheckState(state),
+			);
+		} catch (error) {
+			console.error("[email-outreach] 保存退信检查进度失败", error);
 		}
 	}
 }

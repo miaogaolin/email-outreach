@@ -21,6 +21,7 @@ const obsidian_1 = require("obsidian");
 const ai_file_1 = require("src/core/ai-file.ts");
 const column_widths_1 = require("src/core/column-widths.ts");
 const contact_parser_1 = require("src/core/contact-parser.ts");
+const email_status_1 = require("src/core/email-status.ts");
 const contact_log_1 = require("src/core/contact-log.ts");
 const filters_1 = require("src/core/filters.ts");
 const generation_1 = require("src/core/generation.ts");
@@ -38,15 +39,20 @@ const send_queue_1 = require("src/core/send-queue.ts");
 const send_time_1 = require("src/core/send-time.ts");
 const types_1 = require("src/core/types.ts");
 const wikilinks_1 = require("src/core/wikilinks.ts");
+const bounce_state_1 = require("src/core/bounce-state.ts");
+const bounce_report_1 = require("src/core/bounce-report.ts");
+const imap_1 = require("src/core/imap.ts");
 const ai_client_1 = require("src/obsidian/ai-client.ts");
 const ai_log_store_1 = require("src/obsidian/ai-log-store.ts");
 const mail_sender_1 = require("src/obsidian/mail-sender.ts");
 const send_scheduler_1 = require("src/obsidian/send-scheduler.ts");
 const bases_view_1 = require("src/obsidian/bases-view.ts");
 const customer_repo_1 = require("src/obsidian/customer-repo.ts");
+const imap_transport_1 = require("src/obsidian/imap-transport.ts");
 const customer_links_1 = require("src/obsidian/customer-links.ts");
 const email_store_1 = require("src/obsidian/email-store.ts");
 const email_list_view_1 = require("src/obsidian/email-list-view.ts");
+const invalid_email_index_1 = require("src/obsidian/invalid-email-index.ts");
 const knowledge_loader_1 = require("src/obsidian/knowledge-loader.ts");
 const pipeline_1 = require("src/obsidian/pipeline.ts");
 const settings_1 = require("src/obsidian/settings.ts");
@@ -65,6 +71,7 @@ const WORKBENCH_VIEW_TYPE = "email-outreach-workbench";
 const EMAIL_LIST_VIEW_TYPE = "email-outreach-emails";
 const SECRET_KEY = "email-outreach-api-key";
 const SMTP_SECRET_KEY = "email-outreach-smtp-password";
+const IMAP_SECRET_KEY = "email-outreach-imap-password";
 class EmailOutreachPlugin extends obsidian_1.Plugin {
     constructor() {
         super(...arguments);
@@ -78,11 +85,20 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         this.running = false;
         this.reminderCheckTimers = new Map();
         this.reminderCheckInFlight = new Set();
+        this.invalidIndexDir = "";
+        // ------------------------------------------------------- 收件（IMAP）查退信
+        this.bounceCheckInFlight = null;
     }
     async onload() {
         await this.loadSettings();
         this.initializeServices();
         await this.loadDevStatus();
+        try {
+            await this.refreshInvalidIndex();
+        }
+        catch (error) {
+            console.error("[email-outreach] 建立失效邮箱索引失败", error);
+        }
         this.registerView(WORKBENCH_VIEW_TYPE, (leaf) => new workbench_view_1.WorkbenchView(leaf, this));
         this.registerView(EMAIL_LIST_VIEW_TYPE, (leaf) => new email_list_view_1.EmailListView(leaf, this));
         // 渲染时给 WhatsApp 电话旁加跳转链接，不改写 Markdown 正文。
@@ -136,6 +152,11 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             callback: () => void this.syncSentCustomersProgress(),
         });
         this.addCommand({
+            id: "check-bounces",
+            name: "立即检查退信（IMAP 收件箱）",
+            callback: () => void this.checkBounces({ manual: true }),
+        });
+        this.addCommand({
             id: "test-smtp",
             name: "测试 SMTP 连接",
             callback: () => void this.testSmtp().then((message) => new obsidian_1.Notice(message, 9000)),
@@ -148,6 +169,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         this.app.workspace.onLayoutReady(() => {
             this.sendScheduler.trigger();
             void this.migrateCustomerAILinks();
+            this.startBounceChecks();
         });
         this.registerDomEvent(window, "focus", () => this.sendScheduler.trigger());
         if (this.settings.workbenchMode !== "builtin") {
@@ -223,6 +245,8 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
                 const customer = await this.resolveCustomer(aiFilePath, customerLink);
                 return (_a = customer === null || customer === void 0 ? void 0 : customer.path) !== null && _a !== void 0 ? _a : null;
             },
+            invalidStatusOf: (customerPath, email) => this.invalidIndex.readStatusFromFile(customerPath, email),
+            markInvalidEmail: (customerPath, email, kind) => this.markEmailInvalid(customerPath, email, kind),
             notify: (message, timeout) => new obsidian_1.Notice(message, timeout),
             onFinished: () => {
                 this.repo.invalidate();
@@ -237,8 +261,19 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             listRows: () => this.emailStore.refresh(),
             sendScheduled: (row) => this.mailSender.send(row, "scheduled"),
             blockedKeys: (now) => this.mailSender.blockedKeys(now),
+            isEmailInvalid: (row) => this.isEmailInvalid(row),
             notify: (message, timeout) => new obsidian_1.Notice(message, timeout),
         });
+        this.invalidIndex = new invalid_email_index_1.InvalidEmailIndex({
+            getSettings: () => this.settings,
+            adapter: this.adapter,
+        });
+    }
+    /** 重建失效邮箱索引（客户笔记里的 `#邮箱状态/…` 标签），扫完刷新邮件列表。 */
+    async refreshInvalidIndex() {
+        this.invalidIndexDir = this.settings.customerDir.trim();
+        await this.invalidIndex.refresh();
+        await this.refreshEmailList();
     }
     async loadDevStatus() {
         var _a;
@@ -284,6 +319,9 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             if (this.isInside(file.path, this.settings.customerDir)) {
                 this.repo.invalidate();
                 this.scheduleWorkbenchRefresh();
+                void this.invalidIndex
+                    .refreshFile(file.path)
+                    .then(() => this.refreshEmailList());
             }
             if (this.isInside(file.path, this.settings.outputDir)) {
                 this.scheduleEmailRefresh();
@@ -296,6 +334,9 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             if (this.isInside(file.path, this.settings.customerDir)) {
                 this.repo.invalidate();
                 this.scheduleWorkbenchRefresh();
+                void this.invalidIndex
+                    .refreshFile(file.path)
+                    .then(() => this.refreshEmailList());
             }
         }));
         this.registerEvent(this.app.vault.on("modify", (file) => {
@@ -391,6 +432,9 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
                 const smtpPassword = secret.getSecret(SMTP_SECRET_KEY);
                 if (smtpPassword)
                     this.settings.smtpPassword = smtpPassword;
+                const imapPassword = secret.getSecret(IMAP_SECRET_KEY);
+                if (imapPassword)
+                    this.settings.imapPassword = imapPassword;
             }
             catch (error) {
                 console.error("[email-outreach] 读取 secretStorage 失败", error);
@@ -460,8 +504,18 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
                     else {
                         secret.setSecret(SMTP_SECRET_KEY, "");
                     }
+                    if (this.settings.imapPassword) {
+                        secret.setSecret(IMAP_SECRET_KEY, this.settings.imapPassword);
+                    }
+                    else if (secret.deleteSecret) {
+                        secret.deleteSecret(IMAP_SECRET_KEY);
+                    }
+                    else {
+                        secret.setSecret(IMAP_SECRET_KEY, "");
+                    }
                     payload.apiKey = "";
                     payload.smtpPassword = "";
+                    payload.imapPassword = "";
                 }
                 catch (error) {
                     console.error("[email-outreach] 写入 secretStorage 失败", error);
@@ -472,11 +526,20 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         await this.saveChain;
         // 设置变了（服务器/退避原因都变了），清掉发送退避，立刻可重试。
         (_a = this.mailSender) === null || _a === void 0 ? void 0 : _a.resetFailures();
+        // 客户目录可能变了：失效邮箱索引跟着重建（目录没变就不重扫）。
+        if (this.invalidIndex &&
+            this.settings.customerDir.trim() !== this.invalidIndexDir) {
+            void this.refreshInvalidIndex().catch((error) => console.error("[email-outreach] 重建失效邮箱索引失败", error));
+        }
         // 刚打开自动发送 / 刚填好 SMTP 时不必等下一轮轮询。
         (_b = this.sendScheduler) === null || _b === void 0 ? void 0 : _b.trigger();
     }
     async clearSmtpPassword() {
         this.settings.smtpPassword = "";
+        await this.saveSettings();
+    }
+    async clearImapPassword() {
+        this.settings.imapPassword = "";
         await this.saveSettings();
     }
     async clearApiKey() {
@@ -703,9 +766,252 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             writeCustomerContent: (path, content) => this.writeCustomerContent(path, content),
             roleHistory: () => this.settings.contactRoleHistory.slice(),
             rememberRole: (role) => this.rememberContactRole(role),
+            onEffectiveContact: () => this.promoteProgressToEffective(record.path),
         }, () => {
             void this.openFile(record.path);
         }).open();
+    }
+    /**
+     * 联系人里某个邮箱被标了 `#有效沟通`：把客户进度改成 `3.有效沟通`。
+     * 只向前推（已到报价/样品/订单等不动），不改最近联系时间，也不动其它字段。
+     */
+    async promoteProgressToEffective(customerPath) {
+        let changed = false;
+        let previous = "";
+        try {
+            await this.adapter.updateFrontmatter(customerPath, (frontmatter) => {
+                const result = (0, contact_log_1.applyEffectiveContactProgress)(frontmatter);
+                changed = result.changed;
+                previous = result.previous;
+            });
+        }
+        catch (error) {
+            new obsidian_1.Notice(`写客户进度失败：${error instanceof Error ? error.message : String(error)}`, 9000);
+            return;
+        }
+        if (changed) {
+            new obsidian_1.Notice(`已把客户进度${previous ? `从「${previous}」` : ""}改为「${contact_log_1.CONTACT_LOG_PROGRESS_EFFECTIVE}」`);
+        }
+        else if (previous) {
+            new obsidian_1.Notice(`客户进度已是「${previous}」，未改动`);
+        }
+        this.repo.invalidate();
+        this.refreshWorkbenchViews();
+        await this.refreshEmailList();
+    }
+    /** 启动后查一次 + 之后每 30 分钟查一次（都可以在设置里关掉）。 */
+    startBounceChecks() {
+        const run = () => {
+            if (!this.settings.imapEnabled)
+                return;
+            void this.checkBounces().catch((error) => {
+                console.error("[email-outreach] 检查退信失败", error);
+            });
+        };
+        run();
+        this.registerInterval(window.setInterval(run, 30 * 60 * 1000));
+    }
+    imapConfig() {
+        var _a;
+        const settings = this.settings;
+        if ((0, settings_1.getImapProblems)(settings).length > 0)
+            return null;
+        const auth = (0, settings_1.resolveImapAuth)(settings);
+        return {
+            host: settings.imapHost.trim(),
+            port: settings.imapPort,
+            security: settings.imapSecurity,
+            username: auth.username,
+            password: auth.password,
+            timeoutMs: settings.smtpTimeoutMs,
+            clientName: ((_a = settings.smtpFromEmail.trim().split("@")[1]) === null || _a === void 0 ? void 0 : _a.trim()) ||
+                "obsidian-email-outreach",
+        };
+    }
+    /** 设置页「测试连接」：登录 → 打开 INBOX，返回一句话结果。 */
+    async testImap() {
+        const problems = (0, settings_1.getImapProblems)(this.settings);
+        if (problems.length > 0) {
+            return `IMAP 尚未配置完整：${problems.map((item) => item.label).join("、")}`;
+        }
+        const config = this.imapConfig();
+        if (!config)
+            return "IMAP 配置不完整";
+        try {
+            await (0, imap_1.imapTestConnection)(await (0, imap_transport_1.createImapTransport)(config), config);
+            return `IMAP 连接成功（${config.host}:${config.port}，已登录 ${config.username}）`;
+        }
+        catch (error) {
+            return (0, imap_1.describeImapFailure)(error).message;
+        }
+    }
+    /** 设置页按钮 / 命令面板：手动检查一次退信。 */
+    async checkBouncesNow() {
+        return await this.checkBounces({ manual: true });
+    }
+    /**
+     * 读 INBOX 最近（或上次之后）的邮件，只解析退信，把认出的失效地址写进客户笔记的
+     * `#邮箱状态/…` 标签。返回一句话结果（也会在手动/有新标记时弹 Notice）。
+     */
+    async checkBounces(options = {}) {
+        if (this.bounceCheckInFlight)
+            return await this.bounceCheckInFlight;
+        const promise = this.runBounceCheck(options);
+        this.bounceCheckInFlight = promise;
+        try {
+            return await promise;
+        }
+        finally {
+            this.bounceCheckInFlight = null;
+        }
+    }
+    async runBounceCheck(options) {
+        const problems = (0, settings_1.getImapProblems)(this.settings);
+        if (problems.length > 0) {
+            const message = `IMAP 收件尚未配置完整：${problems
+                .map((item) => item.label)
+                .join("、")}`;
+            if (options.manual)
+                new obsidian_1.Notice(message, 9000);
+            return message;
+        }
+        const config = this.imapConfig();
+        if (!config)
+            return "IMAP 配置不完整";
+        if (this.running) {
+            const message = "生成任务正在运行，稍后再检查退信";
+            if (options.manual)
+                new obsidian_1.Notice(message);
+            return message;
+        }
+        const now = new Date();
+        const lookbackDays = (0, bounce_state_1.clampBounceLookbackDays)(this.settings.bounceLookbackDays);
+        const cutoff = (0, bounce_state_1.firstLookbackDate)(now, lookbackDays);
+        // 只查「最近 N 天内真的发过邮件、而且还没被标失效」的地址：
+        // 没发过的不去查，已经标过的不重复查。
+        const candidates = this.bounceCandidates(cutoff);
+        const key = (0, bounce_state_1.bounceAccountKey)(config.username, config.host);
+        const state = await this.state.loadBounceCheckState();
+        const sinceUid = (0, bounce_state_1.nextUidCursor)(state, key);
+        let result;
+        try {
+            result = await (0, imap_1.fetchInboxMessages)(await (0, imap_transport_1.createImapTransport)(config), config, {
+                sinceUid,
+                sinceDate: cutoff,
+                limit: bounce_state_1.BOUNCE_MAX_MESSAGES_PER_RUN,
+            });
+        }
+        catch (error) {
+            const failure = (0, imap_1.describeImapFailure)(error);
+            console.error("[email-outreach] 检查退信失败", error);
+            const message = `检查退信失败：${failure.message}`;
+            if (options.manual)
+                new obsidian_1.Notice(message, 10000);
+            return message;
+        }
+        // 认出退信里的地址 → 状态（同一个地址只取第一条判定）。
+        const found = new Map();
+        for (const message of result.messages) {
+            for (const entry of (0, bounce_report_1.parseBounceReport)(message.raw)) {
+                if (!found.has(entry.address))
+                    found.set(entry.address, entry.status);
+            }
+        }
+        const marked = [];
+        let skipped = 0;
+        for (const [address, status] of found) {
+            if (!candidates.has(address)) {
+                skipped++;
+                continue;
+            }
+            const customers = await this.markBouncesForAddress(address, status);
+            if (customers.length > 0)
+                marked.push({ address, status });
+            else
+                skipped++;
+        }
+        // 只有这一轮真的读完、写完才推进进度。
+        const nextState = result.lastUid !== null
+            ? (0, bounce_state_1.advanceBounceCursor)(state, key, result.lastUid)
+            : (0, bounce_state_1.touchBounceCheck)(state, key);
+        await this.state.saveBounceCheckState(nextState);
+        const checked = result.messages.length;
+        const skippedNote = skipped > 0
+            ? `（跳过 ${skipped} 个超出最近 ${lookbackDays} 天发信范围或已标记的地址）`
+            : "";
+        const message = checked === 0
+            ? "收件箱里没有需要检查的新邮件"
+            : marked.length > 0
+                ? `已从 ${checked} 封退信里标记 ${marked.length} 个失效邮箱：${marked
+                    .map((item) => `${item.address}（${item.status}）`)
+                    .join("、")}${skippedNote}`
+                : `检查了 ${checked} 封邮件，没有新的失效邮箱${skippedNote}`;
+        if (options.manual || marked.length > 0) {
+            new obsidian_1.Notice(message, marked.length > 0 || options.manual ? 9000 : undefined);
+        }
+        if (marked.length > 0) {
+            this.repo.invalidate();
+            this.refreshWorkbenchViews();
+            await this.refreshEmailList();
+        }
+        return message;
+    }
+    /**
+     * 退信检查的候选地址：最近（`cutoff` 之后）真的发过邮件、且当前还没被标失效的。
+     * 已经标记过的不再重复查。
+     */
+    bounceCandidates(cutoff) {
+        const records = [];
+        for (const { file } of this.emailStore.listFiles()) {
+            for (const record of file.emails) {
+                records.push({
+                    email: record.email,
+                    sent: record.sent,
+                    sentAt: record.sentAt,
+                });
+            }
+        }
+        const recent = (0, bounce_state_1.recentlySentRecipients)(records, cutoff);
+        const alreadyInvalid = new Set(this.invalidIndex.allMarks().map((mark) => mark.email));
+        const out = new Set();
+        for (const email of recent) {
+            if (alreadyInvalid.has(email))
+                continue;
+            out.add(email);
+        }
+        return out;
+    }
+    /** 把某个失效地址写进所有含它的客户笔记（返回被改动的客户名）。 */
+    async markBouncesForAddress(address, status) {
+        const dir = (0, filenames_1.normalizeDir)(this.settings.customerDir);
+        if (!dir)
+            return [];
+        const target = address.trim().toLowerCase();
+        const touched = [];
+        for (const file of this.adapter.listMarkdown(dir)) {
+            let content;
+            try {
+                content = await this.adapter.read(file.path);
+            }
+            catch (_a) {
+                continue;
+            }
+            const parsed = (0, contact_parser_1.parseContacts)(content);
+            const hasEmail = parsed.contacts.some((contact) => contact.emails.some((item) => item.toLowerCase() === target));
+            if (!hasEmail)
+                continue;
+            // 已经有失效状态就不重复写（保留原来的分类）。
+            const alreadyInvalid = parsed.contacts.some((contact) => (0, contact_parser_1.invalidStatusOf)(contact, target) !== null);
+            if (alreadyInvalid)
+                continue;
+            const result = (0, email_status_1.setEmailStatusInContent)(content, target, status);
+            if (!result.changed)
+                continue;
+            await this.adapter.write(file.path, result.content);
+            await this.invalidIndex.refreshFile(file.path);
+            touched.push(file.basename.replace(/\.md$/i, ""));
+        }
+        return touched;
     }
     openEmailDetail(key) {
         const row = this.emailStore.findRow(key);
@@ -1032,12 +1338,12 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         const payload = await this.repo.load(customer, Math.max(500, this.settings.truncateBodyChars));
         const contacts = payload.contacts.contacts;
         const focusContact = (0, contact_parser_1.findContactByEmail)(contacts, record.email, record.contact);
-        if (!focusContact || focusContact.emails.length === 0) {
-            throw new Error("找不到原邮件联系人，无法重新生成");
+        if (!focusContact || (0, contact_parser_1.usableEmails)(focusContact).length === 0) {
+            throw new Error("找不到原邮件联系人的可用邮箱，无法重新生成（若邮箱被标了失效状态请先改掉标签）");
         }
         const validationContext = {
             contactIds: new Set(contacts.map((contact) => contact.id)),
-            contactEmails: new Map(contacts.map((contact) => [contact.id, contact.emails])),
+            contactEmails: new Map(contacts.map((contact) => [contact.id, (0, contact_parser_1.usableEmails)(contact)])),
             maxBodyChars: 8000,
         };
         const promptCustomer = {
@@ -1108,7 +1414,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             language: draft.language,
             languageLabel: (0, language_1.languageLabel)(draft.language),
             contact: focusContact.raw,
-            email: focusContact.emails[0],
+            email: (0, contact_parser_1.usableEmails)(focusContact)[0],
             suggestedTime: plan.suggestedTime,
             timezone: plan.timezone,
             timeReason: plan.timeReason,
@@ -1121,7 +1427,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         return true;
     }
     async acceptEmail(row, draft, options) {
-        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k;
+        var _a, _b, _c, _d, _e, _f, _g, _h, _j;
         const propertyName = this.settings.linkPropertyName || "AI开发信息";
         const aiFile = await this.reloadAIFile(row.filePath);
         const link = (_a = aiFile === null || aiFile === void 0 ? void 0 : aiFile.customerLink) !== null && _a !== void 0 ? _a : row.customerLink;
@@ -1131,6 +1437,13 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             return false;
         }
         const customer = await this.resolveCustomer(row.filePath, link);
+        if (customer) {
+            const invalidStatus = await this.invalidIndex.readStatusFromFile(customer.path, diskRecord.email);
+            if (invalidStatus) {
+                new obsidian_1.Notice(`收件邮箱 ${diskRecord.email} 已标记失效（${invalidStatus}），无法验收；先到客户笔记联系人区段改掉 #邮箱状态 标签`, 10000);
+                return false;
+            }
+        }
         const resolveFromCustomer = (target) => { var _a; return this.adapter.resolveLinkPath(target, (_a = customer === null || customer === void 0 ? void 0 : customer.path) !== null && _a !== void 0 ? _a : row.filePath); };
         const linkTarget = (0, wikilinks_1.shortLinkTarget)(row.filePath, resolveFromCustomer);
         let willWriteLink = false;
@@ -1154,14 +1467,14 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         const contact = await this.loadContactForRow(customer, row);
         const channels = (_c = contact === null || contact === void 0 ? void 0 : contact.channels) !== null && _c !== void 0 ? _c : [];
         const channelGreetings = await this.readChannelGreetings(row.filePath, contact);
-        const alternateEmails = ((_d = contact === null || contact === void 0 ? void 0 : contact.emails) !== null && _d !== void 0 ? _d : []).filter((address) => {
+        const alternateEmails = (contact ? (0, contact_parser_1.usableEmails)(contact) : []).filter((address) => {
             var _a;
             return address.toLowerCase() !==
                 ((_a = diskRecord.email) !== null && _a !== void 0 ? _a : "").toLowerCase();
         });
         const now = new Date();
         const timeEdited = Boolean(draft === null || draft === void 0 ? void 0 : draft.suggestedTime.trim()) &&
-            draft.suggestedTime.trim() !== ((_e = diskRecord.suggestedTime) !== null && _e !== void 0 ? _e : "");
+            draft.suggestedTime.trim() !== ((_d = diskRecord.suggestedTime) !== null && _d !== void 0 ? _d : "");
         const baseRecord = draft
             ? (0, ai_file_1.applyEmailDraft)(diskRecord, draft, { accept: true, now })
             : diskRecord;
@@ -1170,7 +1483,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         let timeReason = baseRecord.timeReason;
         if (!timeEdited &&
             (0, send_time_1.isSuggestedTimeExpired)(suggestedTime, timezone, now)) {
-            const history = (0, send_time_1.sendHistoryFrom)((_f = customer === null || customer === void 0 ? void 0 : customer.fm) !== null && _f !== void 0 ? _f : {}, ((_g = aiFile === null || aiFile === void 0 ? void 0 : aiFile.emails) !== null && _g !== void 0 ? _g : []).filter((item) => item.id !== diskRecord.id));
+            const history = (0, send_time_1.sendHistoryFrom)((_e = customer === null || customer === void 0 ? void 0 : customer.fm) !== null && _e !== void 0 ? _e : {}, ((_f = aiFile === null || aiFile === void 0 ? void 0 : aiFile.emails) !== null && _f !== void 0 ? _f : []).filter((item) => item.id !== diskRecord.id));
             const plan = (0, send_time_1.planSendTime)({
                 region: customer === null || customer === void 0 ? void 0 : customer.fm["地区"],
                 now,
@@ -1207,7 +1520,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
                 draft.body.trim() !== diskRecord.body));
         const attachmentsChanged = Boolean(draft &&
             draft.attachments.trim() !==
-                ((_h = diskRecord.extraMeta["attachments"]) !== null && _h !== void 0 ? _h : ""));
+                ((_g = diskRecord.extraMeta["attachments"]) !== null && _g !== void 0 ? _g : ""));
         const confirmed = (options === null || options === void 0 ? void 0 : options.skipConfirm) ||
             (await (0, confirm_1.confirm)(this.app, {
                 title: "验收通过",
@@ -1310,7 +1623,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             messages.push(`发送提醒生成失败：${reminderError}`);
         }
         else {
-            const time = (_j = reminders.email) === null || _j === void 0 ? void 0 : _j.time;
+            const time = (_h = reminders.email) === null || _h === void 0 ? void 0 : _h.time;
             messages.push(time ? `已生成发送提醒（北京时间 ${time}）` : "已生成渠道提醒");
             if (reminders.contacts.length > 0) {
                 messages.push(`及 ${reminders.contacts.length} 条渠道提醒`);
@@ -1323,7 +1636,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         this.refreshWorkbenchViews();
         await this.refreshEmailList();
         // 验收后如果时间已到，可以立即进入发送队列。
-        (_k = this.sendScheduler) === null || _k === void 0 ? void 0 : _k.trigger();
+        (_j = this.sendScheduler) === null || _j === void 0 ? void 0 : _j.trigger();
         return true;
     }
     // ---------------------------------------------------------------- 发送
@@ -1351,6 +1664,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         const due = (0, send_queue_1.selectDueEmails)(rows, {
             now,
             excludeKeys: this.mailSender.blockedKeys(now),
+            isEmailInvalid: (row) => this.isEmailInvalid(row),
         });
         if (due.length === 0) {
             new obsidian_1.Notice("没有到期的开发邮件（已验收且建议发送时间已到的邮件才会出现在这里）");
@@ -1397,11 +1711,22 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         var _a, _b, _c, _d;
         const rows = this.emailStore.getRows();
         const blocked = (_b = (_a = this.mailSender) === null || _a === void 0 ? void 0 : _a.blockedKeys()) !== null && _b !== void 0 ? _b : new Set();
+        const invalidRows = rows.filter((row) => row.record.status === "Accepted" &&
+            !row.record.sent &&
+            this.isEmailInvalid(row));
+        const suppressedSummary = (0, email_status_1.summarizeInvalidStatuses)(invalidRows.map((row) => {
+            var _a;
+            return ({
+                status: (_a = this.emailInvalidStatus(row)) !== null && _a !== void 0 ? _a : "失效",
+            });
+        }));
         return {
             pending: (0, send_queue_1.countPendingSends)(rows),
             unsendable: (0, send_queue_1.countUnsendableAccepted)(rows),
             legacy: (0, send_queue_1.countLegacyAcceptedSends)(rows),
-            nextAt: (0, send_queue_1.nextDueAt)(rows, blocked),
+            suppressed: invalidRows.length,
+            suppressedSummary,
+            nextAt: (0, send_queue_1.nextDueAt)(rows, blocked, (row) => this.isEmailInvalid(row)),
             sending: (_d = (_c = this.mailSender) === null || _c === void 0 ? void 0 : _c.sendingKeys()) !== null && _d !== void 0 ? _d : new Set(),
         };
     }
@@ -1409,7 +1734,41 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         return this.settings.emailSignatureHtml.trim() !== "";
     }
     isEmailSendable(row) {
-        return (0, send_queue_1.isSendable)(row) && !this.mailSender.sendingKeys().has(row.key);
+        return ((0, send_queue_1.isSendable)(row) &&
+            !this.mailSender.sendingKeys().has(row.key) &&
+            !this.isEmailInvalid(row));
+    }
+    /** 该邮件收件邮箱在客户笔记里是否被标了失效状态（查索引）。 */
+    isEmailInvalid(row) {
+        return this.emailInvalidStatus(row) !== null;
+    }
+    /** 失效状态（未标记或有效沟通返回 null）；列表徒标与统计用索引，不读盘。 */
+    emailInvalidStatus(row) {
+        return this.invalidIndex.statusForCustomer(row.customerName, row.record.email);
+    }
+    /** 写客户笔记里的邮箱状态标签（status=null 表示去掉标记），并更新索引。 */
+    async markEmailInvalid(customerPath, email, status) {
+        let content;
+        try {
+            content = await this.adapter.read(customerPath);
+        }
+        catch (error) {
+            return {
+                changed: false,
+                reason: `读取客户笔记失败：${error instanceof Error ? error.message : String(error)}`,
+            };
+        }
+        const result = (0, email_status_1.setEmailStatusInContent)(content, email, status);
+        if (result.changed) {
+            await this.adapter.write(customerPath, result.content);
+        }
+        await this.invalidIndex.refreshFile(customerPath);
+        if (result.changed) {
+            this.repo.invalidate();
+            this.refreshWorkbenchViews();
+            await this.refreshEmailList();
+        }
+        return { changed: result.changed, reason: result.reason };
     }
     isEmailDue(row) {
         return (0, send_queue_1.isDue)(row, new Date());
@@ -2024,14 +2383,21 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         let unreadable = 0;
         let parseWarnings = 0;
         let totalContacts = 0;
+        const invalidMarks = [];
         for (const record of records) {
             try {
                 const payload = await this.repo.load(record, 2000);
                 if (payload.contacts.headingFound)
                     withHeading++;
                 totalContacts += payload.contacts.contacts.length;
-                if (payload.contacts.contacts.some((contact) => contact.emails.length > 0)) {
+                if (payload.contacts.contacts.some((contact) => (0, contact_parser_1.usableEmails)(contact).length > 0)) {
                     withEmail++;
+                }
+                for (const contact of payload.contacts.contacts) {
+                    for (const mark of contact.emailStatuses) {
+                        if ((0, email_status_1.isInvalidStatus)(mark.status))
+                            invalidMarks.push(mark);
+                    }
                 }
                 parseWarnings += payload.contacts.warnings.length;
             }
@@ -2040,6 +2406,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             }
         }
         lines.push(`[联系人] 有联系人区段 ${withHeading} 家；有可用邮箱 ${withEmail} 家；联系人条目 ${totalContacts} 个`);
+        lines.push(`[失效邮箱] 共 ${invalidMarks.length} 个${invalidMarks.length > 0 ? `（${(0, email_status_1.summarizeInvalidStatuses)(invalidMarks)}）` : ""}`);
         lines.push(`[联系人] 解析提示 ${parseWarnings} 条；读取失败 ${unreadable} 个文件`);
         lines.push("");
         lines.push(`[Bases] 自定义视图 API：${this.basesAvailable ? "可用" : "不可用（使用内置工作台）"}`);
@@ -2057,6 +2424,15 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             const connection = await this.mailSender.testConnection();
             lines.push(`[SMTP] 连接测试：${connection.ok ? "成功" : "失败"} — ${connection.message}`);
         }
+        lines.push("");
+        lines.push("[收件（IMAP）查退信]");
+        const imapProblems = (0, settings_1.getImapProblems)(this.settings);
+        lines.push(`[IMAP] 配置：${imapProblems.length === 0 ? "完整" : `缺失 ${imapProblems.length} 项`}；自动检查：${this.settings.imapEnabled ? "已开启" : "已关闭"}`);
+        for (const problem of imapProblems) {
+            lines.push(`  - ${problem.label}：${problem.message}`);
+        }
+        const bounceState = await this.state.loadBounceCheckState();
+        lines.push(`[IMAP] 已记录的检查进度：${Object.keys(bounceState.accounts).length} 个账号`);
         const sendStatus = this.getSendStatus();
         lines.push(`[发送] 待发送 ${sendStatus.pending} 封；无可用发送时间 ${sendStatus.unsendable} 封；自动发送：${this.settings.autoSendEnabled ? "已开启" : "已关闭"}`);
         if (sendStatus.nextAt) {
@@ -4204,6 +4580,536 @@ function buildBodyPreview(options) {
 }
 
 };
+__modules["src/core/bounce-report.ts"] = function(module, exports, require) {
+"use strict";
+/**
+ * 退信（NDR / DSN）解析：从收件箱里那封退信认出「哪个收件地址失效、原因是什么」。
+ *
+ * 只做退信，不做通用 MIME 解码：
+ * - 主要靠 `message/delivery-status` 里的 ASCII 字段：
+ *   `Final-Recipient` / `Original-Recipient`、`Action`、`Status`、`Diagnostic-Code`。
+ * - Status 优先（`5.1.x` 不存在、`5.2.2` 已满、`5.7.x` 拒收、`5.2.1` 停用 → 失效），
+ *   `4.x.x` 一律不标记；看不懂就把 Diagnostic-Code 交给 `bounce-rules.ts` 再判一次。
+ * - 发件侧 / 内容级拒收（`554 DT:SPM`、`MI:SPAM`、`client host blocked`、`relay denied`、
+ *   认证失败）永不判成地址失效。
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.isBounceMessage = isBounceMessage;
+exports.dsnStatusToStatus = dsnStatusToStatus;
+exports.parseBounceReport = parseBounceReport;
+const bounce_rules_1 = require("src/core/bounce-rules.ts");
+/** 邮件看起来是不是退信（收件人不可达通知）。 */
+function isBounceMessage(raw) {
+    var _a;
+    const text = raw !== null && raw !== void 0 ? raw : "";
+    if (/content-type:\s*multipart\/report/i.test(text) ||
+        /report-type\s*=\s*delivery-status/i.test(text) ||
+        /message\/delivery-status/i.test(text)) {
+        return true;
+    }
+    const head = (_a = text.split(/\r?\n\r?\n/)[0]) !== null && _a !== void 0 ? _a : "";
+    if (/^\s*from:.*(mailer-daemon|mail-daemon|postmaster|noreply-dsn|bounce)/im.test(head)) {
+        return true;
+    }
+    if (/^\s*auto-submitted:\s*auto-replied/im.test(head))
+        return true;
+    return /^\s*subject:.*(undeliver|delivery status notification|mail delivery failed|failure notice|returned mail|退信|投递失败|系统退信)/im.test(head);
+}
+/** DSN 的 `Status:` 字段 → 失效状态；4.x 或看不懂返回 null。 */
+function dsnStatusToStatus(status) {
+    const value = (status !== null && status !== void 0 ? status : "").trim();
+    if (!value)
+        return null;
+    const klass = value.charAt(0);
+    if (klass !== "5")
+        return null;
+    if (value.startsWith("5.1."))
+        return "不存在";
+    if (value.startsWith("5.2.1"))
+        return "失效";
+    if (value.startsWith("5.2.2"))
+        return "已满";
+    if (value.startsWith("5.7."))
+        return "拒收";
+    return null;
+}
+function blocksOf(raw) {
+    var _a, _b, _c;
+    const lines = raw.replace(/\r\n?/g, "\n").split("\n");
+    const blocks = [];
+    let current = null;
+    let lastKey = null;
+    const flush = () => {
+        if (current && current.fields.size > 0)
+            blocks.push(current);
+        current = null;
+        lastKey = null;
+    };
+    for (const line of lines) {
+        if (line.trim() === "") {
+            flush();
+            continue;
+        }
+        // 折行：以空白开头的行是上一字段的续行。
+        if (/^[ \t]/.test(line) && current && lastKey) {
+            const previous = (_a = current.fields.get(lastKey)) !== null && _a !== void 0 ? _a : "";
+            current.fields.set(lastKey, `${previous} ${line.trim()}`.trim());
+            continue;
+        }
+        const match = /^([A-Za-z-]+)\s*:\s*(.*)$/.exec(line);
+        if (!match) {
+            // 不是字段行（例如纯文本正文），结束当前块。
+            flush();
+            continue;
+        }
+        if (!current)
+            current = { fields: new Map() };
+        const key = ((_b = match[1]) !== null && _b !== void 0 ? _b : "").toLowerCase();
+        current.fields.set(key, ((_c = match[2]) !== null && _c !== void 0 ? _c : "").trim());
+        lastKey = key;
+    }
+    flush();
+    return blocks;
+}
+/** `rfc822; user@example.com` / `<user@example.com>` → `user@example.com`。 */
+function addressFromField(value) {
+    const text = (value !== null && value !== void 0 ? value : "").trim();
+    if (!text)
+        return null;
+    const withoutType = text.replace(/^[A-Za-z0-9-]+[ \t]*;[ \t]*/, "");
+    const match = /[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.exec(withoutType);
+    return match ? match[0].toLowerCase() : null;
+}
+function recordsOf(blocks) {
+    var _a, _b, _c, _d;
+    const out = [];
+    for (const block of blocks) {
+        const fields = block.fields;
+        const addressField = (_a = fields.get("final-recipient")) !== null && _a !== void 0 ? _a : fields.get("original-recipient");
+        const address = addressFromField(addressField);
+        if (!address)
+            continue;
+        out.push({
+            address,
+            action: ((_b = fields.get("action")) !== null && _b !== void 0 ? _b : "").trim().toLowerCase(),
+            status: ((_c = fields.get("status")) !== null && _c !== void 0 ? _c : "").trim(),
+            diagnostic: ((_d = fields.get("diagnostic-code")) !== null && _d !== void 0 ? _d : "").trim(),
+        });
+    }
+    return out;
+}
+function codeOfDiagnostic(diagnostic) {
+    const match = /\b([245]\d\d)\b/.exec(diagnostic !== null && diagnostic !== void 0 ? diagnostic : "");
+    return match ? Number(match[1]) : null;
+}
+function statusOfRecord(record) {
+    const fromStatus = dsnStatusToStatus(record.status);
+    if (fromStatus) {
+        // 5.7.x 这类策略拒收也要先过发件侧守卫，避免把内容反垃圾当成地址失效。
+        if ((0, bounce_rules_1.isSenderSideRejection)(record.diagnostic))
+            return null;
+        return fromStatus;
+    }
+    const diagnostic = record.diagnostic;
+    if (!diagnostic)
+        return null;
+    if ((0, bounce_rules_1.isSenderSideRejection)(diagnostic))
+        return null;
+    const verdict = (0, bounce_rules_1.classifyBounceReply)({
+        stage: "rcpt",
+        code: codeOfDiagnostic(diagnostic),
+        reply: diagnostic,
+        recipient: record.address,
+    });
+    if (verdict)
+        return verdict.status;
+    // 明确是 5xx 收件人级失败但原因看不懂：按未分类失效处理（4xx 不算）。
+    if (/^5\./.test(record.status) || codeOfDiagnostic(diagnostic) !== null) {
+        const code = codeOfDiagnostic(diagnostic);
+        if (code !== null && code >= 500)
+            return "失效";
+        if (/^5\./.test(record.status))
+            return "失效";
+    }
+    return null;
+}
+/** 没有 delivery-status 部分的兜底：在同一段文本里找「5xx / 5.x.x + 邮箱地址」。 */
+function fallbackFromText(raw) {
+    var _a, _b, _c, _d;
+    const out = [];
+    const lines = raw.replace(/\r\n?/g, "\n").split("\n");
+    for (const line of lines) {
+        if (!/\b5\d\d\b|\b5\.\d+\.\d+\b/.test(line))
+            continue;
+        if ((0, bounce_rules_1.isSenderSideRejection)(line))
+            continue;
+        const match = /[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.exec(line);
+        if (!match)
+            continue;
+        const address = match[0].toLowerCase();
+        const verdict = (0, bounce_rules_1.classifyBounceReply)({
+            stage: "rcpt",
+            code: codeOfDiagnostic(line),
+            reply: line,
+            recipient: address,
+        });
+        const status = (_a = verdict === null || verdict === void 0 ? void 0 : verdict.status) !== null && _a !== void 0 ? _a : ((_d = dsnStatusToStatus((_c = (_b = /\b5\.\d+\.\d+\b/.exec(line)) === null || _b === void 0 ? void 0 : _b[0]) !== null && _c !== void 0 ? _c : "")) !== null && _d !== void 0 ? _d : "失效");
+        out.push({ address, status });
+    }
+    return out;
+}
+/**
+ * 解析一封退信：返回「收件地址 + 失效状态」。不是退信或认不出地址时返回空数组。
+ * 同一个地址只保留第一条判定。
+ */
+function parseBounceReport(raw) {
+    if (!raw || !isBounceMessage(raw))
+        return [];
+    const records = recordsOf(blocksOf(raw));
+    const out = [];
+    const seen = new Set();
+    const push = (address, status) => {
+        if (!address || seen.has(address))
+            return;
+        seen.add(address);
+        out.push({ address, status });
+    };
+    for (const record of records) {
+        // `delayed`（稍后重试）/ `delivered` / `relayed` 都不是失效。
+        if (record.action === "delayed" ||
+            record.action === "delivered" ||
+            record.action === "relayed" ||
+            record.action === "expanded") {
+            continue;
+        }
+        const status = statusOfRecord(record);
+        if (status)
+            push(record.address, status);
+    }
+    if (out.length > 0)
+        return out;
+    for (const entry of fallbackFromText(raw)) {
+        push(entry.address, entry.status);
+    }
+    return out;
+}
+
+};
+__modules["src/core/bounce-rules.ts"] = function(module, exports, require) {
+"use strict";
+/**
+ * 退信分类规则表：把 SMTP 的收件人阶段应答翻译成「失效分类」。
+ *
+ * 原则（宁可漏判，不可误判）：
+ * - 只有 `rcpt` 阶段、5xx、且应答文本明确指向收件人本身时才判定；
+ *   4xx 临时错误（含网易限流 `421 HL:`、`451 4.3.2`）永不自动标记。
+ * - 发件侧 / 内容级拒绝（网易内容反垃圾 `554 DT:SPM`、`MI:SPAM`、`client host … blocked`、
+ *   `relay denied`、认证失败等）一律不判定：那些不是「地址失效」。
+ * - 网易系（163.com / 126.com / yeah.net / 188.com）先用专属规则表，命中即用；
+ *   否则落到通用规则。加域名 / 加写法只需改下面的表。
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.isSenderSideRejection = isSenderSideRejection;
+exports.classifyBounceReply = classifyBounceReply;
+exports.hardBounceOf = hardBounceOf;
+const smtp_1 = require("src/core/smtp.ts");
+/** 网易系收件域名 → 专属写法表。 */
+const NETEASE_DOMAINS = new Set([
+    "163.com",
+    "126.com",
+    "yeah.net",
+    "188.com",
+    "vip.163.com",
+    "vip.126.com",
+    "vip.188.com",
+]);
+const SENDER_SIDE_PATTERNS = [
+    /dt:spm/i,
+    /mi:spam/i,
+    /spm\s*\(/i,
+    /client host[^]{0,40}(blocked|blacklisted|denied)/i,
+    /relay (access )?denied/i,
+    /authentication (failed|required|credentials)/i,
+    /mail from must equal/i,
+    /too many recipients/i,
+    /发件人/,
+    /反垃圾|垃圾邮件|内容.*(拒绝|拦截)/,
+    /client ip|ip address|ptr|rdns|spf|dkim|dmarc/i,
+];
+/** 网易系专属写法（收件人级）。 */
+const NETEASE_RULES = [
+    {
+        status: "不存在",
+        patterns: [
+            /user not found/i,
+            /invalid user/i,
+            /invalid recipient/i,
+            /mailbox not found/i,
+            /no such user/i,
+            /user unknown/i,
+            /recipient not found/i,
+            /该邮箱不存在|用户不存在|收件人不存在|邮箱地址不存在/,
+        ],
+    },
+    {
+        status: "失效",
+        patterns: [
+            /account (is )?(disabled|suspended|frozen|closed)/i,
+            /mailbox (is )?(disabled|suspended|frozen|closed)/i,
+            /已停用|被禁用|被冻结|已注销|帐号已关闭|账号已关闭/,
+        ],
+    },
+    {
+        status: "已满",
+        patterns: [
+            /mailbox (size )?(exceed|exceeds|full)/i,
+            /quota exceeded|over quota|insufficient storage/i,
+            /邮箱已满|容量已满|空间不足/,
+        ],
+    },
+];
+/** 通用写法（收件人级）。 */
+const GENERIC_RULES = [
+    {
+        status: "失效",
+        patterns: [
+            /account (is )?(disabled|suspended|frozen|closed|inactive)/i,
+            /mailbox (is )?(disabled|suspended|frozen|closed|inactive|unavailable)/i,
+            /address (is )?(disabled|suspended|closed)/i,
+            /已停用|被禁用|被冻结|已注销|账号被?(关闭|禁用|停用)/,
+        ],
+    },
+    {
+        status: "已满",
+        patterns: [
+            /mailbox full/i,
+            /mailbox (is )?full/i,
+            /over ?quota|quota exceeded|exceeded storage|insufficient storage/i,
+            /storage allocation/i,
+            /邮箱已满|容量已满|空间不足/,
+        ],
+    },
+    {
+        status: "不存在",
+        patterns: [
+            /user unknown/i,
+            /no such user/i,
+            /user not found/i,
+            /invalid user/i,
+            /unknown user/i,
+            /no such mailbox/i,
+            /mailbox not found/i,
+            /mailbox unavailable/i,
+            /no such recipient/i,
+            /unknown recipient/i,
+            /recipient not found/i,
+            /invalid recipient/i,
+            /address not found/i,
+            /does not exist/i,
+            /no mailbox here by that name/i,
+            /用户不存在|该邮箱不存在|收件人不存在|邮箱地址不存在|查无此人/,
+        ],
+    },
+];
+/** 收件人级拒收：必须同时出现「收件人/地址」与「拒收」词。 */
+const RECIPIENT_WORD_RE = /recipient|recipient address|收件人|邮箱地址/i;
+const REJECT_WORD_RE = /reject(ed)?|blocked|banned|denied|not accepted|refused|拒收|拒绝|屏蔽/i;
+function domainOf(recipient) {
+    const address = (recipient !== null && recipient !== void 0 ? recipient : "").trim().toLowerCase();
+    const at = address.lastIndexOf("@");
+    return at < 0 ? "" : address.slice(at + 1);
+}
+function matchRules(rules, reply) {
+    for (const rule of rules) {
+        for (const pattern of rule.patterns) {
+            if (pattern.test(reply))
+                return rule.status;
+        }
+    }
+    return null;
+}
+/** 应答文本是不是发件侧 / 内容级拒绝（这类永不判成地址失效）。 */
+function isSenderSideRejection(reply) {
+    const text = reply !== null && reply !== void 0 ? reply : "";
+    return SENDER_SIDE_PATTERNS.some((pattern) => pattern.test(text));
+}
+/** 判定某个应答是不是「地址失效」类硬退信；不是则返回 null。 */
+function classifyBounceReply(input) {
+    var _a;
+    if (input.stage !== "rcpt")
+        return null;
+    const code = input.code;
+    if (code === null)
+        return null;
+    // 只有 550/551/552/553/554 才考虑；4xx 是临时错误（限流、灰名单、本地错误）。
+    if (![550, 551, 552, 553, 554].includes(code))
+        return null;
+    const reply = ((_a = input.reply) !== null && _a !== void 0 ? _a : "").replace(/\s+/g, " ").trim();
+    if (!reply)
+        return null;
+    if (isSenderSideRejection(reply))
+        return null;
+    const domain = domainOf(input.recipient);
+    const provider = NETEASE_DOMAINS.has(domain)
+        ? matchRules(NETEASE_RULES, reply)
+        : null;
+    if (provider)
+        return { status: provider, code, reply };
+    const generic = matchRules(GENERIC_RULES, reply);
+    if (generic)
+        return { status: generic, code, reply };
+    if (RECIPIENT_WORD_RE.test(reply) &&
+        REJECT_WORD_RE.test(reply)) {
+        // 554 只有在文本指明收件人时才算（否则多是内容/事务失败）。
+        return { status: "拒收", code, reply };
+    }
+    return null;
+}
+/** 从发送失败的异常里取出硬退信分类；不是硬退信返回 null。 */
+function hardBounceOf(error, recipient) {
+    if (!(error instanceof smtp_1.SmtpError))
+        return null;
+    return classifyBounceReply({
+        stage: error.stage,
+        code: error.code,
+        reply: error.response,
+        recipient: recipient !== null && recipient !== void 0 ? recipient : null,
+    });
+}
+
+};
+__modules["src/core/bounce-state.ts"] = function(module, exports, require) {
+"use strict";
+/**
+ * 退信检查的进度：`.state/bounce-check.json`。
+ *
+ * 按「IMAP 账号@主机」记一个 `lastUid`，下次只看比它新的邮件。
+ * 只在本轮真的读完、处理完才推进；失败原样保留（不漏读也不跳读）。
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.BOUNCE_MAX_MESSAGES_PER_RUN = exports.BOUNCE_LOOKBACK_MAX_DAYS = exports.BOUNCE_LOOKBACK_MIN_DAYS = exports.BOUNCE_FIRST_LOOKBACK_DAYS = exports.BOUNCE_CHECK_FILE_NAME = void 0;
+exports.emptyBounceCheckState = emptyBounceCheckState;
+exports.bounceAccountKey = bounceAccountKey;
+exports.parseBounceCheckState = parseBounceCheckState;
+exports.serializeBounceCheckState = serializeBounceCheckState;
+exports.nextUidCursor = nextUidCursor;
+exports.clampBounceLookbackDays = clampBounceLookbackDays;
+exports.firstLookbackDate = firstLookbackDate;
+exports.recentlySentRecipients = recentlySentRecipients;
+exports.advanceBounceCursor = advanceBounceCursor;
+exports.touchBounceCheck = touchBounceCheck;
+const filenames_1 = require("src/core/filenames.ts");
+exports.BOUNCE_CHECK_FILE_NAME = "bounce-check.json";
+/** 「最近发过」的默认天数：也是首次没有进度记录时的回溯天数。 */
+exports.BOUNCE_FIRST_LOOKBACK_DAYS = 7;
+exports.BOUNCE_LOOKBACK_MIN_DAYS = 1;
+exports.BOUNCE_LOOKBACK_MAX_DAYS = 90;
+/** 单轮最多读几封，剩下的下一轮继续。 */
+exports.BOUNCE_MAX_MESSAGES_PER_RUN = 50;
+function emptyBounceCheckState() {
+    return { accounts: {} };
+}
+function bounceAccountKey(username, host) {
+    return `${username.trim().toLowerCase()}@${host.trim().toLowerCase()}`;
+}
+/** 解析状态文件；坏内容按空状态处理，不让一条脏数据卡住检查。 */
+function parseBounceCheckState(raw) {
+    const state = emptyBounceCheckState();
+    if (!raw)
+        return state;
+    let parsed;
+    try {
+        parsed = JSON.parse(raw);
+    }
+    catch (_a) {
+        return state;
+    }
+    if (!parsed || typeof parsed !== "object")
+        return state;
+    const accounts = parsed.accounts;
+    if (!accounts || typeof accounts !== "object")
+        return state;
+    for (const [key, value] of Object.entries(accounts)) {
+        if (!value || typeof value !== "object")
+            continue;
+        const record = value;
+        const lastUid = Number(record.lastUid);
+        state.accounts[key] = {
+            lastUid: Number.isFinite(lastUid) && lastUid > 0 ? Math.floor(lastUid) : 0,
+            checkedAt: typeof record.checkedAt === "string" ? record.checkedAt : "",
+        };
+    }
+    return state;
+}
+function serializeBounceCheckState(state) {
+    return JSON.stringify(state, null, 2);
+}
+/** 下一次要从哪个 UID 起查；没有记录返回 null（表示首次，用 SINCE）。 */
+function nextUidCursor(state, key) {
+    var _a, _b;
+    const lastUid = (_b = (_a = state.accounts[key]) === null || _a === void 0 ? void 0 : _a.lastUid) !== null && _b !== void 0 ? _b : 0;
+    return lastUid > 0 ? lastUid + 1 : null;
+}
+/** 把「最近多少天」夹到 1–90；非法值回落到默认 7 天。 */
+function clampBounceLookbackDays(value) {
+    const days = Number(value);
+    if (!Number.isFinite(days))
+        return exports.BOUNCE_FIRST_LOOKBACK_DAYS;
+    return Math.min(exports.BOUNCE_LOOKBACK_MAX_DAYS, Math.max(exports.BOUNCE_LOOKBACK_MIN_DAYS, Math.round(days)));
+}
+/** 回溯 / 筛选的起始时间（`now` 往前 days 天，默认 7）。 */
+function firstLookbackDate(now = new Date(), days = exports.BOUNCE_FIRST_LOOKBACK_DAYS) {
+    return new Date(now.getTime() - clampBounceLookbackDays(days) * 24 * 3600 * 1000);
+}
+/**
+ * 最近（`since` 之后）真的发过邮件的收件地址（小写去重）。
+ * 退信检查只认这些地址：不发信就不去查，也不去标。
+ */
+function recentlySentRecipients(records, since) {
+    var _a, _b;
+    const out = new Set();
+    const cutoff = since.getTime();
+    for (const record of records) {
+        if (record.sent !== true)
+            continue;
+        const at = Date.parse((_a = record.sentAt) !== null && _a !== void 0 ? _a : "");
+        if (!Number.isFinite(at) || at < cutoff)
+            continue;
+        const email = ((_b = record.email) !== null && _b !== void 0 ? _b : "").trim().toLowerCase();
+        if (!email || !email.includes("@"))
+            continue;
+        out.add(email);
+    }
+    return out;
+}
+/** 推进进度（返回新状态，不改原对象）。`lastUid` 必须大于已有记录。 */
+function advanceBounceCursor(state, key, lastUid, at = (0, filenames_1.isoNow)()) {
+    var _a, _b;
+    const previous = (_b = (_a = state.accounts[key]) === null || _a === void 0 ? void 0 : _a.lastUid) !== null && _b !== void 0 ? _b : 0;
+    const next = Number.isFinite(lastUid) ? Math.floor(lastUid) : 0;
+    return {
+        accounts: {
+            ...state.accounts,
+            [key]: {
+                lastUid: Math.max(previous, next),
+                checkedAt: at,
+            },
+        },
+    };
+}
+/** 只更新检查时间（本轮没有新邮件时）。 */
+function touchBounceCheck(state, key, at = (0, filenames_1.isoNow)()) {
+    var _a;
+    const previous = state.accounts[key];
+    return {
+        accounts: {
+            ...state.accounts,
+            [key]: { lastUid: (_a = previous === null || previous === void 0 ? void 0 : previous.lastUid) !== null && _a !== void 0 ? _a : 0, checkedAt: at },
+        },
+    };
+}
+
+};
 __modules["src/core/channel-config.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -4811,6 +5717,8 @@ exports.CONTACT_TAG_OPTIONS = void 0;
 exports.emptyContactDraft = emptyContactDraft;
 exports.contactTagOptions = contactTagOptions;
 exports.contactRoleOptions = contactRoleOptions;
+exports.emailMarkOf = emailMarkOf;
+exports.draftHasEffectiveEmail = draftHasEffectiveEmail;
 exports.contactDraftFromContact = contactDraftFromContact;
 exports.validateContactDraft = validateContactDraft;
 exports.renderContactBlock = renderContactBlock;
@@ -4818,6 +5726,7 @@ exports.replaceContactInContent = replaceContactInContent;
 exports.deleteContactFromContent = deleteContactFromContent;
 exports.appendContactToContent = appendContactToContent;
 const channel_labels_1 = require("src/core/channel-labels.ts");
+const email_status_1 = require("src/core/email-status.ts");
 const contact_parser_1 = require("src/core/contact-parser.ts");
 const EMAIL_RE = /^[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
 const CHANNEL_TAG_RE = /^#Contact(?:\/[A-Za-z0-9_-]+)?$/i;
@@ -4915,6 +5824,20 @@ function cleanValueRows(rows) {
     }
     return out;
 }
+/** 某个邮箱在联系人上的状态标签（`#邮箱状态/…`），没有标记返回空串。 */
+function emailMarkOf(contact, email) {
+    var _a;
+    const target = email.trim().toLowerCase();
+    if (!target)
+        return "";
+    const mark = ((_a = contact.emailStatuses) !== null && _a !== void 0 ? _a : []).find((item) => item.email.trim().toLowerCase() === target);
+    return mark ? mark.tag : "";
+}
+/** 草稿里是否有邮箱被标了 `#邮箱状态/有效沟通`（保存时要把客户进度改成 3.有效沟通）。 */
+function draftHasEffectiveEmail(draft) {
+    const effectiveTag = (0, email_status_1.tagOfStatus)(email_status_1.EFFECTIVE_EMAIL_STATUS);
+    return draft.emails.some((row) => row.value.trim() !== "" && row.mark.trim() === effectiveTag);
+}
 function contactDraftFromContact(contact) {
     const channels = contact.channels.map((channel) => ({ ...channel }));
     const takeTag = (value) => {
@@ -4932,7 +5855,10 @@ function contactDraftFromContact(contact) {
         name: contact.name,
         role: contact.role,
         note: contact.notes.join("；"),
-        emails: contact.emails.slice(),
+        emails: contact.emails.map((email) => ({
+            value: email,
+            mark: emailMarkOf(contact, email),
+        })),
         phones,
         links,
         extraChannels: channels,
@@ -4942,12 +5868,15 @@ function validateContactDraft(draft) {
     const errors = [];
     if (!draft.name.trim())
         errors.push("姓名不能为空");
-    for (const email of draft.emails) {
-        const value = email.trim();
+    for (const row of draft.emails) {
+        const value = row.value.trim();
         if (!value)
             continue;
         if (!EMAIL_RE.test(value))
             errors.push(`邮箱格式不正确：${value}`);
+        if (!(0, email_status_1.isEmailStatusTag)(row.mark)) {
+            errors.push(`邮箱状态只能是 #邮箱状态/有效沟通、失效、不存在、已满、拒收：${row.mark}`);
+        }
     }
     for (const row of [...draft.phones, ...draft.links]) {
         const tag = row.tag.trim();
@@ -4965,7 +5894,7 @@ function validateContactDraft(draft) {
  * 这样姓名里的空格不会和备注混在一起。
  */
 function renderContactBlock(draft) {
-    var _a;
+    var _a, _b, _c, _d;
     const name = draft.name.trim();
     const role = ((_a = draft.role) !== null && _a !== void 0 ? _a : "").trim();
     const note = draft.note.trim();
@@ -4981,9 +5910,13 @@ function renderContactBlock(draft) {
             return null;
         return extra.splice(index, 1)[0];
     };
-    for (const email of cleanList(draft.emails)) {
+    for (const email of cleanList(draft.emails.map((row) => row.value))) {
         const channel = takeExtraFor(email);
-        lines.push(`\t- ${email}${channel ? ` ${channel.tag}` : ""}`);
+        const mark = ((_c = (_b = draft.emails.find((row) => row.value.trim().toLowerCase() === email.toLowerCase())) === null || _b === void 0 ? void 0 : _b.mark) !== null && _c !== void 0 ? _c : "").trim();
+        const tags = [mark, (_d = channel === null || channel === void 0 ? void 0 : channel.tag) !== null && _d !== void 0 ? _d : ""]
+            .filter(Boolean)
+            .join(" ");
+        lines.push(`\t- ${email}${tags ? ` ${tags}` : ""}`);
     }
     for (const row of cleanValueRows(draft.phones)) {
         lines.push(`\t- ${row.value}${row.tag ? ` ${row.tag}` : ""}`);
@@ -5077,10 +6010,11 @@ function appendContactToContent(content, draft) {
 __modules["src/core/contact-log.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.CONTACT_LOG_PROGRESS_TARGET = exports.CONTACT_LOG_PROGRESS_KEY = exports.CONTACT_LOG_LAST_CONTACT_KEY = void 0;
+exports.CONTACT_LOG_PROGRESS_EFFECTIVE = exports.CONTACT_LOG_PROGRESS_TARGET = exports.CONTACT_LOG_PROGRESS_KEY = exports.CONTACT_LOG_LAST_CONTACT_KEY = void 0;
 exports.formatContactLogDate = formatContactLogDate;
 exports.formatProgressValue = formatProgressValue;
 exports.advanceProgressValue = advanceProgressValue;
+exports.applyEffectiveContactProgress = applyEffectiveContactProgress;
 exports.applyContactLogToFrontmatter = applyContactLogToFrontmatter;
 /** 客户 frontmatter 里记录最近联系时间的字段。 */
 exports.CONTACT_LOG_LAST_CONTACT_KEY = "最近联系时间";
@@ -5092,6 +6026,16 @@ exports.CONTACT_LOG_PROGRESS_KEY = "进度";
  * 已经到初步开发或更后面（报价、样品、订单…）的不回退。
  */
 exports.CONTACT_LOG_PROGRESS_TARGET = "2.初步开发";
+/** 邮箱被标 `#有效沟通` 后客户进度要落到的阶段。 */
+exports.CONTACT_LOG_PROGRESS_EFFECTIVE = "3.有效沟通";
+/** 进度文本开头的阶段序号（`3.有效沟通` → 3）；没有序号返回 null。 */
+function progressRank(text) {
+    const match = /^(\d+)(?:[.、]|$)/.exec(text.trim());
+    if (!match)
+        return null;
+    const value = Number(match[1]);
+    return Number.isFinite(value) ? value : null;
+}
 function pad(value) {
     return String(value).padStart(2, "0");
 }
@@ -5131,6 +6075,33 @@ function advanceProgressValue(value) {
     return { value: nextValue, changed };
 }
 /**
+ * 邮箱被标 `#有效沟通` 时把进度改成 `3.有效沟通`。
+ * 只向前推：已有的阶段序号 ≥ 3（报价 / 样品 / 订单…）不动，`不开发` 之类无序号的值也不动。
+ * 保持原有写法：数组仍是数组，字符串仍是字符串；空值按数组写。
+ */
+function applyEffectiveContactProgress(frontmatter) {
+    const current = frontmatter[exports.CONTACT_LOG_PROGRESS_KEY];
+    const texts = progressTexts(current);
+    const previous = texts.length > 0 ? texts.join("、") : "";
+    const ranks = texts.map(progressRank);
+    const blocking = texts.some((text, index) => {
+        const rank = ranks[index];
+        if (rank !== null)
+            return rank >= 3;
+        // 没有序号的值（如「不开发」）是人工结论，不覆写；「已筛选」算待开发阶段。
+        return text !== "已筛选";
+    });
+    if (blocking)
+        return { changed: false, previous };
+    const next = exports.CONTACT_LOG_PROGRESS_EFFECTIVE;
+    const nextValue = typeof current === "string" && current.trim() !== "" ? next : [next];
+    if (texts.length === 1 && texts[0] === next) {
+        return { changed: false, previous };
+    }
+    frontmatter[exports.CONTACT_LOG_PROGRESS_KEY] = nextValue;
+    return { changed: true, previous };
+}
+/**
  * 更新最近联系时间，并把还未开发的客户进度提升到「2.初步开发」。
  */
 function applyContactLogToFrontmatter(frontmatter, now = new Date()) {
@@ -5149,10 +6120,16 @@ __modules["src/core/contact-parser.ts"] = function(module, exports, require) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.parseContacts = parseContacts;
 exports.contactsWithEmail = contactsWithEmail;
+exports.usableEmails = usableEmails;
+exports.emailStatusOf = emailStatusOf;
+exports.invalidStatusOf = invalidStatusOf;
+exports.contactsWithUsableEmail = contactsWithUsableEmail;
+exports.isEffectiveEmail = isEffectiveEmail;
 exports.extractContactSection = extractContactSection;
 exports.stripFrontmatter = stripFrontmatter;
 exports.findContact = findContact;
 exports.findContactByEmail = findContactByEmail;
+const email_status_1 = require("src/core/email-status.ts");
 const HEADING_RE = /^##[ \t]+(contact|contacts|联系人|联系方式)[ \t]*$/i;
 const SECTION_END_RE = /^#{1,2}[ \t]+\S/;
 const LIST_RE = /^([-*+]|\d+[.)])[ \t]+(.*)$/;
@@ -5270,7 +6247,7 @@ function extractTokens(text, keepPhones = false) {
     };
 }
 function cleanText(text) {
-    return text
+    return (0, email_status_1.stripEmailMarks)(text)
         .replace(/\*\*/g, "")
         .replace(/[\u200b-\u200d\ufeff]/g, "")
         .replace(/\s+/g, " ")
@@ -5391,7 +6368,10 @@ function parseHeaderLine(text) {
 }
 /** `raw` 里去掉「岗位未知」的空小括号，避免它出现在 AI 提示词和邮件元数据里。 */
 function cleanRaw(text) {
-    return text.replace(/[（(]\s*[）)]/g, " ").replace(/\s+/g, " ").trim();
+    return (0, email_status_1.stripEmailMarks)(text)
+        .replace(/[（(]\s*[）)]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
 }
 /** 名称行里括号身份后面的备注 + 标签，一起收进联系人备注。 */
 function contactNotes(rest, tags) {
@@ -5445,6 +6425,20 @@ function parseContacts(markdown) {
     const contacts = [];
     let plainMode = false;
     let current = null;
+    /** 同一行里既有邮箱又有 `#邮箱状态/…` 时，该行邮箱都带上这个状态。 */
+    const marksFromLine = (emails, line) => {
+        const tag = (0, email_status_1.findEmailStatusTag)(line);
+        if (!tag)
+            return [];
+        const status = (0, email_status_1.statusOfTag)(tag);
+        if (!status)
+            return [];
+        return emails.map((email) => ({
+            email: (0, email_status_1.normalizeEmailAddress)(email),
+            status,
+            tag,
+        }));
+    };
     const flush = () => {
         if (!current)
             return;
@@ -5464,6 +6458,7 @@ function parseContacts(markdown) {
             name,
             role: current.role,
             emails: current.emails,
+            emailStatuses: current.emailStatuses,
             phones: current.phones,
             links: current.links,
             notes: current.notes,
@@ -5548,6 +6543,7 @@ function parseContacts(markdown) {
                 name: header.name,
                 role: header.role,
                 emails: header.emails,
+                emailStatuses: marksFromLine(header.emails, trimmed),
                 phones: header.phones,
                 links: header.links,
                 notes: header.notes,
@@ -5575,6 +6571,7 @@ function parseContacts(markdown) {
                     name: header.name,
                     role: header.role,
                     emails: header.emails,
+                    emailStatuses: marksFromLine(header.emails, body),
                     phones: header.phones,
                     links: header.links,
                     notes: header.notes,
@@ -5598,6 +6595,7 @@ function parseContacts(markdown) {
         const tokens = extractTokens(bodyText);
         current.endLine = i + 1;
         current.emails.push(...tokens.emails);
+        current.emailStatuses.push(...marksFromLine(tokens.emails, bodyText));
         current.phones.push(...tokens.phones);
         current.links.push(...tokens.links);
         current.channels.push(...extractContactChannels(bodyText));
@@ -5617,6 +6615,14 @@ function parseContacts(markdown) {
     // Deduplicate per contact while keeping order.
     for (const contact of contacts) {
         contact.emails = dedupe(contact.emails);
+        const seenStatus = new Set();
+        contact.emailStatuses = contact.emailStatuses.filter((mark) => {
+            const key = (0, email_status_1.normalizeEmailAddress)(mark.email);
+            if (!key || seenStatus.has(key))
+                return false;
+            seenStatus.add(key);
+            return true;
+        });
         contact.phones = dedupe(contact.phones);
         contact.links = dedupe(contact.links);
         const seenChannels = new Set();
@@ -5647,6 +6653,36 @@ function parseContacts(markdown) {
 /** Contacts that can actually receive an email. */
 function contactsWithEmail(contacts) {
     return contacts.filter((contact) => contact.emails.length > 0);
+}
+/** 联系人里状态不是「失效」的邮箱，保持原顺序。 */
+function usableEmails(contact) {
+    var _a;
+    const blocked = new Set(((_a = contact.emailStatuses) !== null && _a !== void 0 ? _a : [])
+        .filter((mark) => (0, email_status_1.isInvalidStatus)(mark.status))
+        .map((mark) => (0, email_status_1.normalizeEmailAddress)(mark.email)));
+    return contact.emails.filter((address) => !blocked.has((0, email_status_1.normalizeEmailAddress)(address)));
+}
+/** 某个邮箱的状态；没被标记返回 null。 */
+function emailStatusOf(contact, email) {
+    var _a;
+    const target = (0, email_status_1.normalizeEmailAddress)(email);
+    if (!target)
+        return null;
+    const mark = ((_a = contact.emailStatuses) !== null && _a !== void 0 ? _a : []).find((item) => (0, email_status_1.normalizeEmailAddress)(item.email) === target);
+    return mark ? mark.status : null;
+}
+/** 某个邮箱被标了失效状态时返回该状态；否则 null。 */
+function invalidStatusOf(contact, email) {
+    const status = emailStatusOf(contact, email);
+    return status && (0, email_status_1.isInvalidStatus)(status) ? status : null;
+}
+/** 还有可用邮箱的联系人。 */
+function contactsWithUsableEmail(contacts) {
+    return contacts.filter((contact) => usableEmails(contact).length > 0);
+}
+/** 某个邮箱是否被标了 `#邮箱状态/有效沟通`。 */
+function isEffectiveEmail(contact, email) {
+    return emailStatusOf(contact, email) === email_status_1.EFFECTIVE_EMAIL_STATUS;
 }
 /** Return the raw `## Contact` / `## 联系人` section, or an empty string. */
 function extractContactSection(markdown) {
@@ -5984,6 +7020,257 @@ function filterEmailRows(rows, query) {
         visible.push(row);
     }
     return { visible, hiddenDuplicateCount };
+}
+
+};
+__modules["src/core/email-status.ts"] = function(module, exports, require) {
+"use strict";
+/**
+ * 邮箱状态标签：唯一真源是客户笔记 `## Contact` / `## 联系人` 区段里、
+ * 含该邮箱那一行上的 `#邮箱状态/…`。
+ *
+ * 固定 5 个取值：
+ * - `有效沟通`：这个邮箱真的联系上了；保存联系人时客户进度同步改成 `3.有效沟通`。
+ * - `失效`（未分类）、`不存在`、`已满`、`拒收`：都算「失效」，不再生成、拦验收、拦发送。
+ *
+ * 约定：
+ * - 分类只作展示与统计，除 `有效沟通` 外的任何 `#邮箱状态/…` 都同样拦截。
+ * - 未知的 `#邮箱状态/xxx` 按 `失效` 处理，但标签原文保留，不擅自改写。
+ * - 写标签只做行级操作：定位 `## Contact` / `## 联系人` 区段内包含该地址的那一行，
+ *   把标签插在地址后面 / 换值 / 删掉；其它行、缩进、frontmatter 一概不动。
+ * - 旧写法 `#邮箱失效/…` 与 `#有效沟通` 不再识别（写回只写 `#邮箱状态/…`）；
+ *   清理文本时仍会一起剥掉，免得脏文本渗进 AI 提示词和邮件元数据。
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.EMAIL_STATUS_OPTIONS = exports.EMAIL_MARK_TAG_RE = exports.EMAIL_STATUS_TAG_RE = exports.EFFECTIVE_EMAIL_STATUS = exports.EMAIL_STATUS_VALUES = exports.EMAIL_STATUS_TAG = void 0;
+exports.normalizeEmailAddress = normalizeEmailAddress;
+exports.tagOfStatus = tagOfStatus;
+exports.statusOfTag = statusOfTag;
+exports.isInvalidStatus = isInvalidStatus;
+exports.isEmailStatusTag = isEmailStatusTag;
+exports.findEmailStatusTag = findEmailStatusTag;
+exports.hasInvalidStatusTag = hasInvalidStatusTag;
+exports.summarizeInvalidStatuses = summarizeInvalidStatuses;
+exports.stripEmailMarks = stripEmailMarks;
+exports.setEmailStatusInContent = setEmailStatusInContent;
+exports.EMAIL_STATUS_TAG = "#邮箱状态";
+exports.EMAIL_STATUS_VALUES = [
+    "有效沟通",
+    "失效",
+    "不存在",
+    "已满",
+    "拒收",
+];
+/** 唯一「不算失效」的状态。 */
+exports.EFFECTIVE_EMAIL_STATUS = "有效沟通";
+const HEADING_RE = /^##[ \t]+(contact|contacts|联系人|联系方式)[ \t]*$/i;
+const SECTION_END_RE = /^#{1,2}[ \t]+\S/;
+const EMAIL_RE = /[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const FULL_WIDTH_SPACE = "[ \t\u3000]";
+/** 所有 `#邮箱状态` / `#邮箱状态/xxx` 标签；结束边界是空白、标点或行尾。 */
+exports.EMAIL_STATUS_TAG_RE = /#邮箱状态(?:\/[^\s,，。;；:：、|()（）[\]【】"']+)?/g;
+/** 清理文本用：新标签 + 旧写法（`#邮箱失效…` / `#有效沟通`）一起剥掉。 */
+exports.EMAIL_MARK_TAG_RE = /#(?:邮箱状态|邮箱失效)(?:\/[^\s,，。;；:：、|()（）[\]【】"']+)?|#有效沟通/g;
+/** 编辑联系人里「邮箱状态」下拉的选项（`""` 表示不标记）。 */
+exports.EMAIL_STATUS_OPTIONS = [
+    { tag: "", label: "无标记" },
+    { tag: `${exports.EMAIL_STATUS_TAG}/有效沟通`, label: "有效沟通（进度 → 3.有效沟通）" },
+    { tag: `${exports.EMAIL_STATUS_TAG}/失效`, label: "失效" },
+    { tag: `${exports.EMAIL_STATUS_TAG}/不存在`, label: "失效：不存在" },
+    { tag: `${exports.EMAIL_STATUS_TAG}/已满`, label: "失效：已满" },
+    { tag: `${exports.EMAIL_STATUS_TAG}/拒收`, label: "失效：拒收" },
+];
+function normalizeEmailAddress(value) {
+    return (value !== null && value !== void 0 ? value : "").trim().toLowerCase();
+}
+/** 状态 → 标签。 */
+function tagOfStatus(status) {
+    return `${exports.EMAIL_STATUS_TAG}/${status}`;
+}
+/** 标签 → 状态；不是 `#邮箱状态*` 标签返回 null。未知二级值归 `失效`。 */
+function statusOfTag(tag) {
+    const value = (tag !== null && tag !== void 0 ? tag : "").trim();
+    if (!value.startsWith(exports.EMAIL_STATUS_TAG))
+        return null;
+    const sub = value.slice(exports.EMAIL_STATUS_TAG.length).replace(/^\//, "").trim();
+    if (!sub)
+        return "失效";
+    return exports.EMAIL_STATUS_VALUES.includes(sub)
+        ? sub
+        : "失效";
+}
+/** 除 `有效沟通` 以外都算失效。 */
+function isInvalidStatus(status) {
+    return status !== exports.EFFECTIVE_EMAIL_STATUS;
+}
+/** 是不是合法的邮箱状态标签（空串也算合法 = 不标记）。 */
+function isEmailStatusTag(tag) {
+    const value = (tag !== null && tag !== void 0 ? tag : "").trim();
+    if (!value)
+        return true;
+    return (value.startsWith(`${exports.EMAIL_STATUS_TAG}/`) &&
+        exports.EMAIL_STATUS_VALUES.includes(value.slice(exports.EMAIL_STATUS_TAG.length + 1)));
+}
+/** 一行里的第一个邮箱状态标签（没有则 null）。 */
+function findEmailStatusTag(text) {
+    exports.EMAIL_STATUS_TAG_RE.lastIndex = 0;
+    const match = exports.EMAIL_STATUS_TAG_RE.exec(text);
+    return match ? match[0] : null;
+}
+/** 一行里有没有「失效」类的邮箱状态标签。 */
+function hasInvalidStatusTag(text) {
+    const tag = findEmailStatusTag(text);
+    if (!tag)
+        return false;
+    const status = statusOfTag(tag);
+    return status !== null && isInvalidStatus(status);
+}
+/** 按状态汇总失效邮箱数量，例如 `不存在 2 / 失效 1`（不含有效沟通）；没有则空串。 */
+function summarizeInvalidStatuses(marks) {
+    var _a, _b;
+    const counts = new Map();
+    for (const mark of marks) {
+        if (!isInvalidStatus(mark.status))
+            continue;
+        counts.set(mark.status, ((_a = counts.get(mark.status)) !== null && _a !== void 0 ? _a : 0) + 1);
+    }
+    const parts = [];
+    for (const status of exports.EMAIL_STATUS_VALUES) {
+        if (!isInvalidStatus(status))
+            continue;
+        const count = (_b = counts.get(status)) !== null && _b !== void 0 ? _b : 0;
+        if (count > 0)
+            parts.push(`${status} ${count}`);
+    }
+    return parts.join(" / ");
+}
+/** 去掉文本里所有邮箱标记标签（含旧写法），并收拢多余空格。 */
+function stripEmailMarks(text) {
+    exports.EMAIL_MARK_TAG_RE.lastIndex = 0;
+    if (!exports.EMAIL_MARK_TAG_RE.test(text))
+        return text;
+    exports.EMAIL_MARK_TAG_RE.lastIndex = 0;
+    return text
+        .replace(exports.EMAIL_MARK_TAG_RE, " ")
+        .replace(new RegExp(`${FULL_WIDTH_SPACE}{2,}`, "g"), " ")
+        .replace(/[ \t]+$/g, "");
+}
+/** 取 `## Contact` / `## 联系人` 区段的行范围（0-based，含首尾），找不到返回 null。 */
+function contactSectionRange(lines) {
+    var _a, _b;
+    let start = -1;
+    for (let i = 0; i < lines.length; i++) {
+        if (HEADING_RE.test((_a = lines[i]) !== null && _a !== void 0 ? _a : "")) {
+            start = i;
+            break;
+        }
+    }
+    if (start < 0)
+        return null;
+    let end = lines.length - 1;
+    for (let i = start + 1; i < lines.length; i++) {
+        if (SECTION_END_RE.test((_b = lines[i]) !== null && _b !== void 0 ? _b : "")) {
+            end = i - 1;
+            break;
+        }
+    }
+    return { start, end };
+}
+/** 某一行里是否出现该邮箱（整词比对，不区分大小写）。 */
+function lineHasEmail(line, email) {
+    EMAIL_RE.lastIndex = 0;
+    for (const match of line.matchAll(EMAIL_RE)) {
+        if (normalizeEmailAddress(match[0]) === email)
+            return true;
+    }
+    return false;
+}
+/** 把标签插到该行第一个匹配邮箱的后面；已有标签时原地换值。 */
+function insertTagAfterEmail(line, email, tag) {
+    var _a;
+    let insertEnd = -1;
+    EMAIL_RE.lastIndex = 0;
+    for (const match of line.matchAll(EMAIL_RE)) {
+        if (normalizeEmailAddress(match[0]) !== email)
+            continue;
+        insertEnd = ((_a = match.index) !== null && _a !== void 0 ? _a : 0) + match[0].length;
+        break;
+    }
+    if (insertEnd < 0)
+        return line;
+    // 已经有状态标签：原地换值，不叠加。
+    if (findEmailStatusTag(line) !== null) {
+        exports.EMAIL_STATUS_TAG_RE.lastIndex = 0;
+        return line.replace(exports.EMAIL_STATUS_TAG_RE, tag);
+    }
+    return `${line.slice(0, insertEnd)} ${tag}${line.slice(insertEnd)}`;
+}
+/**
+ * 在客户笔记里给某个邮箱设置 / 去掉 `#邮箱状态/…` 标签（`status = null` 表示去掉）。
+ *
+ * 只动「`## Contact` / `## 联系人` 区段里包含该地址的那一行」，其余内容原样返回；
+ * 重复设置同一个状态是幂等的。
+ */
+function setEmailStatusInContent(content, email, status) {
+    var _a, _b;
+    const target = normalizeEmailAddress(email);
+    if (!target) {
+        return { content, changed: false, reason: "缺少邮箱地址" };
+    }
+    const eol = content.includes("\r\n") ? "\r\n" : "\n";
+    const lines = content.split(/\r?\n/);
+    const range = contactSectionRange(lines);
+    if (!range) {
+        return {
+            content,
+            changed: false,
+            reason: "客户笔记里没有 `## Contact` / `## 联系人` 区段",
+        };
+    }
+    let index = -1;
+    for (let i = range.start + 1; i <= range.end; i++) {
+        if (lineHasEmail((_a = lines[i]) !== null && _a !== void 0 ? _a : "", target)) {
+            index = i;
+            break;
+        }
+    }
+    if (index < 0) {
+        return {
+            content,
+            changed: false,
+            reason: `联系人区段里找不到邮箱 ${email} 所在的行`,
+        };
+    }
+    const line = stripLegacyMarks((_b = lines[index]) !== null && _b !== void 0 ? _b : "");
+    const next = status === null
+        ? stripStatusTag(line)
+        : insertTagAfterEmail(line, target, tagOfStatus(status));
+    if (next === line) {
+        return { content, changed: false, reason: null };
+    }
+    lines[index] = next;
+    return { content: lines.join(eol), changed: true, reason: null };
+}
+/** 顺手清掉这一行上的旧写法标签（`#邮箱失效…` / `#有效沟通`），不当作语义。 */
+const LEGACY_MARK_RE = /#(?:邮箱失效(?:\/[^\s,，。;；:：、|()（）[\]【】"']+)?|有效沟通)/g;
+function stripLegacyMarks(line) {
+    if (!line.includes("#邮箱失效") && !line.includes("#有效沟通"))
+        return line;
+    return line
+        .replace(LEGACY_MARK_RE, " ")
+        .replace(new RegExp(`${FULL_WIDTH_SPACE}{2,}`, "g"), " ")
+        .replace(/[ \t]+$/g, "");
+}
+/** 只去掉 `#邮箱状态*` 标签（其余文本原样保留）。 */
+function stripStatusTag(line) {
+    exports.EMAIL_STATUS_TAG_RE.lastIndex = 0;
+    if (!exports.EMAIL_STATUS_TAG_RE.test(line))
+        return line;
+    exports.EMAIL_STATUS_TAG_RE.lastIndex = 0;
+    return line
+        .replace(exports.EMAIL_STATUS_TAG_RE, " ")
+        .replace(new RegExp(`${FULL_WIDTH_SPACE}{2,}`, "g"), " ")
+        .replace(/[ \t]+$/g, "");
 }
 
 };
@@ -6947,6 +8234,265 @@ function customerGenerationInput(record, linkPropertyName) {
             linkedAIPaths.push(target);
     }
     return { path: record.path, name: record.name, linkedAIPaths };
+}
+
+};
+__modules["src/core/imap.ts"] = function(module, exports, require) {
+"use strict";
+/**
+ * 自研 IMAP 会话（协议层，只读）。
+ *
+ * 只做「查退信」真正需要的那一小段：
+ * `LOGIN → (STARTTLS) → CAPABILITY → [ID] → SELECT INBOX → UID SEARCH →
+ * UID FETCH <uid> (BODY.PEEK[]) → LOGOUT`。
+ *
+ * 几条硬性规则：
+ * - 纯 TS，不 import "obsidian"，也不 import "net"/"tls"：socket 由
+ *   `src/obsidian/imap-transport.ts` 注入，测试用脚本化假传输层驱动。
+ * - **只读**：一律 `BODY.PEEK[]`，全流程不发 `UID STORE`、不删信、不移动。
+ *   `\Seen` 的意思是「客户真的看了邮件」，插件拿不到，所以不去动它。
+ * - 163/126 不先发 `ID` 会报 `Unsafe Login`：CAPABILITY 里声明 ID 就补发一条，
+ *   失败不拦（其它服务器不认也没关系）。
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.ImapError = void 0;
+exports.imapStageLabel = imapStageLabel;
+exports.describeImapFailure = describeImapFailure;
+exports.quoteImapString = quoteImapString;
+exports.formatImapDate = formatImapDate;
+exports.parseCapabilities = parseCapabilities;
+exports.parseUidSearch = parseUidSearch;
+exports.imapTestConnection = imapTestConnection;
+exports.fetchInboxMessages = fetchInboxMessages;
+class ImapError extends Error {
+    constructor(stage, response) {
+        super(`IMAP ${imapStageLabel(stage)}失败：${response}`);
+        this.name = "ImapError";
+        this.stage = stage;
+        this.response = response;
+    }
+}
+exports.ImapError = ImapError;
+/** 中文阶段名，用于 Notice / 发送日志 / 设置页提示。 */
+function imapStageLabel(stage) {
+    switch (stage) {
+        case "greeting":
+            return "服务器问候";
+        case "starttls":
+            return "STARTTLS";
+        case "capability":
+            return "读取能力";
+        case "auth":
+            return "登录认证";
+        case "id":
+            return "客户端标识";
+        case "select":
+            return "打开 INBOX";
+        case "search":
+            return "查找邮件";
+        case "fetch":
+            return "读取邮件";
+        case "logout":
+            return "断开";
+        default:
+            return stage;
+    }
+}
+/** 把任意异常整理成「一句人话」。 */
+function describeImapFailure(error) {
+    if (error instanceof ImapError) {
+        if (error.stage === "auth") {
+            return {
+                stage: error.stage,
+                message: `IMAP 登录失败：${error.response}（多数邮箱要用「授权码」而不是登录密码）`,
+            };
+        }
+        return {
+            stage: error.stage,
+            message: `${imapStageLabel(error.stage)}失败：${error.response}`,
+        };
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    return { stage: "network", message };
+}
+/** IMAP 字符串字面量：双引号包裹并转义 `\` 与 `"`。 */
+function quoteImapString(value) {
+    return `"${(value !== null && value !== void 0 ? value : "").replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+/** IMAP SEARCH 的日期格式：`15-Dec-2026`（英文月份缩写）。 */
+function formatImapDate(date) {
+    var _a;
+    const months = [
+        "Jan",
+        "Feb",
+        "Mar",
+        "Apr",
+        "May",
+        "Jun",
+        "Jul",
+        "Aug",
+        "Sep",
+        "Oct",
+        "Nov",
+        "Dec",
+    ];
+    const day = String(date.getUTCDate()).padStart(2, "0");
+    return `${day}-${(_a = months[date.getUTCMonth()]) !== null && _a !== void 0 ? _a : "Jan"}-${date.getUTCFullYear()}`;
+}
+/** 从 `* CAPABILITY …` 应答里抽能力名（大写）。 */
+function parseCapabilities(raw) {
+    var _a;
+    const caps = new Set();
+    for (const line of raw.split(/\r?\n/)) {
+        const match = /^\*\s+CAPABILITY\s+(.*)$/i.exec(line.trim());
+        if (!match)
+            continue;
+        for (const token of ((_a = match[1]) !== null && _a !== void 0 ? _a : "").split(/\s+/)) {
+            const value = token.trim().toUpperCase();
+            if (value)
+                caps.add(value);
+        }
+    }
+    return [...caps];
+}
+/** 从 `* SEARCH 1 2 3` 应答里抽 UID 列表（升序去重）。 */
+function parseUidSearch(raw) {
+    var _a;
+    const uids = [];
+    for (const line of raw.split(/\r?\n/)) {
+        const match = /^\*\s+SEARCH\b(.*)$/i.exec(line.trim());
+        if (!match)
+            continue;
+        for (const token of ((_a = match[1]) !== null && _a !== void 0 ? _a : "").split(/\s+/)) {
+            const value = Number.parseInt(token, 10);
+            if (Number.isFinite(value) && value > 0)
+                uids.push(value);
+        }
+    }
+    return [...new Set(uids)].sort((a, b) => a - b);
+}
+class ImapSession {
+    constructor(transport) {
+        this.transport = transport;
+        this.tagSeq = 0;
+    }
+    nextTag() {
+        this.tagSeq += 1;
+        return `eo${this.tagSeq}`;
+    }
+    /** 发一条带标签的命令，读到该标签的状态行；`NO` / `BAD` 直接抛错。 */
+    async command(text, stage) {
+        const tag = this.nextTag();
+        await this.transport.write(`${tag} ${text}\r\n`);
+        return await this.readUntilTagged(tag, stage);
+    }
+    /** 发一条命令，但不因 `NO` / `BAD` 抛错（`ID` 这类可选命令用）。 */
+    async tryCommand(text, stage) {
+        const tag = this.nextTag();
+        await this.transport.write(`${tag} ${text}\r\n`);
+        let raw = "";
+        const literals = [];
+        for (;;) {
+            const line = await this.transport.readLine();
+            raw += line;
+            const literal = /~?\{(\d+)\+?\}\r\n$/.exec(line);
+            if (literal) {
+                const bytes = Number(literal[1]);
+                literals.push(await this.transport.readLiteral(bytes));
+                continue;
+            }
+            if (line.startsWith(tag))
+                return { raw, literals };
+        }
+    }
+    async readUntilTagged(tag, stage) {
+        let raw = "";
+        const literals = [];
+        for (;;) {
+            const line = await this.transport.readLine();
+            raw += line;
+            const literal = /~?\{(\d+)\+?\}\r\n$/.exec(line);
+            if (literal) {
+                const bytes = Number(literal[1]);
+                literals.push(await this.transport.readLiteral(bytes));
+                continue;
+            }
+            if (line.startsWith(`${tag} `) || line.trim() === tag) {
+                const rest = line.slice(tag.length).trim();
+                if (/^(NO|BAD)\b/i.test(rest)) {
+                    throw new ImapError(stage, rest);
+                }
+                return { raw, literals };
+            }
+        }
+    }
+}
+/** 建立并登录会话（含 STARTTLS 与必要的 ID）。 */
+async function openSession(session, transport, config) {
+    var _a;
+    const greeting = await transport.readLine();
+    if (!/^\*\s+(OK|PREAUTH)\b/i.test(greeting.trim())) {
+        throw new ImapError("greeting", greeting.trim());
+    }
+    if (config.security === "starttls") {
+        await session.command("STARTTLS", "starttls");
+        await transport.startTls();
+    }
+    await session.command("CAPABILITY", "capability");
+    if (!/\bPREAUTH\b/i.test(greeting)) {
+        await session.command(`LOGIN ${quoteImapString(config.username)} ${quoteImapString(config.password)}`, "auth");
+        await session.command("CAPABILITY", "capability");
+    }
+    // 163/126 不先发 ID 会报 Unsafe Login；其它服务器不认也无所谓（NO/BAD 忽略）。
+    const name = ((_a = config.clientName) !== null && _a !== void 0 ? _a : "obsidian-email-outreach").trim();
+    await session.tryCommand(`ID ("name" "EmailOutreach" "version" "1.0" "vendor" ${quoteImapString(name)})`, "id");
+}
+/** 设置页「测试连接」：登录 → 打开 INBOX，然后断开。 */
+async function imapTestConnection(transport, config) {
+    const session = new ImapSession(transport);
+    try {
+        await openSession(session, transport, config);
+        await session.command("SELECT INBOX", "select");
+        await session.tryCommand("LOGOUT", "logout");
+    }
+    finally {
+        await transport.close();
+    }
+}
+/** 从后端起摘出要读的 UID 与原始邮件（只读，不改任何邮件状态）。 */
+async function fetchInboxMessages(transport, config, options) {
+    var _a, _b;
+    const session = new ImapSession(transport);
+    const messages = [];
+    let uids = [];
+    try {
+        await openSession(session, transport, config);
+        await session.command("SELECT INBOX", "select");
+        const query = options.sinceUid !== null
+            ? `UID SEARCH UID ${options.sinceUid}:*`
+            : `UID SEARCH SINCE ${formatImapDate(options.sinceDate)}`;
+        const searchResult = await session.command(query, "search");
+        uids = parseUidSearch(searchResult.raw);
+        if (options.sinceUid !== null) {
+            uids = uids.filter((uid) => uid >= options.sinceUid);
+        }
+        const limit = Math.max(0, options.limit);
+        uids = uids.slice(0, limit);
+        for (const uid of uids) {
+            const fetched = await session.command(`UID FETCH ${uid} (BODY.PEEK[])`, "fetch");
+            const raw = (_a = fetched.literals[0]) !== null && _a !== void 0 ? _a : "";
+            messages.push({ uid, raw });
+        }
+        await session.tryCommand("LOGOUT", "logout");
+    }
+    finally {
+        await transport.close();
+    }
+    return {
+        uids,
+        messages,
+        lastUid: uids.length > 0 ? ((_b = uids[uids.length - 1]) !== null && _b !== void 0 ? _b : null) : null,
+    };
 }
 
 };
@@ -8243,6 +9789,7 @@ exports.emailEditIntent = emailEditIntent;
 exports.buildEmailRevisionPrompt = buildEmailRevisionPrompt;
 exports.describeEmailTask = describeEmailTask;
 exports.buildGreetingUserPrompt = buildGreetingUserPrompt;
+const contact_parser_1 = require("src/core/contact-parser.ts");
 const DELIMITER_OPEN = "<<<BUSINESS_KNOWLEDGE>>>";
 const DELIMITER_CLOSE = "<<<END_BUSINESS_KNOWLEDGE>>>";
 const DATA_OPEN = "<<<CUSTOMER_DATA>>>";
@@ -8302,17 +9849,21 @@ function renderKnowledge(knowledge) {
     return parts.join("\n");
 }
 function renderContacts(contacts) {
-    const payload = contacts.map((contact) => ({
-        id: contact.id,
-        raw: contact.raw,
-        name: contact.name,
-        role: contact.role,
-        emails: contact.emails,
-        phones: contact.phones,
-        links: contact.links,
-        notes: contact.notes,
-        has_email: contact.emails.length > 0,
-    }));
+    const payload = contacts.map((contact) => {
+        // 标了 `#邮箱失效*` 的邮箱不给 AI，避免它编出会被校验丢掉的信。
+        const emails = (0, contact_parser_1.usableEmails)(contact);
+        return {
+            id: contact.id,
+            raw: contact.raw,
+            name: contact.name,
+            role: contact.role,
+            emails,
+            phones: contact.phones,
+            links: contact.links,
+            notes: contact.notes,
+            has_email: emails.length > 0,
+        };
+    });
     return JSON.stringify(payload, null, 2);
 }
 function renderCustomer(customer) {
@@ -9822,13 +11373,15 @@ function dueAtFor(row) {
 }
 /** 取出此刻应该发送的邮件，按到期时间升序（同客户先发早的那封）。 */
 function selectDueEmails(rows, options) {
-    var _a, _b;
+    var _a, _b, _c;
     const nowMs = options.now.getTime();
     const exclude = (_a = options.excludeKeys) !== null && _a !== void 0 ? _a : new Set();
     const limit = (_b = options.limit) !== null && _b !== void 0 ? _b : exports.MAX_SENDS_PER_TICK;
     const candidates = [];
     for (const row of rows) {
         if (exclude.has(row.key))
+            continue;
+        if ((_c = options.isEmailInvalid) === null || _c === void 0 ? void 0 : _c.call(options, row))
             continue;
         const due = dueAtFor(row);
         if (!due)
@@ -9847,11 +11400,13 @@ function selectDueEmails(rows, options) {
     return candidates.slice(0, Math.max(0, limit));
 }
 /** 下一封未来才到期的邮件时间；只用于界面提示，不影响发送。 */
-function nextDueAt(rows, excludeKeys) {
+function nextDueAt(rows, excludeKeys, isEmailInvalid) {
     const exclude = excludeKeys !== null && excludeKeys !== void 0 ? excludeKeys : new Set();
     let next = null;
     for (const row of rows) {
         if (exclude.has(row.key))
+            continue;
+        if (isEmailInvalid === null || isEmailInvalid === void 0 ? void 0 : isEmailInvalid(row))
             continue;
         const due = dueAtFor(row);
         if (!due)
@@ -10770,6 +12325,8 @@ function smtpStageLabel(stage) {
             return "正文投递";
         case "quit":
             return "断开";
+        case "suppress":
+            return "收件人名单检查";
         default:
             return stage;
     }
@@ -12741,6 +14298,270 @@ function attachColumnResize(table, headerCells, options) {
 }
 
 };
+__modules["src/obsidian/combo-input.ts"] = function(module, exports, require) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.buildCombo = buildCombo;
+const filters_1 = require("src/core/filters.ts");
+/**
+ * 「输入 + 已选」一体的值控件：多选时已选值以 chip 贴在输入框前面，
+ * 候选列表在下方展开，随输入过滤，输入没命中时可直接新建。
+ * 单选时输入框直接显示当前值，同样可以下拉选或直接打字。
+ */
+function buildCombo(container, options) {
+    var _a, _b;
+    const multi = (_a = options.multi) !== null && _a !== void 0 ? _a : false;
+    const { suggestions, placeholder, onChange } = options;
+    let selected = [...options.values];
+    let highlight = -1;
+    let dirty = false;
+    let open = false;
+    const combo = container.createDiv({
+        cls: options.cls ? `eo-combo ${options.cls}` : "eo-combo",
+    });
+    if (multi) {
+        combo.addClass("eo-combo-multi");
+    }
+    const chips = combo.createDiv({ cls: "eo-combo-chips" });
+    const input = combo.createEl("input", {
+        type: "text",
+        cls: "eo-combo-input",
+        value: multi ? "" : ((_b = selected[0]) !== null && _b !== void 0 ? _b : ""),
+        attr: { placeholder },
+    });
+    const caret = combo.createSpan({
+        cls: "eo-combo-caret",
+        text: "▾",
+        attr: { "aria-hidden": "true" },
+    });
+    const list = combo.createDiv({ cls: "eo-combo-list" });
+    list.hide();
+    const setSelected = (next) => {
+        selected = next;
+        onChange(next);
+        renderChips();
+        renderList();
+    };
+    const renderChips = () => {
+        chips.empty();
+        if (!multi || selected.length === 0) {
+            chips.hide();
+            return;
+        }
+        chips.show();
+        for (const value of selected) {
+            const chip = chips.createSpan({ cls: "eo-combo-chip" });
+            chip.createSpan({ text: value });
+            chip
+                .createEl("button", {
+                cls: "eo-combo-chip-remove",
+                text: "×",
+                attr: { type: "button", "aria-label": `移除 ${value}` },
+            })
+                .addEventListener("click", () => {
+                setSelected(selected.filter((item) => item !== value));
+                input.focus();
+            });
+        }
+    };
+    const items = () => {
+        const query = dirty ? input.value : "";
+        const { matches, createValue } = (0, filters_1.pickFilterSuggestions)(suggestions, query, multi ? selected : []);
+        // 已选值仍然列出来（带选中标记），点一下就取消。
+        const needle = query.trim().toLowerCase();
+        const picked = multi
+            ? selected.filter((value) => needle === "" || value.toLowerCase().includes(needle))
+            : [];
+        const result = [
+            ...picked.map((value) => ({ label: value, value, create: false })),
+            ...matches.map((value) => ({ label: value, value, create: false })),
+        ];
+        if (createValue) {
+            result.push({
+                label: `使用「${createValue}」`,
+                value: createValue,
+                create: true,
+            });
+        }
+        return result;
+    };
+    const renderList = () => {
+        if (!open)
+            return;
+        list.empty();
+        const rows = items();
+        if (rows.length === 0) {
+            list.createDiv({ cls: "eo-combo-empty", text: "没有匹配的值" });
+            return;
+        }
+        if (highlight >= rows.length)
+            highlight = rows.length - 1;
+        rows.forEach((item, index) => {
+            const option = list.createDiv({
+                cls: [
+                    "eo-combo-option",
+                    item.create ? "eo-combo-create" : "",
+                    index === highlight ? "is-highlighted" : "",
+                    selected.includes(item.value) ? "is-selected" : "",
+                ]
+                    .filter(Boolean)
+                    .join(" "),
+            });
+            option.createSpan({ text: item.label });
+            // mousedown 阻止默认行为：点候选不会让输入框失焦，也不会先收起列表。
+            option.addEventListener("mousedown", (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+            });
+            option.addEventListener("click", () => activate(item));
+        });
+    };
+    const openList = () => {
+        open = true;
+        highlight = -1;
+        list.show();
+        renderList();
+    };
+    const closeList = () => {
+        if (!open)
+            return;
+        open = false;
+        highlight = -1;
+        list.hide();
+    };
+    const activate = (item) => {
+        if (multi) {
+            if (item.create) {
+                setSelected([...selected, item.value]);
+            }
+            else {
+                setSelected(selected.includes(item.value)
+                    ? selected.filter((value) => value !== item.value)
+                    : [...selected, item.value]);
+            }
+            input.value = "";
+            dirty = false;
+            openList();
+            input.focus();
+            return;
+        }
+        input.value = item.value;
+        dirty = false;
+        setSelected([item.value]);
+        closeList();
+    };
+    const commitTyped = () => {
+        const rows = items();
+        if (highlight >= 0 && highlight < rows.length) {
+            activate(rows[highlight]);
+            return;
+        }
+        const text = input.value.trim();
+        if (!text)
+            return;
+        activate({ label: text, value: text, create: true });
+    };
+    input.addEventListener("focus", () => {
+        dirty = false;
+        openList();
+    });
+    // 选中后焦点仍留在输入框，再点一下也要能重新展开候选。
+    input.addEventListener("click", () => {
+        if (!open)
+            openList();
+    });
+    // 点控件空白处也能开候选（不用精确点到输入框）。
+    combo.addEventListener("click", (event) => {
+        const target = event.target;
+        if (target === combo || target === chips)
+            input.focus();
+    });
+    caret.addEventListener("mousedown", (event) => {
+        // 不抢输入框焦点，避免 blur 先提交一次。
+        event.preventDefault();
+        event.stopPropagation();
+    });
+    caret.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (open) {
+            closeList();
+        }
+        else {
+            input.focus();
+            openList();
+        }
+    });
+    input.addEventListener("input", () => {
+        dirty = true;
+        highlight = -1;
+        openList();
+    });
+    input.addEventListener("keydown", (event) => {
+        const rows = items();
+        if (event.key === "ArrowDown") {
+            event.preventDefault();
+            if (!open)
+                openList();
+            highlight = rows.length === 0 ? -1 : Math.min(highlight + 1, rows.length - 1);
+            renderList();
+            return;
+        }
+        if (event.key === "ArrowUp") {
+            event.preventDefault();
+            highlight = Math.max(highlight - 1, -1);
+            renderList();
+            return;
+        }
+        if (event.key === "Enter") {
+            event.preventDefault();
+            commitTyped();
+            return;
+        }
+        if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            closeList();
+            return;
+        }
+        if (event.key === "Backspace" && multi && input.value === "" && selected.length > 0) {
+            setSelected(selected.slice(0, -1));
+        }
+    });
+    input.addEventListener("blur", () => {
+        var _a;
+        // 失焦即提交已输入的内容（多选/数值类都允许直接打字）。
+        const text = input.value.trim();
+        if (multi) {
+            if (text && !selected.includes(text)) {
+                setSelected([...selected, text]);
+                input.value = "";
+            }
+        }
+        else if (text !== ((_a = selected[0]) !== null && _a !== void 0 ? _a : "")) {
+            selected = text ? [text] : [];
+            onChange(selected);
+        }
+        closeList();
+    });
+    renderChips();
+    return {
+        el: combo,
+        input,
+        setValues: (values) => {
+            var _a;
+            selected = [...values];
+            if (!multi) {
+                dirty = false;
+                input.value = (_a = selected[0]) !== null && _a !== void 0 ? _a : "";
+            }
+            renderChips();
+            renderList();
+        },
+    };
+}
+
+};
 __modules["src/obsidian/contact-counts.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -13252,8 +15073,12 @@ class EmailListView extends obsidian_1.ItemView {
     }
     renderSendBanner(container) {
         const status = this.plugin.getSendStatus();
-        if (status.pending === 0 && status.unsendable === 0 && status.legacy === 0)
+        if (status.pending === 0 &&
+            status.unsendable === 0 &&
+            status.legacy === 0 &&
+            status.suppressed === 0) {
             return;
+        }
         const banner = container.createDiv({ cls: "eo-send-banner" });
         const parts = [`待发送 ${status.pending} 封`];
         if (status.nextAt) {
@@ -13264,6 +15089,11 @@ class EmailListView extends obsidian_1.ItemView {
         }
         if (status.legacy > 0) {
             parts.push(`${status.legacy} 封旧已验收邮件不会自动发送，可手动发送`);
+        }
+        if (status.suppressed > 0) {
+            parts.push(`${status.suppressed} 封邮箱已失效，不会发送${status.suppressedSummary
+                ? `（${status.suppressedSummary}）`
+                : ""}`);
         }
         banner.createSpan({ text: parts.join(" · ") });
         const due = banner.createEl("button", { text: "发送到期邮件" });
@@ -13438,7 +15268,16 @@ class EmailListView extends obsidian_1.ItemView {
                 customerCell.setText(row.customerName || "（未关联客户）");
             }
             tr.createEl("td", { text: row.record.contact });
-            tr.createEl("td", { text: row.record.email });
+            const emailCell = tr.createEl("td");
+            emailCell.createSpan({ text: row.record.email });
+            const invalidStatus = this.plugin.emailInvalidStatus(row);
+            if (invalidStatus) {
+                const badge = emailCell.createSpan({
+                    cls: "eo-invalid-badge",
+                    text: invalidStatus === "失效" ? "失效" : `失效·${invalidStatus}`,
+                });
+                badge.setAttr("title", `客户笔记里这个邮箱标了 #邮箱状态/${invalidStatus}：不会自动发送，也不能验收`);
+            }
             const summaryCell = tr.createEl("td", { cls: "eo-summary-cell" });
             const attachments = (0, ai_file_1.emailAttachments)(row.record);
             if (attachments.length > 0) {
@@ -13499,6 +15338,12 @@ class EmailListView extends obsidian_1.ItemView {
                 if (row.record.sentAt) {
                     badge.setAttr("title", `发送时间：${row.record.sentAt}`);
                 }
+            }
+            else if (invalidStatus) {
+                sendCell.createSpan({
+                    cls: "eo-muted eo-invalid-send",
+                    text: "邮箱已失效",
+                });
             }
             else if (this.plugin.isEmailSendable(row)) {
                 const failure = this.plugin.getSendFailure(row.key);
@@ -13903,6 +15748,381 @@ class EmailStore {
 exports.EmailStore = EmailStore;
 
 };
+__modules["src/obsidian/imap-transport.ts"] = function(module, exports, require) {
+"use strict";
+/**
+ * Node socket 版 IMAP 传输层（只在 Obsidian 桌面版可用）。
+ *
+ * 与 `smtp-transport.ts` 同款：`net`/`tls` 懒加载 + `typeof require !== "function"` 守卫，
+ * 移动端给明确中文错误。协议本身在 `src/core/imap.ts`，这里只负责建连接、TLS 升级、
+ * 按行 / 按字节切数据、以及把网络错误翻成人话。
+ *
+ * 连接用 `binary`（latin1）解码：IMAP 字面量 `{n}` 是字节数，1 字节 = 1 字符才能
+ * 精确切分；退信解析只依赖 ASCII 字段，所以不做 utf-8 解码。
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.NodeImapTransport = void 0;
+exports.createImapTransport = createImapTransport;
+const smtp_transport_1 = require("src/obsidian/smtp-transport.ts");
+const DEFAULT_TIMEOUT_MS = 20000;
+function requireModule(name) {
+    if (typeof require !== "function") {
+        throw new Error("IMAP 收件检查需要 Obsidian 桌面版：移动端没有原始网络 socket。");
+    }
+    try {
+        return require(name);
+    }
+    catch (error) {
+        throw new Error(`无法加载 Node 模块 ${name}：${error instanceof Error ? error.message : String(error)}`);
+    }
+}
+class NodeImapTransport {
+    constructor(config) {
+        this.config = config;
+        this.socket = null;
+        this.buffer = "";
+        this.closed = false;
+        this.waiters = [];
+        this.errorHandler = null;
+        this.closeHandler = null;
+        this.dataHandler = null;
+        this.lastError = null;
+    }
+    static async connect(config) {
+        const transport = new NodeImapTransport(config);
+        await transport.openSocket();
+        return transport;
+    }
+    async openSocket() {
+        const host = this.config.host.trim();
+        const port = this.config.port;
+        if (!host)
+            throw new Error("IMAP 主机地址为空");
+        if (this.config.security === "tls") {
+            const tls = requireModule("tls");
+            const socket = tls.connect({
+                host,
+                port,
+                servername: host,
+                rejectUnauthorized: true,
+                minVersion: "TLSv1.2",
+            });
+            this.socket = socket;
+            this.attach(socket);
+            await this.waitFor(socket, "secureConnect", host, port);
+            return;
+        }
+        const net = requireModule("net");
+        const socket = net.connect({ host, port });
+        this.socket = socket;
+        this.attach(socket);
+        await this.waitFor(socket, "connect", host, port);
+    }
+    waitFor(socket, event, host, port) {
+        return new Promise((resolve, reject) => {
+            const timeoutMs = this.timeoutMs();
+            let settled = false;
+            const onReady = () => {
+                if (settled)
+                    return;
+                settled = true;
+                clearTimeout(timer);
+                resolve();
+            };
+            const onError = (error) => {
+                if (settled)
+                    return;
+                settled = true;
+                clearTimeout(timer);
+                reject(new Error((0, smtp_transport_1.describeNetworkError)(error, host, port)));
+            };
+            const timer = setTimeout(() => {
+                onError(Object.assign(new Error("timeout"), { code: "ETIMEDOUT" }));
+            }, timeoutMs);
+            socket.once(event, onReady);
+            socket.once("error", onError);
+        });
+    }
+    timeoutMs() {
+        return this.config.timeoutMs > 0 ? this.config.timeoutMs : DEFAULT_TIMEOUT_MS;
+    }
+    attach(socket) {
+        // binary = 1 字节 1 字符，字面量按字节数切分才准。
+        socket.setEncoding("binary");
+        this.dataHandler = (chunk) => {
+            this.buffer += String(chunk);
+            this.wake();
+        };
+        this.errorHandler = (error) => {
+            this.lastError = new Error((0, smtp_transport_1.describeNetworkError)(error, this.config.host.trim(), this.config.port));
+            this.wake();
+        };
+        this.closeHandler = () => {
+            var _a;
+            this.closed = true;
+            this.lastError = (_a = this.lastError) !== null && _a !== void 0 ? _a : new Error("IMAP 连接在应答完成前被关闭");
+            this.wake();
+        };
+        socket.on("data", this.dataHandler);
+        socket.on("error", this.errorHandler);
+        socket.on("close", this.closeHandler);
+    }
+    detach(socket) {
+        if (this.dataHandler && socket.removeListener) {
+            socket.removeListener("data", this.dataHandler);
+        }
+        if (this.errorHandler && socket.removeListener) {
+            socket.removeListener("error", this.errorHandler);
+        }
+        if (this.closeHandler && socket.removeListener) {
+            socket.removeListener("close", this.closeHandler);
+        }
+        this.dataHandler = null;
+        this.errorHandler = null;
+        this.closeHandler = null;
+    }
+    wake() {
+        const waiters = this.waiters;
+        this.waiters = [];
+        for (const waiter of waiters)
+            waiter();
+    }
+    waitForData() {
+        const timeoutMs = this.timeoutMs();
+        return new Promise((resolve, reject) => {
+            let settled = false;
+            const timer = setTimeout(() => {
+                if (settled)
+                    return;
+                settled = true;
+                reject(new Error(`等待 IMAP 服务器应答超时（${timeoutMs}ms）`));
+            }, timeoutMs);
+            this.waiters.push(() => {
+                if (settled)
+                    return;
+                settled = true;
+                clearTimeout(timer);
+                resolve();
+            });
+        });
+    }
+    async write(text) {
+        const socket = this.socket;
+        if (!socket || this.closed)
+            throw new Error("IMAP 连接已关闭");
+        socket.write(text);
+    }
+    /** 读一行（含行尾 CRLF）。 */
+    async readLine() {
+        var _a;
+        for (;;) {
+            const end = this.buffer.indexOf("\r\n");
+            if (end >= 0) {
+                const line = this.buffer.slice(0, end + 2);
+                this.buffer = this.buffer.slice(end + 2);
+                return line;
+            }
+            if (this.closed) {
+                throw (_a = this.lastError) !== null && _a !== void 0 ? _a : new Error("IMAP 连接已关闭");
+            }
+            if (this.lastError)
+                throw this.lastError;
+            await this.waitForData();
+        }
+    }
+    /** 读恰好 bytes 个字节（字面量正文）。 */
+    async readLiteral(bytes) {
+        var _a;
+        const size = Math.max(0, bytes);
+        for (;;) {
+            if (this.buffer.length >= size) {
+                const body = this.buffer.slice(0, size);
+                this.buffer = this.buffer.slice(size);
+                return body;
+            }
+            if (this.closed) {
+                throw (_a = this.lastError) !== null && _a !== void 0 ? _a : new Error("IMAP 连接已关闭");
+            }
+            if (this.lastError)
+                throw this.lastError;
+            await this.waitForData();
+        }
+    }
+    /** STARTTLS：把已有明文连接升级成 TLS。 */
+    async startTls() {
+        var _a;
+        const socket = this.socket;
+        if (!socket)
+            throw new Error("IMAP 连接尚未建立");
+        const tls = requireModule("tls");
+        const host = this.config.host.trim();
+        const leftover = this.buffer;
+        this.detach(socket);
+        (_a = socket.removeAllListeners) === null || _a === void 0 ? void 0 : _a.call(socket, "data");
+        const secured = tls.connect({
+            socket,
+            servername: host,
+            rejectUnauthorized: true,
+            minVersion: "TLSv1.2",
+        });
+        this.socket = secured;
+        this.buffer = leftover;
+        this.attach(secured);
+        await this.waitFor(secured, "secureConnect", host, this.config.port);
+    }
+    async close() {
+        var _a;
+        if (this.closed)
+            return;
+        this.closed = true;
+        const socket = this.socket;
+        this.socket = null;
+        this.wake();
+        if (!socket)
+            return;
+        this.detach(socket);
+        try {
+            (_a = socket.end) === null || _a === void 0 ? void 0 : _a.call(socket);
+            socket.destroy();
+        }
+        catch (_b) {
+            // 关闭失败没有补救价值。
+        }
+    }
+}
+exports.NodeImapTransport = NodeImapTransport;
+/** 按设置建立传输层；失败时抛出可直接展示给用户的中文错误。 */
+function createImapTransport(config) {
+    return NodeImapTransport.connect(config);
+}
+
+};
+__modules["src/obsidian/invalid-email-index.ts"] = function(module, exports, require) {
+"use strict";
+/**
+ * 失效邮箱索引：把客户笔记 `## Contact` / `## 联系人` 区段里带失效状态标签
+ * （`#邮箱状态/失效|不存在|已满|拒收`）的邮箱按客户缓存起来，给列表徽标、统计、
+ * 到期队列筛选用；发送 / 验收 / 重新生成前仍会重读该客户笔记复核。
+ *
+ * 唯一真源是笔记里的标签，这里只是缓存：笔记不存在或没有联系人区段
+ * 就等于「该客户没有失效邮箱」，不会阻挠任何操作。
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.InvalidEmailIndex = void 0;
+const contact_parser_1 = require("src/core/contact-parser.ts");
+const email_status_1 = require("src/core/email-status.ts");
+class InvalidEmailIndex {
+    constructor(host) {
+        this.host = host;
+        /** 客户笔记路径 → (小写邮箱 → 失效状态)。 */
+        this.byPath = new Map();
+        /** 客户笔记文件名（不含 .md）→ 同上；同名冲突时第一条生效。 */
+        this.byName = new Map();
+    }
+    /** 解析一份客户笔记里的失效邮箱（只收失效状态，「有效沟通」不算）。 */
+    static scan(content) {
+        var _a;
+        const map = new Map();
+        for (const contact of (0, contact_parser_1.parseContacts)(content).contacts) {
+            for (const mark of (_a = contact.emailStatuses) !== null && _a !== void 0 ? _a : []) {
+                if (!(0, email_status_1.isInvalidStatus)(mark.status))
+                    continue;
+                const email = (0, email_status_1.normalizeEmailAddress)(mark.email);
+                if (!email || map.has(email))
+                    continue;
+                map.set(email, mark.status);
+            }
+        }
+        return map;
+    }
+    /** 全量重建（插件启动、切目录、批量后调用）。 */
+    async refresh() {
+        const dir = this.host.getSettings().customerDir.trim();
+        this.byPath = new Map();
+        this.byName = new Map();
+        if (!dir)
+            return;
+        for (const file of this.host.adapter.listMarkdown(dir)) {
+            await this.refreshFile(file.path);
+        }
+    }
+    /** 只重解析一份客户笔记；文件已不存在时从索引里摘掉。 */
+    async refreshFile(path) {
+        var _a, _b;
+        const name = (_b = (_a = path.split("/").pop()) === null || _a === void 0 ? void 0 : _a.replace(/\.md$/i, "")) !== null && _b !== void 0 ? _b : "";
+        this.byPath.delete(path);
+        if (name)
+            this.byName.delete(name);
+        if (!this.host.adapter.exists(path))
+            return;
+        let content;
+        try {
+            content = await this.host.adapter.read(path);
+        }
+        catch (error) {
+            console.error("[email-outreach] 读取客户笔记失败", path, error);
+            return;
+        }
+        const found = InvalidEmailIndex.scan(content);
+        this.byPath.set(path, found);
+        if (name && !this.byName.has(name))
+            this.byName.set(name, found);
+    }
+    /** 按客户笔记路径查（读的是索引；需要最新请先 refreshFile）。 */
+    statusInFile(path, email) {
+        var _a, _b;
+        const target = (0, email_status_1.normalizeEmailAddress)(email);
+        if (!target)
+            return null;
+        return (_b = (_a = this.byPath.get(path)) === null || _a === void 0 ? void 0 : _a.get(target)) !== null && _b !== void 0 ? _b : null;
+    }
+    /** 按客户名查（邮件列表行的 `customerName` 就是客户笔记文件名）。 */
+    statusForCustomer(customerName, email) {
+        var _a, _b;
+        const target = (0, email_status_1.normalizeEmailAddress)(email);
+        if (!target)
+            return null;
+        const name = customerName.trim();
+        if (!name)
+            return null;
+        return (_b = (_a = this.byName.get(name)) === null || _a === void 0 ? void 0 : _a.get(target)) !== null && _b !== void 0 ? _b : null;
+    }
+    /** 直接读盘检查某份客户笔记（发送 / 验收 / 重新生成的权威判定）。 */
+    async readStatusFromFile(path, email) {
+        var _a;
+        const target = (0, email_status_1.normalizeEmailAddress)(email);
+        if (!target)
+            return null;
+        if (!this.host.adapter.exists(path))
+            return null;
+        let content;
+        try {
+            content = await this.host.adapter.read(path);
+        }
+        catch (error) {
+            console.error("[email-outreach] 读取客户笔记失败", path, error);
+            return null;
+        }
+        return (_a = InvalidEmailIndex.scan(content).get(target)) !== null && _a !== void 0 ? _a : null;
+    }
+    /** 全部客户笔记里出现过的失效邮箱（仅用于统计/自检，不用于跳过发送）。 */
+    allMarks() {
+        const out = [];
+        const seen = new Set();
+        for (const map of this.byPath.values()) {
+            for (const [email, status] of map) {
+                if (seen.has(email))
+                    continue;
+                seen.add(email);
+                out.push({ email, status });
+            }
+        }
+        return out;
+    }
+}
+exports.InvalidEmailIndex = InvalidEmailIndex;
+
+};
 __modules["src/obsidian/knowledge-loader.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -14061,6 +16281,9 @@ __modules["src/obsidian/mail-sender.ts"] = function(module, exports, require) {
  * 几条硬性规则：
  * - 发送前重新读文件，不复用列表快照，避免发出已被改状态/已发过的邮件；
  * - 同一封邮件不会并发发送（`sending` 集合）；
+ * - 收件邮箱被标了 `#邮箱状态/<失效>` 就不发（fail-closed），只记发送日志；
+ * - SMTP 在 RCPT 阶段硬退信（550/551/552/553/554 且文本指向收件人）时会回写
+ *   客户笔记里的 `#邮箱状态/<失效>` 标签，其余失败不改任何文件；
  * - 只有服务器返回 250 才写回 `sent: true` + 勾选提醒 + 最近联系时间；
  * - 任何失败都不改文件，只写 `.state/send-log.jsonl` 并按退避重试；
  * - 5xx / 配置错误判为永久失败，不再自动重试（手动发送仍可试）。
@@ -14069,6 +16292,8 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.MailSender = void 0;
 const ai_file_1 = require("src/core/ai-file.ts");
 const contact_log_1 = require("src/core/contact-log.ts");
+const bounce_rules_1 = require("src/core/bounce-rules.ts");
+const email_status_1 = require("src/core/email-status.ts");
 const filenames_1 = require("src/core/filenames.ts");
 const mail_compose_1 = require("src/core/mail-compose.ts");
 const markdown_html_1 = require("src/core/markdown-html.ts");
@@ -14173,6 +16398,8 @@ class MailSender {
         }
         this.sending.add(key);
         const startedAt = Date.now();
+        // 硬退信后要回写客户笔记，提前把客户路径记下来供 catch 用。
+        let customerPath = null;
         try {
             // 1. 以文件为准重新解析，别信列表快照。
             const content = await this.host.adapter.read(row.filePath);
@@ -14198,7 +16425,18 @@ class MailSender {
                 // 旧文件里已经 Accepted 的邮件没有自动发送资格，只能手动发。
                 return { ok: true, reason: null, permanent: false, skipped: true };
             }
-            // 2. 组装内容（附件、正文图片、签名都在这里处理与校验）。
+            // 2. 收件邮箱被标了失效状态就不发（fail-closed，不改任何文件）。
+            customerPath = await this.host.resolveCustomerPath(row.filePath, parsed.file.customerLink);
+            if (customerPath) {
+                const invalidStatus = await this.host.invalidStatusOf(customerPath, record.email);
+                if (invalidStatus) {
+                    return await this.fail(row, trigger, "suppress", startedAt, {
+                        reason: `收件邮箱 ${record.email} 已标记失效（${invalidStatus}），未发送`,
+                        permanent: true,
+                    });
+                }
+            }
+            // 3. 组装内容（附件、正文图片、签名都在这里处理与校验）。
             const draft = (0, mail_compose_1.composeMail)({
                 record,
                 resolveImagePath: (target) => this.host.adapter.resolveLinkPath(target, row.filePath),
@@ -14277,6 +16515,10 @@ class MailSender {
         catch (error) {
             const failure = (0, smtp_1.describeSmtpFailure)(error);
             console.error("[email-outreach] 发送邮件失败", row.filePath, error);
+            const bounce = (0, bounce_rules_1.hardBounceOf)(error, row.record.email);
+            if (bounce && customerPath) {
+                await this.recordHardBounce(customerPath, row.record.email, bounce.status, bounce.reply);
+            }
             return await this.fail(row, trigger, failure.stage, startedAt, {
                 reason: failure.message,
                 permanent: failure.permanent,
@@ -14284,6 +16526,24 @@ class MailSender {
         }
         finally {
             this.sending.delete(key);
+        }
+    }
+    /** 硬退信：给客户笔记该邮箱行加上 `#邮箱状态/<状态>` 标签并告知用户。 */
+    async recordHardBounce(customerPath, email, status, reply) {
+        var _a, _b;
+        const tag = (0, email_status_1.tagOfStatus)(status);
+        try {
+            const outcome = await this.host.markInvalidEmail(customerPath, email, status);
+            if (outcome.changed) {
+                this.host.notify(`服务器拒收 ${email}（${(_a = (0, send_log_1.truncateReply)(reply)) !== null && _a !== void 0 ? _a : status}），已在客户笔记标记 ${tag}`, 10000);
+            }
+            else {
+                this.host.notify(`服务器拒收 ${email}（${status}），但${(_b = outcome.reason) !== null && _b !== void 0 ? _b : "客户笔记未改动"}，请手动标记 ${tag}`, 10000);
+            }
+        }
+        catch (error) {
+            console.error("[email-outreach] 标记失效邮箱失败", customerPath, error);
+            this.host.notify(`服务器拒收 ${email}（${status}），但写客户笔记失败，请手动标记 ${tag}`, 10000);
         }
     }
     async fail(row, trigger, stage, startedAt, detail) {
@@ -14791,14 +17051,9 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.ContactFormModal = void 0;
 const obsidian_1 = require("obsidian");
 const channel_labels_1 = require("src/core/channel-labels.ts");
+const combo_input_1 = require("src/obsidian/combo-input.ts");
 const contact_editor_1 = require("src/core/contact-editor.ts");
-let datalistSeq = 0;
-function parseLines(value) {
-    return value
-        .split("\n")
-        .map((line) => line.trim())
-        .filter((line) => line !== "");
-}
+const email_status_1 = require("src/core/email-status.ts");
 /** 联系人新增 / 编辑表单。 */
 class ContactFormModal extends obsidian_1.Modal {
     constructor(app, options) {
@@ -14812,7 +17067,7 @@ class ContactFormModal extends obsidian_1.Modal {
             name: options.draft.name,
             role: options.draft.role,
             note: options.draft.note,
-            emails: options.draft.emails.slice(),
+            emails: options.draft.emails.map((row) => ({ ...row })),
             phones: options.draft.phones.map((row) => ({ ...row })),
             links: options.draft.links.map((row) => ({ ...row })),
             extraChannels: options.draft.extraChannels.map((row) => ({ ...row })),
@@ -14825,7 +17080,7 @@ class ContactFormModal extends obsidian_1.Modal {
         const nameInput = this.textField(contentEl, "姓名", this.draft.name, "必填，例如 Don Swope");
         const roleInput = this.roleField(contentEl);
         const noteInput = this.textField(contentEl, "备注", this.draft.note, "显示在 姓名(职位) 后面，可空");
-        const emailArea = this.areaField(contentEl, "邮箱", this.draft.emails.join("\n"), "每行一个邮箱");
+        this.emailRowsEl = this.emailSection(contentEl);
         this.phoneRowsEl = this.valueSection(contentEl, "电话", "phones", "+56 9 1234 5678");
         this.linkRowsEl = this.valueSection(contentEl, "链接", "links", "https://linkedin.com/in/…");
         this.errorEl = contentEl.createDiv({ cls: "eo-warning-box eo-hidden" });
@@ -14839,7 +17094,7 @@ class ContactFormModal extends obsidian_1.Modal {
                 name: nameInput.value,
                 role: roleInput.value.trim() || null,
                 note: noteInput.value.trim(),
-                emails: parseLines(emailArea.value),
+                emails: this.collectEmails(),
                 phones: this.collectRows("phones"),
                 links: this.collectRows("links"),
                 extraChannels: this.draft.extraChannels,
@@ -14855,27 +17110,84 @@ class ContactFormModal extends obsidian_1.Modal {
         input.placeholder = placeholder;
         return input;
     }
-    areaField(container, label, value, placeholder) {
-        const wrap = container.createDiv({ cls: "eo-form-field" });
-        wrap.createEl("label", { text: label });
-        const area = wrap.createEl("textarea", { cls: "eo-form-input" });
-        area.value = value;
-        area.placeholder = placeholder;
-        area.rows = 2;
-        return area;
-    }
-    /** 岗位：可从历史选项里选，也可以直接输入新的。 */
+    /** 岗位：下拉框与输入框合并成一个控件，可下拉选历史岗位，也可直接输入新的。 */
     roleField(container) {
         var _a;
-        const input = this.textField(container, "岗位", (_a = this.draft.role) !== null && _a !== void 0 ? _a : "", "可空（留空会写成空小括号），可下拉选或直接输入新的");
-        const listId = `eo-role-options-${++datalistSeq}`;
-        input.setAttribute("list", listId);
-        const datalist = container.createEl("datalist");
-        datalist.id = listId;
-        for (const role of this.options.roleOptions) {
-            datalist.createEl("option", { attr: { value: role } });
-        }
-        return input;
+        const wrap = container.createDiv({ cls: "eo-form-field" });
+        wrap.createEl("label", { text: "岗位" });
+        const role = (_a = this.draft.role) !== null && _a !== void 0 ? _a : "";
+        const combo = (0, combo_input_1.buildCombo)(wrap, {
+            suggestions: this.options.roleOptions,
+            values: role ? [role] : [],
+            placeholder: "可空（留空会写成空小括号），可下拉选或直接输入新的",
+            onChange: () => { },
+        });
+        return combo.input;
+    }
+    /** 邮箱：每行一个输入框 + 邮箱状态下拉（无 / 有效沟通 / 失效 / 不存在 / 已满 / 拒收）。 */
+    emailSection(container) {
+        const wrap = container.createDiv({ cls: "eo-form-field" });
+        wrap.createEl("label", { text: "邮箱" });
+        wrap.createDiv({
+            cls: "eo-muted",
+            text: "标记「有效沟通」保存后会把客户进度改为 3.有效沟通；其余状态都算失效，那个邮箱不会再生成、验收或发送邮件。",
+        });
+        const rows = wrap.createDiv({ cls: "eo-contact-rows" });
+        const add = wrap.createEl("button", {
+            cls: "eo-contact-add",
+            type: "button",
+            text: "+ 添加邮箱",
+        });
+        add.addEventListener("click", () => {
+            this.draft.emails.push({ value: "", mark: "" });
+            this.renderEmailRows(rows);
+        });
+        this.renderEmailRows(rows);
+        return rows;
+    }
+    renderEmailRows(rowsEl) {
+        rowsEl.empty();
+        this.draft.emails.forEach((row, index) => {
+            const line = rowsEl.createDiv({ cls: "eo-contact-row" });
+            const input = line.createEl("input", { cls: "eo-form-input", type: "text" });
+            input.value = row.value;
+            input.placeholder = "buyer@example.com";
+            input.addEventListener("input", () => {
+                this.draft.emails[index].value = input.value;
+            });
+            const select = line.createEl("select", { cls: "eo-tag-select" });
+            for (const option of email_status_1.EMAIL_STATUS_OPTIONS) {
+                select.createEl("option", {
+                    text: option.label,
+                    attr: { value: option.tag },
+                });
+            }
+            if (row.mark &&
+                !email_status_1.EMAIL_STATUS_OPTIONS.some((option) => option.tag === row.mark)) {
+                select.createEl("option", {
+                    text: row.mark,
+                    attr: { value: row.mark },
+                });
+            }
+            select.value = row.mark;
+            select.addEventListener("change", () => {
+                this.draft.emails[index].mark = select.value;
+            });
+            const remove = line.createEl("button", {
+                cls: "eo-contact-remove",
+                type: "button",
+                text: "×",
+            });
+            remove.addEventListener("click", () => {
+                this.draft.emails.splice(index, 1);
+                this.renderEmailRows(rowsEl);
+            });
+        });
+    }
+    collectEmails() {
+        return this.draft.emails
+            .map((row) => ({ value: row.value.trim(), mark: row.mark.trim() }))
+            .filter((row) => row.value !== "");
     }
     /** 电话 / 链接：每行一个输入框 + 渠道标签下拉框（可不选）。 */
     valueSection(container, label, kind, placeholder) {
@@ -14975,6 +17287,7 @@ exports.ContactModal = void 0;
 const obsidian_1 = require("obsidian");
 const contact_editor_1 = require("src/core/contact-editor.ts");
 const channel_labels_1 = require("src/core/channel-labels.ts");
+const email_status_1 = require("src/core/email-status.ts");
 const contact_parser_1 = require("src/core/contact-parser.ts");
 const confirm_1 = require("src/obsidian/modals/confirm.ts");
 const contact_form_1 = require("src/obsidian/modals/contact-form.ts");
@@ -15069,7 +17382,21 @@ class ContactModal extends obsidian_1.Modal {
             card.createDiv({ cls: "eo-contact-role", text: `职位：${contact.role}` });
         }
         for (const email of contact.emails) {
-            card.createDiv({ cls: "eo-contact-line", text: `邮箱：${email}` });
+            const line = card.createDiv({ cls: "eo-contact-line" });
+            line.createSpan({ text: `邮箱：${email}` });
+            const mark = (0, contact_editor_1.emailMarkOf)(contact, email);
+            if (mark) {
+                const status = (0, email_status_1.statusOfTag)(mark);
+                const invalid = status ? (0, email_status_1.isInvalidStatus)(status) : false;
+                line.createSpan({
+                    cls: invalid ? "eo-badge eo-badge-warn" : "eo-badge",
+                    text: invalid
+                        ? status === "失效"
+                            ? "失效"
+                            : `失效·${status}`
+                        : email_status_1.EFFECTIVE_EMAIL_STATUS,
+                });
+            }
         }
         for (const phone of contact.phones) {
             card.createDiv({ cls: "eo-contact-line", text: `电话：${phone}` });
@@ -15107,6 +17434,9 @@ class ContactModal extends obsidian_1.Modal {
                     return (_a = result.error) !== null && _a !== void 0 ? _a : "保存失败";
                 await this.host.writeCustomerContent(this.record.path, result.content);
                 this.host.rememberRole(draft.role);
+                if ((0, contact_editor_1.draftHasEffectiveEmail)(draft)) {
+                    await this.host.onEffectiveContact();
+                }
                 await this.reload();
                 new obsidian_1.Notice(contact ? "联系人已更新" : "联系人已新增");
                 return null;
@@ -15439,6 +17769,19 @@ class EmailDetailModal extends obsidian_1.Modal {
         (_b = this.bodyEditor) === null || _b === void 0 ? void 0 : _b.destroy();
         this.bodyEditor = null;
     }
+    /**
+     * 失效邮箱提示条（只读）。标记在「管理当前客户联系人」的邮箱行上改，
+     * 入口统一放到联系人编辑里，这里只把后果说清楚。
+     */
+    renderInvalidEmailNotice(container) {
+        const status = this.host.emailInvalidStatus(this.row);
+        if (!status)
+            return;
+        const box = container.createDiv({ cls: "eo-invalid-box" });
+        box.createSpan({
+            text: `收件邮箱已标记失效（${status}）：不会自动发送，也不能验收。标记在客户笔记的联系人行上，可在「管理当前客户联系人」里修改。`,
+        });
+    }
     render() {
         var _a, _b, _c, _d, _e, _f, _g, _h;
         const { contentEl } = this;
@@ -15479,6 +17822,7 @@ class EmailDetailModal extends obsidian_1.Modal {
         };
         addMeta("联系人", record.contact);
         addMeta("邮箱", record.email);
+        this.renderInvalidEmailNotice(contentEl);
         addMeta("邮件语言", `${record.languageLabel || ""}（${record.language}）`);
         const beijingTime = (0, send_time_1.formatBeijingTime)(record.suggestedTime, record.timezone);
         addMeta("建议发送时间", beijingTime ? `北京时间 ${beijingTime}` : "");
@@ -16041,6 +18385,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.FilterModal = void 0;
 const obsidian_1 = require("obsidian");
 const filters_1 = require("src/core/filters.ts");
+const combo_input_1 = require("src/obsidian/combo-input.ts");
 /**
  * 客户筛选弹窗：属性条件 + 最近生成。
  *
@@ -16184,7 +18529,7 @@ class FilterModal extends obsidian_1.Modal {
             : [];
         const multi = (0, filters_1.supportsMultipleValues)(condition.op);
         const cell = row.createDiv({ cls: "eo-filter-value" });
-        this.buildCombo(cell, {
+        (0, combo_input_1.buildCombo)(cell, {
             multi,
             suggestions,
             values: (0, filters_1.conditionValues)(condition),
@@ -16225,219 +18570,6 @@ class FilterModal extends obsidian_1.Modal {
                 }
             });
         }
-    }
-    /**
-     * 「输入 + 已选」一体的值控件：已选值（多选时）以 chip 贴在输入框前面，
-     * 候选列表在下方展开，随输入过滤，输入没命中时可直接新建。
-     */
-    buildCombo(cell, options) {
-        var _a;
-        const { multi, suggestions, placeholder, onChange } = options;
-        let selected = [...options.values];
-        let highlight = -1;
-        let dirty = false;
-        const combo = cell.createDiv({ cls: "eo-combo" });
-        if (multi) {
-            combo.addClass("eo-combo-multi");
-        }
-        const chips = combo.createDiv({ cls: "eo-combo-chips" });
-        const input = combo.createEl("input", {
-            type: "text",
-            cls: "eo-combo-input",
-            value: multi ? "" : ((_a = selected[0]) !== null && _a !== void 0 ? _a : ""),
-            attr: { placeholder },
-        });
-        const list = combo.createDiv({ cls: "eo-combo-list" });
-        list.hide();
-        const setSelected = (next) => {
-            selected = next;
-            onChange(next);
-            renderChips();
-            renderList();
-        };
-        const renderChips = () => {
-            chips.empty();
-            if (!multi || selected.length === 0) {
-                chips.hide();
-                return;
-            }
-            chips.show();
-            for (const value of selected) {
-                const chip = chips.createSpan({ cls: "eo-filter-chip" });
-                chip.createSpan({ text: value });
-                chip
-                    .createEl("button", {
-                    cls: "eo-filter-chip-remove",
-                    text: "×",
-                    attr: { type: "button", "aria-label": `移除 ${value}` },
-                })
-                    .addEventListener("click", () => {
-                    setSelected(selected.filter((item) => item !== value));
-                    input.focus();
-                });
-            }
-        };
-        const items = () => {
-            const query = dirty ? input.value : "";
-            const { matches, createValue } = (0, filters_1.pickFilterSuggestions)(suggestions, query, multi ? selected : []);
-            // 已选值仍然列出来（带选中标记），点一下就取消。
-            const needle = query.trim().toLowerCase();
-            const picked = multi
-                ? selected.filter((value) => needle === "" || value.toLowerCase().includes(needle))
-                : [];
-            const result = [
-                ...picked.map((value) => ({ label: value, value, create: false })),
-                ...matches.map((value) => ({ label: value, value, create: false })),
-            ];
-            if (createValue) {
-                result.push({
-                    label: `使用「${createValue}」`,
-                    value: createValue,
-                    create: true,
-                });
-            }
-            return result;
-        };
-        const renderList = () => {
-            if (!open)
-                return;
-            list.empty();
-            const rows = items();
-            if (rows.length === 0) {
-                list.createDiv({ cls: "eo-combo-empty", text: "没有匹配的值" });
-                return;
-            }
-            if (highlight >= rows.length)
-                highlight = rows.length - 1;
-            rows.forEach((item, index) => {
-                const option = list.createDiv({
-                    cls: [
-                        "eo-combo-option",
-                        item.create ? "eo-combo-create" : "",
-                        index === highlight ? "is-highlighted" : "",
-                        selected.includes(item.value) ? "is-selected" : "",
-                    ]
-                        .filter(Boolean)
-                        .join(" "),
-                });
-                option.createSpan({ text: item.label });
-                // mousedown 阻止默认行为：点候选不会让输入框失焦，也不会先收起列表。
-                option.addEventListener("mousedown", (event) => {
-                    event.preventDefault();
-                    event.stopPropagation();
-                });
-                option.addEventListener("click", () => activate(item));
-            });
-        };
-        let open = false;
-        const openList = () => {
-            open = true;
-            highlight = -1;
-            list.show();
-            renderList();
-        };
-        const closeList = () => {
-            if (!open)
-                return;
-            open = false;
-            highlight = -1;
-            list.hide();
-        };
-        const activate = (item) => {
-            if (multi) {
-                if (item.create) {
-                    setSelected([...selected, item.value]);
-                }
-                else {
-                    setSelected(selected.includes(item.value)
-                        ? selected.filter((value) => value !== item.value)
-                        : [...selected, item.value]);
-                }
-                input.value = "";
-                dirty = false;
-                openList();
-                input.focus();
-                return;
-            }
-            input.value = item.value;
-            dirty = false;
-            setSelected([item.value]);
-            closeList();
-        };
-        const commitTyped = () => {
-            const rows = items();
-            if (highlight >= 0 && highlight < rows.length) {
-                activate(rows[highlight]);
-                return;
-            }
-            const text = input.value.trim();
-            if (!text)
-                return;
-            activate({ label: text, value: text, create: true });
-        };
-        input.addEventListener("focus", () => {
-            dirty = false;
-            openList();
-        });
-        // 点控件空白处也能开候选（不用精确点到输入框）。
-        combo.addEventListener("click", (event) => {
-            const target = event.target;
-            if (target === combo || target === chips)
-                input.focus();
-        });
-        input.addEventListener("input", () => {
-            dirty = true;
-            highlight = -1;
-            openList();
-        });
-        input.addEventListener("keydown", (event) => {
-            const rows = items();
-            if (event.key === "ArrowDown") {
-                event.preventDefault();
-                if (!open)
-                    openList();
-                highlight = rows.length === 0 ? -1 : Math.min(highlight + 1, rows.length - 1);
-                renderList();
-                return;
-            }
-            if (event.key === "ArrowUp") {
-                event.preventDefault();
-                highlight = Math.max(highlight - 1, -1);
-                renderList();
-                return;
-            }
-            if (event.key === "Enter") {
-                event.preventDefault();
-                commitTyped();
-                return;
-            }
-            if (event.key === "Escape") {
-                event.preventDefault();
-                event.stopPropagation();
-                closeList();
-                return;
-            }
-            if (event.key === "Backspace" && multi && input.value === "" && selected.length > 0) {
-                setSelected(selected.slice(0, -1));
-            }
-        });
-        input.addEventListener("blur", () => {
-            var _a;
-            // 失焦即提交已输入的内容（多选/数值类都允许直接打字）。
-            const text = input.value.trim();
-            if (multi) {
-                if (text && !selected.includes(text)) {
-                    setSelected([...selected, text]);
-                    input.value = "";
-                }
-            }
-            else if (text !== ((_a = selected[0]) !== null && _a !== void 0 ? _a : "")) {
-                selected = text ? [text] : [];
-                onChange(selected);
-            }
-            closeList();
-        });
-        renderChips();
     }
     // ------------------------------------------------------------- generation
     renderGeneration(container) {
@@ -16764,6 +18896,7 @@ const channel_labels_1 = require("src/core/channel-labels.ts");
 const channel_greeting_1 = require("src/core/channel-greeting.ts");
 const filenames_1 = require("src/core/filenames.ts");
 const language_1 = require("src/core/language.ts");
+const email_status_1 = require("src/core/email-status.ts");
 const prompt_1 = require("src/core/prompt.ts");
 const schema_1 = require("src/core/schema.ts");
 const send_time_1 = require("src/core/send-time.ts");
@@ -16920,16 +19053,20 @@ class Pipeline {
         const contacts = payload.contacts.contacts;
         const warnings = payload.contacts.warnings.map((warning) => `第 ${warning.line} 行：${warning.message}`);
         const errors = [];
-        const emailContacts = contacts.filter((contact) => contact.emails.length > 0);
+        const emailContacts = contacts.filter((contact) => (0, contact_parser_1.usableEmails)(contact).length > 0);
         const greetingEnabled = this.deps.channelGreetingsEnabled &&
             this.deps.channelConfigs.length > 0;
         const channelGroups = greetingEnabled
             ? (0, channel_config_1.groupContactsByChannel)(contacts, this.deps.channelConfigs, true)
             : [];
         if (emailContacts.length === 0 && channelGroups.length === 0) {
-            const message = contacts.length === 0
-                ? "没有解析到联系人区段，未调用 AI"
-                : "联系人都没有可用邮箱，未调用 AI";
+            const allMarked = contacts.length > 0 &&
+                contacts.some((contact) => contact.emailStatuses.length > 0);
+            const message = allMarked
+                ? `联系人的邮箱都已标记失效（${(0, email_status_1.summarizeInvalidStatuses)(contacts.flatMap((contact) => contact.emailStatuses))}），未调用 AI`
+                : contacts.length === 0
+                    ? "没有解析到联系人区段，未调用 AI"
+                    : "联系人都没有可用邮箱，未调用 AI";
             const status = {
                 kind: "no_contact",
                 customerName: customer.name,
@@ -16949,7 +19086,7 @@ class Pipeline {
         };
         const validationContext = {
             contactIds: new Set(contacts.map((contact) => contact.id)),
-            contactEmails: new Map(contacts.map((contact) => [contact.id, contact.emails])),
+            contactEmails: new Map(contacts.map((contact) => [contact.id, (0, contact_parser_1.usableEmails)(contact)])),
             maxBodyChars: EMAIL_MAX_CHARS,
             resolveAttachment,
         };
@@ -17032,8 +19169,9 @@ class Pipeline {
                 const history = (0, send_time_1.sendHistoryFrom)(customer.fm, existingEmails);
                 outcome.emails.forEach((draft, index) => {
                     const contact = (0, contact_parser_1.findContact)(contacts, draft.contactId);
-                    if (!contact || contact.emails.length === 0) {
-                        errors.push(`找不到联系人 ${draft.contactId} 的邮箱，已跳过这封邮件`);
+                    const recipients = contact ? (0, contact_parser_1.usableEmails)(contact) : [];
+                    if (!contact || recipients.length === 0) {
+                        errors.push(`找不到联系人 ${draft.contactId} 的可用邮箱，已跳过这封邮件`);
                         return;
                     }
                     const plan = (0, send_time_1.planSendTime)({
@@ -17044,7 +19182,7 @@ class Pipeline {
                     });
                     records.push((0, ai_file_1.createEmailRecord)({
                         contactRaw: contact.raw,
-                        email: contact.emails[0],
+                        email: recipients[0],
                         language: draft.language,
                         languageLabel: (0, language_1.languageLabel)(draft.language),
                         summaryZh: draft.emailSummaryZh,
@@ -17574,6 +19712,7 @@ class SendScheduler {
             const due = (0, send_queue_1.selectDueEmails)(rows, {
                 now,
                 excludeKeys: this.host.blockedKeys(now),
+                isEmailInvalid: (row) => this.host.isEmailInvalid(row),
             });
             if (due.length === 0)
                 return 0;
@@ -18030,6 +20169,7 @@ class EmailOutreachSettingTab extends obsidian_1.PluginSettingTab {
         }));
         this.renderChannelGreetingSection(containerEl);
         this.renderSmtpSection(containerEl);
+        this.renderImapSection(containerEl);
         new obsidian_1.Setting(containerEl).setName("工具").setHeading();
         new obsidian_1.Setting(containerEl)
             .setName("知识库状态")
@@ -18339,11 +20479,176 @@ class EmailOutreachSettingTab extends obsidian_1.PluginSettingTab {
                 ? `；${sendStatus.unsendable} 封已验收但没有可换算的发送时间，不会自动发`
                 : ""}${sendStatus.legacy > 0
                 ? `；${sendStatus.legacy} 封旧已验收邮件不会自动发送，可手动发送`
+                : ""}${sendStatus.suppressed > 0
+                ? `；${sendStatus.suppressed} 封收件邮箱已标记失效，不会发送${sendStatus.suppressedSummary
+                    ? `（${sendStatus.suppressedSummary}）`
+                    : ""}`
                 : ""}${sendStatus.nextAt
                 ? `；下一封到期：${sendStatus.nextAt.toLocaleString()}`
                 : ""}`,
         });
         this.renderSignatureSection(containerEl);
+    }
+    /** 收件（IMAP）：只读 INBOX 里的退信，判断邮箱是不是失效。 */
+    renderImapSection(containerEl) {
+        new obsidian_1.Setting(containerEl).setName("收件（IMAP）查退信").setHeading();
+        containerEl.createDiv({
+            cls: "eo-muted",
+            text: "只读收件箱（INBOX）里的退信（NDR）：不展示邮件、不解析回复、不改已读状态、不删信。只处理最近发过邮件的地址（天数见下），认出的失效地址直接写到客户笔记的联系人行上（#邮箱状态/…）。",
+        });
+        const problems = (0, settings_1.getImapProblems)(this.host.settings);
+        if (problems.length > 0) {
+            const box = containerEl.createDiv({ cls: "eo-warning-box" });
+            box.createEl("strong", { text: "还不能自动检查：" });
+            const list = box.createEl("ul");
+            for (const problem of problems) {
+                list.createEl("li", { text: `${problem.label} — ${problem.message}` });
+            }
+        }
+        else {
+            containerEl.createDiv({
+                cls: "eo-success-box",
+                text: "IMAP 配置完整，可以检查退信。",
+            });
+        }
+        new obsidian_1.Setting(containerEl)
+            .setName("启用自动检查")
+            .setDesc("开启后：插件启动时查一次，之后每 30 分钟查一次（有新标记才弹提示）。关掉后只能在下面手动查。")
+            .addToggle((toggle) => toggle.setValue(this.host.settings.imapEnabled).onChange(async (value) => {
+            this.host.settings.imapEnabled = value;
+            await this.host.saveSettings();
+            new obsidian_1.Notice(value ? "已开启自动检查退信" : "已关闭自动检查退信");
+        }));
+        new obsidian_1.Setting(containerEl)
+            .setName("复用 SMTP 账号密码")
+            .setDesc("开启时 IMAP 直接用上面的 SMTP 用户名与密码 / 授权码（163、126、QQ 通常就是同一套）。")
+            .addToggle((toggle) => toggle
+            .setValue(this.host.settings.imapReuseSmtpAuth)
+            .onChange(async (value) => {
+            this.host.settings.imapReuseSmtpAuth = value;
+            await this.host.saveSettings();
+            this.redisplay();
+        }));
+        new obsidian_1.Setting(containerEl)
+            .setName("IMAP 服务器")
+            .setDesc("例如 imap.163.com、imap.qq.com、imap.gmail.com")
+            .addText((text) => text
+            .setPlaceholder("imap.example.com")
+            .setValue(this.host.settings.imapHost)
+            .onChange(async (value) => {
+            this.host.settings.imapHost = value.trim();
+            await this.host.saveSettings();
+        }));
+        new obsidian_1.Setting(containerEl)
+            .setName("端口与加密方式")
+            .setDesc("993 用 SSL/TLS（推荐）；143 用 STARTTLS。")
+            .addText((text) => {
+            text.inputEl.type = "number";
+            text
+                .setValue(String(this.host.settings.imapPort))
+                .onChange(async (value) => {
+                const port = Number.parseInt(value, 10);
+                if (Number.isFinite(port) && port > 0 && port <= 65535) {
+                    this.host.settings.imapPort = port;
+                    await this.host.saveSettings();
+                }
+            });
+        })
+            .addDropdown((dropdown) => dropdown
+            .addOption("tls", "SSL / TLS")
+            .addOption("starttls", "STARTTLS")
+            .addOption("none", "不加密（不推荐）")
+            .setValue(this.host.settings.imapSecurity)
+            .onChange(async (value) => {
+            this.host.settings.imapSecurity =
+                value === "starttls" || value === "none" ? value : "tls";
+            await this.host.saveSettings();
+        }));
+        if (!this.host.settings.imapReuseSmtpAuth) {
+            new obsidian_1.Setting(containerEl)
+                .setName("IMAP 用户名")
+                .setDesc("多数邮箱就是完整邮箱地址。")
+                .addText((text) => text
+                .setValue(this.host.settings.imapUsername)
+                .onChange(async (value) => {
+                this.host.settings.imapUsername = value.trim();
+                await this.host.saveSettings();
+            }));
+            let imapPasswordInput = null;
+            new obsidian_1.Setting(containerEl)
+                .setName("IMAP 密码 / 授权码")
+                .setDesc("选「手动输入」可直接填写；163 / QQ 等用授权码而不是登录密码。")
+                .addDropdown((dropdown) => {
+                const options = { "": "— 手动输入 —" };
+                for (const id of this.host.listSecrets())
+                    options[id] = id;
+                dropdown.addOptions(options);
+                dropdown.setValue("");
+                dropdown.onChange((value) => {
+                    if (!value)
+                        return;
+                    const secretValue = this.host.readSecret(value);
+                    if (!secretValue) {
+                        new obsidian_1.Notice("该 keychain 条目为空或读取失败", 5000);
+                        return;
+                    }
+                    this.host.settings.imapPassword = secretValue;
+                    imapPasswordInput === null || imapPasswordInput === void 0 ? void 0 : imapPasswordInput.setValue(secretValue);
+                    void this.host.saveSettings();
+                });
+            })
+                .addText((text) => {
+                imapPasswordInput = text;
+                text.inputEl.type = "password";
+                text
+                    .setValue(this.host.settings.imapPassword)
+                    .onChange(async (value) => {
+                    this.host.settings.imapPassword = value;
+                    await this.host.saveSettings();
+                });
+            })
+                .addButton((button) => button.setButtonText("清除").onClick(async () => {
+                await this.host.clearImapPassword();
+                new obsidian_1.Notice("IMAP 密码已清除");
+                this.display();
+            }));
+        }
+        new obsidian_1.Setting(containerEl)
+            .setName("只看最近多少天内发过的邮件")
+            .setDesc("1–90 天。只检查这段时间内真的发过邮件的收件地址：没发过的不查，已经标了失效状态的也不重复查；首次检查的收信回溯窗口同样按这个天数算。")
+            .addText((text) => {
+            text.inputEl.type = "number";
+            text
+                .setValue(String(this.host.settings.bounceLookbackDays))
+                .onChange(async (value) => {
+                const days = Number.parseInt(value, 10);
+                if (Number.isFinite(days) && days >= 1 && days <= 90) {
+                    this.host.settings.bounceLookbackDays = days;
+                    await this.host.saveSettings();
+                }
+            });
+        });
+        new obsidian_1.Setting(containerEl)
+            .setName("测试连接 / 立即检查")
+            .setDesc("测试只做「登录 → 打开 INBOX → 断开」；检查只读上次之后的新邮件（首次按上面的天数回溯），只处理最近发过邮件、尚未标记的地址。")
+            .addButton((button) => button.setButtonText("测试连接").onClick(async () => {
+            button.setDisabled(true);
+            try {
+                new obsidian_1.Notice(await this.host.testImap(), 10000);
+            }
+            finally {
+                button.setDisabled(false);
+            }
+        }))
+            .addButton((button) => button.setButtonText("立即检查退信").onClick(async () => {
+            button.setDisabled(true);
+            try {
+                new obsidian_1.Notice(await this.host.checkBouncesNow(), 12000);
+            }
+            finally {
+                button.setDisabled(false);
+            }
+        }));
     }
     /** 签名很长：输入时先更新内存，停止输入后再落盘。 */
     updateSignatureSetting(value) {
@@ -18668,6 +20973,9 @@ exports.getConfigProblems = getConfigProblems;
 exports.isConfigured = isConfigured;
 exports.normalizeChannelSettings = normalizeChannelSettings;
 exports.normalizeSmtpSettings = normalizeSmtpSettings;
+exports.normalizeImapSettings = normalizeImapSettings;
+exports.resolveImapAuth = resolveImapAuth;
+exports.getImapProblems = getImapProblems;
 exports.getSmtpProblems = getSmtpProblems;
 exports.isSmtpConfigured = isSmtpConfigured;
 const channel_config_1 = require("src/core/channel-config.ts");
@@ -18731,6 +21039,14 @@ exports.DEFAULT_SETTINGS = {
     smtpTimeoutMs: 20000,
     autoSendEnabled: false,
     emailSignatureHtml: exports.DEFAULT_EMAIL_SIGNATURE,
+    imapEnabled: false,
+    imapHost: "",
+    imapPort: 993,
+    imapSecurity: "tls",
+    imapUsername: "",
+    imapPassword: "",
+    imapReuseSmtpAuth: true,
+    bounceLookbackDays: 7,
     contactRoleHistory: [],
     selectedCustomers: [],
 };
@@ -18821,6 +21137,84 @@ function normalizeSmtpSettings(settings) {
         if (typeof settings[key] !== "string")
             settings[key] = "";
     }
+    normalizeImapSettings(settings);
+}
+/** IMAP 字段容错：手改坏的 data.json 不能把端口搞成 NaN。 */
+function normalizeImapSettings(settings) {
+    settings.imapPort = clampNumber(settings.imapPort, 993, 1, 65535);
+    if (!SMTP_SECURITY_VALUES.includes(settings.imapSecurity)) {
+        settings.imapSecurity = exports.DEFAULT_SETTINGS.imapSecurity;
+    }
+    for (const key of ["imapHost", "imapUsername"]) {
+        if (typeof settings[key] !== "string")
+            settings[key] = "";
+    }
+    if (typeof settings.imapEnabled !== "boolean")
+        settings.imapEnabled = false;
+    if (typeof settings.imapReuseSmtpAuth !== "boolean") {
+        settings.imapReuseSmtpAuth = true;
+    }
+    const days = Number(settings.bounceLookbackDays);
+    settings.bounceLookbackDays = Number.isFinite(days)
+        ? Math.min(90, Math.max(1, Math.round(days)))
+        : exports.DEFAULT_SETTINGS.bounceLookbackDays;
+}
+/** IMAP 实际用的用户名 / 密码（复用 SMTP 时直接取 SMTP 的）。 */
+function resolveImapAuth(settings) {
+    if (settings.imapReuseSmtpAuth) {
+        return {
+            username: settings.smtpUsername.trim(),
+            password: settings.smtpPassword,
+        };
+    }
+    return {
+        username: settings.imapUsername.trim(),
+        password: settings.imapPassword,
+    };
+}
+/** IMAP 就绪检查（与 `getSmtpProblems` 同款；不进 `getConfigProblems`）。 */
+function getImapProblems(settings) {
+    const problems = [];
+    if (!settings.imapHost.trim()) {
+        problems.push({
+            key: "imapHost",
+            label: "IMAP 服务器",
+            message: "未填写 IMAP 主机地址（例如 imap.163.com）",
+        });
+    }
+    if (settings.imapReuseSmtpAuth) {
+        if (!settings.smtpUsername.trim()) {
+            problems.push({
+                key: "imapUsername",
+                label: "IMAP 用户名",
+                message: "选了「复用 SMTP 账号」但 SMTP 用户名是空的",
+            });
+        }
+        if (!settings.smtpPassword.trim()) {
+            problems.push({
+                key: "imapPassword",
+                label: "IMAP 密码",
+                message: "选了「复用 SMTP 账号」但 SMTP 密码 / 授权码是空的",
+            });
+        }
+    }
+    else {
+        if (!settings.imapUsername.trim()) {
+            problems.push({
+                key: "imapUsername",
+                label: "IMAP 用户名",
+                message: "未填写 IMAP 用户名",
+            });
+        }
+        if (!settings.imapPassword.trim()) {
+            problems.push({
+                key: "imapPassword",
+                label: "IMAP 密码",
+                message: "未填写 IMAP 密码 / 授权码",
+            });
+        }
+    }
+    return problems;
 }
 /**
  * SMTP 就绪检查。**不**并入 `getConfigProblems`：没配邮箱时生成流程照旧可用，
@@ -19152,6 +21546,7 @@ __modules["src/obsidian/state-store.ts"] = function(module, exports, require) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.StateStore = void 0;
 const filenames_1 = require("src/core/filenames.ts");
+const bounce_state_1 = require("src/core/bounce-state.ts");
 const run_status_1 = require("src/core/run-status.ts");
 class StateStore {
     constructor(adapter, getOutputDir) {
@@ -19232,6 +21627,29 @@ class StateStore {
         catch (error) {
             console.error("[email-outreach] 读取每客户开发状态失败", error);
             return null;
+        }
+    }
+    /** 退信检查进度（`.state/bounce-check.json`）；读不到返回空状态。 */
+    async loadBounceCheckState() {
+        if (!this.getOutputDir().trim())
+            return (0, bounce_state_1.emptyBounceCheckState)();
+        try {
+            const raw = await this.adapter.readStateFile((0, filenames_1.joinPath)(this.dir(), ".state", bounce_state_1.BOUNCE_CHECK_FILE_NAME));
+            return (0, bounce_state_1.parseBounceCheckState)(raw);
+        }
+        catch (error) {
+            console.error("[email-outreach] 读取退信检查进度失败", error);
+            return (0, bounce_state_1.emptyBounceCheckState)();
+        }
+    }
+    async saveBounceCheckState(state) {
+        if (!this.getOutputDir().trim())
+            return;
+        try {
+            await this.adapter.writeStateFile((0, filenames_1.joinPath)(this.dir(), ".state", bounce_state_1.BOUNCE_CHECK_FILE_NAME), (0, bounce_state_1.serializeBounceCheckState)(state));
+        }
+        catch (error) {
+            console.error("[email-outreach] 保存退信检查进度失败", error);
         }
     }
 }

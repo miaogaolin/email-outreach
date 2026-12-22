@@ -10,7 +10,13 @@ import {
 	formatAILogTime,
 	type AILogEntry,
 } from "../core/ai-log";
-import { getConfigProblems, getSmtpProblems, DEFAULT_EMAIL_SIGNATURE, type WorkbenchMode } from "./settings";
+import {
+	DEFAULT_EMAIL_SIGNATURE,
+	getConfigProblems,
+	getImapProblems,
+	getSmtpProblems,
+	type WorkbenchMode,
+} from "./settings";
 import { signaturePreviewHtml } from "../core/signature";
 import { moveChannelConfig } from "../core/channel-config";
 import type { OutreachPluginApi } from "./plugin-api";
@@ -24,6 +30,11 @@ export interface SettingsHost extends OutreachPluginApi {
 	clearSelection(): void;
 	clearApiKey(): Promise<void>;
 	clearSmtpPassword(): Promise<void>;
+	clearImapPassword(): Promise<void>;
+	/** IMAP 登录 → 打开 INBOX → 断开，返回一句话结果。 */
+	testImap(): Promise<string>;
+	/** 手动检查一次退信（IMAP INBOX），返回一句话结果。 */
+	checkBouncesNow(): Promise<string>;
 	/** 列出 Obsidian keychain（secretStorage）里所有密钥 id。 */
 	listSecrets(): string[];
 	/** 读取 keychain 里某个密钥的值；读不到或为空返回 null。 */
@@ -510,6 +521,7 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 
 		this.renderChannelGreetingSection(containerEl);
 		this.renderSmtpSection(containerEl);
+		this.renderImapSection(containerEl);
 
 		new Setting(containerEl).setName("工具").setHeading();
 
@@ -896,6 +908,14 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 					? `；${sendStatus.legacy} 封旧已验收邮件不会自动发送，可手动发送`
 					: ""
 			}${
+				sendStatus.suppressed > 0
+					? `；${sendStatus.suppressed} 封收件邮箱已标记失效，不会发送${
+							sendStatus.suppressedSummary
+								? `（${sendStatus.suppressedSummary}）`
+								: ""
+						}`
+					: ""
+			}${
 				sendStatus.nextAt
 					? `；下一封到期：${sendStatus.nextAt.toLocaleString()}`
 					: ""
@@ -903,6 +923,189 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 		});
 
 		this.renderSignatureSection(containerEl);
+	}
+
+	/** 收件（IMAP）：只读 INBOX 里的退信，判断邮箱是不是失效。 */
+	private renderImapSection(containerEl: HTMLElement): void {
+		new Setting(containerEl).setName("收件（IMAP）查退信").setHeading();
+		containerEl.createDiv({
+			cls: "eo-muted",
+			text: "只读收件箱（INBOX）里的退信（NDR）：不展示邮件、不解析回复、不改已读状态、不删信。只处理最近发过邮件的地址（天数见下），认出的失效地址直接写到客户笔记的联系人行上（#邮箱状态/…）。",
+		});
+		const problems = getImapProblems(this.host.settings);
+		if (problems.length > 0) {
+			const box = containerEl.createDiv({ cls: "eo-warning-box" });
+			box.createEl("strong", { text: "还不能自动检查：" });
+			const list = box.createEl("ul");
+			for (const problem of problems) {
+				list.createEl("li", { text: `${problem.label} — ${problem.message}` });
+			}
+		} else {
+			containerEl.createDiv({
+				cls: "eo-success-box",
+				text: "IMAP 配置完整，可以检查退信。",
+			});
+		}
+
+		new Setting(containerEl)
+			.setName("启用自动检查")
+			.setDesc("开启后：插件启动时查一次，之后每 30 分钟查一次（有新标记才弹提示）。关掉后只能在下面手动查。")
+			.addToggle((toggle) =>
+				toggle.setValue(this.host.settings.imapEnabled).onChange(async (value) => {
+					this.host.settings.imapEnabled = value;
+					await this.host.saveSettings();
+					new Notice(value ? "已开启自动检查退信" : "已关闭自动检查退信");
+				}),
+			);
+
+		new Setting(containerEl)
+			.setName("复用 SMTP 账号密码")
+			.setDesc("开启时 IMAP 直接用上面的 SMTP 用户名与密码 / 授权码（163、126、QQ 通常就是同一套）。")
+			.addToggle((toggle) =>
+				toggle
+					.setValue(this.host.settings.imapReuseSmtpAuth)
+					.onChange(async (value) => {
+						this.host.settings.imapReuseSmtpAuth = value;
+						await this.host.saveSettings();
+						this.redisplay();
+					}),
+			);
+
+		new Setting(containerEl)
+			.setName("IMAP 服务器")
+			.setDesc("例如 imap.163.com、imap.qq.com、imap.gmail.com")
+			.addText((text) =>
+				text
+					.setPlaceholder("imap.example.com")
+					.setValue(this.host.settings.imapHost)
+					.onChange(async (value) => {
+						this.host.settings.imapHost = value.trim();
+						await this.host.saveSettings();
+					}),
+			);
+
+		new Setting(containerEl)
+			.setName("端口与加密方式")
+			.setDesc("993 用 SSL/TLS（推荐）；143 用 STARTTLS。")
+			.addText((text) => {
+				text.inputEl.type = "number";
+				text
+					.setValue(String(this.host.settings.imapPort))
+					.onChange(async (value) => {
+						const port = Number.parseInt(value, 10);
+						if (Number.isFinite(port) && port > 0 && port <= 65535) {
+							this.host.settings.imapPort = port;
+							await this.host.saveSettings();
+						}
+					});
+			})
+			.addDropdown((dropdown) =>
+				dropdown
+					.addOption("tls", "SSL / TLS")
+					.addOption("starttls", "STARTTLS")
+					.addOption("none", "不加密（不推荐）")
+					.setValue(this.host.settings.imapSecurity)
+					.onChange(async (value) => {
+						this.host.settings.imapSecurity =
+							value === "starttls" || value === "none" ? value : "tls";
+						await this.host.saveSettings();
+					}),
+			);
+
+		if (!this.host.settings.imapReuseSmtpAuth) {
+			new Setting(containerEl)
+				.setName("IMAP 用户名")
+				.setDesc("多数邮箱就是完整邮箱地址。")
+				.addText((text) =>
+					text
+						.setValue(this.host.settings.imapUsername)
+						.onChange(async (value) => {
+							this.host.settings.imapUsername = value.trim();
+							await this.host.saveSettings();
+						}),
+				);
+
+			let imapPasswordInput: TextComponent | null = null;
+			new Setting(containerEl)
+				.setName("IMAP 密码 / 授权码")
+				.setDesc("选「手动输入」可直接填写；163 / QQ 等用授权码而不是登录密码。")
+				.addDropdown((dropdown) => {
+					const options: Record<string, string> = { "": "— 手动输入 —" };
+					for (const id of this.host.listSecrets()) options[id] = id;
+					dropdown.addOptions(options);
+					dropdown.setValue("");
+					dropdown.onChange((value) => {
+						if (!value) return;
+						const secretValue = this.host.readSecret(value);
+						if (!secretValue) {
+							new Notice("该 keychain 条目为空或读取失败", 5000);
+							return;
+						}
+						this.host.settings.imapPassword = secretValue;
+						imapPasswordInput?.setValue(secretValue);
+						void this.host.saveSettings();
+					});
+				})
+				.addText((text) => {
+					imapPasswordInput = text;
+					text.inputEl.type = "password";
+					text
+						.setValue(this.host.settings.imapPassword)
+						.onChange(async (value) => {
+							this.host.settings.imapPassword = value;
+							await this.host.saveSettings();
+						});
+				})
+				.addButton((button) =>
+					button.setButtonText("清除").onClick(async () => {
+						await this.host.clearImapPassword();
+						new Notice("IMAP 密码已清除");
+						this.display();
+					}),
+				);
+		}
+
+		new Setting(containerEl)
+			.setName("只看最近多少天内发过的邮件")
+			.setDesc(
+				"1–90 天。只检查这段时间内真的发过邮件的收件地址：没发过的不查，已经标了失效状态的也不重复查；首次检查的收信回溯窗口同样按这个天数算。",
+			)
+			.addText((text) => {
+				text.inputEl.type = "number";
+				text
+					.setValue(String(this.host.settings.bounceLookbackDays))
+					.onChange(async (value) => {
+						const days = Number.parseInt(value, 10);
+						if (Number.isFinite(days) && days >= 1 && days <= 90) {
+							this.host.settings.bounceLookbackDays = days;
+							await this.host.saveSettings();
+						}
+					});
+			});
+
+		new Setting(containerEl)
+			.setName("测试连接 / 立即检查")
+			.setDesc("测试只做「登录 → 打开 INBOX → 断开」；检查只读上次之后的新邮件（首次按上面的天数回溯），只处理最近发过邮件、尚未标记的地址。")
+			.addButton((button) =>
+				button.setButtonText("测试连接").onClick(async () => {
+					button.setDisabled(true);
+					try {
+						new Notice(await this.host.testImap(), 10000);
+					} finally {
+						button.setDisabled(false);
+					}
+				}),
+			)
+			.addButton((button) =>
+				button.setButtonText("立即检查退信").onClick(async () => {
+					button.setDisabled(true);
+					try {
+						new Notice(await this.host.checkBouncesNow(), 12000);
+					} finally {
+						button.setDisabled(false);
+					}
+				}),
+			);
 	}
 
 	/** 签名很长：输入时先更新内存，停止输入后再落盘。 */

@@ -227,7 +227,14 @@ export class EmailListView extends ItemView {
 
 	private renderSendBanner(container: HTMLElement): void {
 		const status = this.plugin.getSendStatus();
-		if (status.pending === 0 && status.unsendable === 0 && status.legacy === 0) return;
+		if (
+			status.pending === 0 &&
+			status.unsendable === 0 &&
+			status.legacy === 0 &&
+			status.suppressed === 0
+		) {
+			return;
+		}
 		const banner = container.createDiv({ cls: "eo-send-banner" });
 		const parts: string[] = [`待发送 ${status.pending} 封`];
 		if (status.nextAt) {
@@ -238,6 +245,15 @@ export class EmailListView extends ItemView {
 		}
 		if (status.legacy > 0) {
 			parts.push(`${status.legacy} 封旧已验收邮件不会自动发送，可手动发送`);
+		}
+		if (status.suppressed > 0) {
+			parts.push(
+				`${status.suppressed} 封邮箱已失效，不会发送${
+					status.suppressedSummary
+						? `（${status.suppressedSummary}）`
+						: ""
+				}`,
+			);
 		}
 		banner.createSpan({ text: parts.join(" · ") });
 		const due = banner.createEl("button", { text: "发送到期邮件" });
@@ -427,7 +443,20 @@ export class EmailListView extends ItemView {
 			}
 
 			tr.createEl("td", { text: row.record.contact });
-			tr.createEl("td", { text: row.record.email });
+			const emailCell = tr.createEl("td");
+			emailCell.createSpan({ text: row.record.email });
+			const invalidStatus = this.plugin.emailInvalidStatus(row);
+			if (invalidStatus) {
+				const badge = emailCell.createSpan({
+					cls: "eo-invalid-badge",
+					text:
+						invalidStatus === "失效" ? "失效" : `失效·${invalidStatus}`,
+				});
+				badge.setAttr(
+					"title",
+					`客户笔记里这个邮箱标了 #邮箱状态/${invalidStatus}：不会自动发送，也不能验收`,
+				);
+			}
 
 			const summaryCell = tr.createEl("td", { cls: "eo-summary-cell" });
 			const attachments = emailAttachments(row.record);
@@ -503,6 +532,11 @@ export class EmailListView extends ItemView {
 				if (row.record.sentAt) {
 					badge.setAttr("title", `发送时间：${row.record.sentAt}`);
 				}
+			} else if (invalidStatus) {
+				sendCell.createSpan({
+					cls: "eo-muted eo-invalid-send",
+					text: "邮箱已失效",
+				});
 			} else if (this.plugin.isEmailSendable(row)) {
 				const failure = this.plugin.getSendFailure(row.key);
 				const due = this.plugin.isEmailDue(row);

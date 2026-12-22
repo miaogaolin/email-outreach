@@ -1,6 +1,8 @@
 import {
 	advanceProgressValue,
 	applyContactLogToFrontmatter,
+	applyEffectiveContactProgress,
+	CONTACT_LOG_PROGRESS_EFFECTIVE,
 	formatContactLogDate,
 	formatProgressValue,
 } from "../src/core/contact-log";
@@ -74,4 +76,34 @@ test("进度预览与纯进度提升（同步命令用）", () => {
 	const kept = advanceProgressValue(["4.已报价"]);
 	assertEqual(kept.changed, false, "已报价不动");
 	assertEqual(JSON.stringify(kept.value), '["4.已报价"]', "原值返回");
+});
+
+test("邮箱标了有效沟通：进度改成 3.有效沟通，且只向前推", () => {
+	const empty: Record<string, unknown> = {};
+	const r1 = applyEffectiveContactProgress(empty);
+	assertEqual(r1.changed, true, "空进度要写");
+	assertEqual(
+		JSON.stringify(empty["进度"]),
+		JSON.stringify([CONTACT_LOG_PROGRESS_EFFECTIVE]),
+		"空值按数组写",
+	);
+
+	const asString: Record<string, unknown> = { 进度: "1.未开发" };
+	applyEffectiveContactProgress(asString);
+	assertEqual(asString["进度"], CONTACT_LOG_PROGRESS_EFFECTIVE, "字符串保持字符串");
+
+	const fromFirst: Record<string, unknown> = { 进度: ["2.初步开发"] };
+	const r2 = applyEffectiveContactProgress(fromFirst);
+	assertEqual(r2.changed, true, "初步开发可提升到有效沟通");
+	assertEqual(JSON.stringify(fromFirst["进度"]), JSON.stringify(["3.有效沟通"]), "数组保持数组");
+
+	const already: Record<string, unknown> = { 进度: ["3.有效沟通"] };
+	assertEqual(applyEffectiveContactProgress(already).changed, false, "已是有效沟通不动");
+
+	const quoted: Record<string, unknown> = { 进度: ["4.已报价"] };
+	assertEqual(applyEffectiveContactProgress(quoted).changed, false, "报价不回退");
+	assertEqual(JSON.stringify(quoted["进度"]), JSON.stringify(["4.已报价"]), "原值不变");
+
+	const stopped: Record<string, unknown> = { 进度: ["不开发"] };
+	assertEqual(applyEffectiveContactProgress(stopped).changed, false, "人工结论不动");
 });

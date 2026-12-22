@@ -1,6 +1,8 @@
 import {
 	appendContactToContent,
 	contactDraftFromContact,
+	draftHasEffectiveEmail,
+	emailMarkOf,
 	contactRoleOptions,
 	contactTagOptions,
 	CONTACT_TAG_OPTIONS,
@@ -37,7 +39,7 @@ const DRAFT: ContactDraft = {
 	name: "Don Swope",
 	role: "首席运营官",
 	note: "合伙人",
-	emails: ["don@sway-collective.com"],
+	emails: [{ value: "don@sway-collective.com", mark: "" }],
 	phones: [
 		{ value: "16192285966", tag: "#Contact/WA" },
 		{ value: "16190000000", tag: "" },
@@ -140,7 +142,7 @@ test("邮箱行上的渠道标签合并回邮箱行", () => {
 	- ana@example.com #Contact/Email
 `);
 	const draft = contactDraftFromContact(parsed.contacts[0]!);
-	assertEqual(draft.emails, ["ana@example.com"], "邮箱");
+	assertEqual(draft.emails, [{ value: "ana@example.com", mark: "" }], "邮箱");
 	assertEqual(draft.extraChannels.length, 1, "渠道标签留在 extraChannels");
 	assertEqual(
 		renderContactBlock(draft),
@@ -172,7 +174,7 @@ test("replaceContactInContent 只改目标联系人块", () => {
 	const draft = contactDraftFromContact(first);
 	draft.role = "采购总监";
 	draft.note = "决策人";
-	draft.emails = ["collin@newmail.com"];
+	draft.emails = [{ value: "collin@newmail.com", mark: "" }];
 	const result = replaceContactInContent(
 		NOTE,
 		{ line: first.line, raw: first.raw },
@@ -248,7 +250,7 @@ test("validateContactDraft 拦截空姓名、非法邮箱与非法标签", () =>
 	const errors = validateContactDraft({
 		...DRAFT,
 		name: "  ",
-		emails: ["not-an-email"],
+		emails: [{ value: "not-an-email", mark: "" }],
 		phones: [{ value: "12345678", tag: "#WA" }],
 	});
 	assertEqual(errors.length, 3, "三条错误");
@@ -270,4 +272,75 @@ test("渠道/岗位下拉选项", () => {
 	assertEqual(channelDisplayLabel(deduped[0]!), "WhatsApp", "显示为可读名称");
 	const roles = contactRoleOptions(["采购", "老板"], ["采购", "工程师"]);
 	assertEqual(roles, ["采购", "老板", "工程师"], "历史 + 当前，去重");
+});
+
+test("邮箱状态标签经联系人编辑后仍保留在邮箱行上", () => {
+	const source = `## Contact
+- Don Swope(首席运营官) 合伙人
+	- don@sway-collective.com #邮箱状态/不存在 #Contact/Email
+	- don2@sway-collective.com
+`;
+	const parsed = parseContacts(source);
+	const contact = parsed.contacts[0]!;
+	assertEqual(contact.emailStatuses.length, 1, "解析到一条状态标记");
+	const draft = contactDraftFromContact(contact);
+	const edited = renderContactBlock({ ...draft, role: "采购" });
+	assert(
+		edited.includes("\t- don@sway-collective.com #邮箱状态/不存在 #Contact/Email"),
+		`标签应保留：${edited.join(" | ")}`,
+	);
+	assert(
+		edited.includes("\t- don2@sway-collective.com"),
+		"未标记的邮箱不带标签",
+	);
+	// 删掉那个邮箱后，它的失效标签不会再被写回。
+	const removed = renderContactBlock({
+		...draft,
+		emails: [{ value: "don2@sway-collective.com", mark: "" }],
+	});
+	assert(
+		!removed.join("\n").includes("#邮箱状态"),
+		`邮箱删除后标签应消失：${removed.join(" | ")}`,
+	);
+});
+
+test("有效沟通状态：解析、草稿、渲染都保留", () => {
+	const source = `## Contact
+- Kim Lucas 采购
+	- kim@example.com #邮箱状态/有效沟通
+	- kim2@example.com
+`;
+	const contact = parseContacts(source).contacts[0]!;
+	assertEqual(emailMarkOf(contact, "kim@example.com"), "#邮箱状态/有效沟通", "状态标签");
+	assertEqual(emailMarkOf(contact, "kim2@example.com"), "", "未标记为空");
+	const draft = contactDraftFromContact(contact);
+	assertEqual(
+		draft.emails,
+		[
+			{ value: "kim@example.com", mark: "#邮箱状态/有效沟通" },
+			{ value: "kim2@example.com", mark: "" },
+		],
+		"草稿带标记",
+	);
+	assertEqual(draftHasEffectiveEmail(draft), true, "草稿里有有效沟通");
+	assertEqual(
+		renderContactBlock(draft).join("\n"),
+		"- Kim Lucas 采购()\n\t- kim@example.com #邮箱状态/有效沟通\n\t- kim2@example.com",
+		"渲染回邮箱行",
+	);
+	// 状态改成失效后就不再算有效沟通
+	assertEqual(
+		draftHasEffectiveEmail({
+			...draft,
+			emails: [{ value: "kim@example.com", mark: "#邮箱状态/不存在" }],
+		}),
+		false,
+		"只有 #邮箱状态/有效沟通 才触发进度同步",
+	);
+	// 非法标记会被校验拦住
+	const errors = validateContactDraft({
+		...draft,
+		emails: [{ value: "kim@example.com", mark: "#乱写" }],
+	});
+	assert(errors.some((item) => item.includes("邮箱状态")), "非法标记要报错");
 });

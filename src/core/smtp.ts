@@ -490,6 +490,8 @@ export function smtpStageLabel(stage: string): string {
 			return "正文投递";
 		case "quit":
 			return "断开";
+		case "suppress":
+			return "收件人名单检查";
 		default:
 			return stage;
 	}

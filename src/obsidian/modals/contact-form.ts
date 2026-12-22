@@ -1,10 +1,13 @@
 import { App, Modal } from "obsidian";
 import { channelDisplayLabel } from "../../core/channel-labels";
+import { buildCombo } from "../combo-input";
 import {
 	validateContactDraft,
 	type ContactDraft,
 	type ContactDraftValue,
+	type ContactEmailDraft,
 } from "../../core/contact-editor";
+import { EMAIL_STATUS_OPTIONS } from "../../core/email-status";
 
 export interface ContactFormOptions {
 	/** 弹窗标题：「新联系人」或「编辑联系人」。 */
@@ -18,19 +21,11 @@ export interface ContactFormOptions {
 	onSubmit: (draft: ContactDraft) => Promise<string | null>;
 }
 
-let datalistSeq = 0;
-
-function parseLines(value: string): string[] {
-	return value
-		.split("\n")
-		.map((line) => line.trim())
-		.filter((line) => line !== "");
-}
-
 /** 联系人新增 / 编辑表单。 */
 export class ContactFormModal extends Modal {
 	private draft: ContactDraft;
 	private errorEl!: HTMLElement;
+	private emailRowsEl!: HTMLElement;
 	private phoneRowsEl!: HTMLElement;
 	private linkRowsEl!: HTMLElement;
 	private placeholders: Record<"phones" | "links", string> = {
@@ -47,7 +42,7 @@ export class ContactFormModal extends Modal {
 			name: options.draft.name,
 			role: options.draft.role,
 			note: options.draft.note,
-			emails: options.draft.emails.slice(),
+			emails: options.draft.emails.map((row) => ({ ...row })),
 			phones: options.draft.phones.map((row) => ({ ...row })),
 			links: options.draft.links.map((row) => ({ ...row })),
 			extraChannels: options.draft.extraChannels.map((row) => ({ ...row })),
@@ -72,13 +67,7 @@ export class ContactFormModal extends Modal {
 			this.draft.note,
 			"显示在 姓名(职位) 后面，可空",
 		);
-		const emailArea = this.areaField(
-			contentEl,
-			"邮箱",
-			this.draft.emails.join("\n"),
-			"每行一个邮箱",
-		);
-
+		this.emailRowsEl = this.emailSection(contentEl);
 		this.phoneRowsEl = this.valueSection(contentEl, "电话", "phones", "+56 9 1234 5678");
 		this.linkRowsEl = this.valueSection(contentEl, "链接", "links", "https://linkedin.com/in/…");
 
@@ -94,7 +83,7 @@ export class ContactFormModal extends Modal {
 				name: nameInput.value,
 				role: roleInput.value.trim() || null,
 				note: noteInput.value.trim(),
-				emails: parseLines(emailArea.value),
+				emails: this.collectEmails(),
 				phones: this.collectRows("phones"),
 				links: this.collectRows("links"),
 				extraChannels: this.draft.extraChannels,
@@ -117,37 +106,88 @@ export class ContactFormModal extends Modal {
 		return input;
 	}
 
-	private areaField(
-		container: HTMLElement,
-		label: string,
-		value: string,
-		placeholder: string,
-	): HTMLTextAreaElement {
+	/** 岗位：下拉框与输入框合并成一个控件，可下拉选历史岗位，也可直接输入新的。 */
+	private roleField(container: HTMLElement): HTMLInputElement {
 		const wrap = container.createDiv({ cls: "eo-form-field" });
-		wrap.createEl("label", { text: label });
-		const area = wrap.createEl("textarea", { cls: "eo-form-input" });
-		area.value = value;
-		area.placeholder = placeholder;
-		area.rows = 2;
-		return area;
+		wrap.createEl("label", { text: "岗位" });
+		const role = this.draft.role ?? "";
+		const combo = buildCombo(wrap, {
+			suggestions: this.options.roleOptions,
+			values: role ? [role] : [],
+			placeholder: "可空（留空会写成空小括号），可下拉选或直接输入新的",
+			onChange: () => {},
+		});
+		return combo.input;
 	}
 
-	/** 岗位：可从历史选项里选，也可以直接输入新的。 */
-	private roleField(container: HTMLElement): HTMLInputElement {
-		const input = this.textField(
-			container,
-			"岗位",
-			this.draft.role ?? "",
-			"可空（留空会写成空小括号），可下拉选或直接输入新的",
-		);
-		const listId = `eo-role-options-${++datalistSeq}`;
-		input.setAttribute("list", listId);
-		const datalist = container.createEl("datalist");
-		datalist.id = listId;
-		for (const role of this.options.roleOptions) {
-			datalist.createEl("option", { attr: { value: role } });
-		}
-		return input;
+	/** 邮箱：每行一个输入框 + 邮箱状态下拉（无 / 有效沟通 / 失效 / 不存在 / 已满 / 拒收）。 */
+	private emailSection(container: HTMLElement): HTMLElement {
+		const wrap = container.createDiv({ cls: "eo-form-field" });
+		wrap.createEl("label", { text: "邮箱" });
+		wrap.createDiv({
+			cls: "eo-muted",
+			text: "标记「有效沟通」保存后会把客户进度改为 3.有效沟通；其余状态都算失效，那个邮箱不会再生成、验收或发送邮件。",
+		});
+		const rows = wrap.createDiv({ cls: "eo-contact-rows" });
+		const add = wrap.createEl("button", {
+			cls: "eo-contact-add",
+			type: "button",
+			text: "+ 添加邮箱",
+		});
+		add.addEventListener("click", () => {
+			this.draft.emails.push({ value: "", mark: "" });
+			this.renderEmailRows(rows);
+		});
+		this.renderEmailRows(rows);
+		return rows;
+	}
+
+	private renderEmailRows(rowsEl: HTMLElement): void {
+		rowsEl.empty();
+		this.draft.emails.forEach((row: ContactEmailDraft, index: number) => {
+			const line = rowsEl.createDiv({ cls: "eo-contact-row" });
+			const input = line.createEl("input", { cls: "eo-form-input", type: "text" });
+			input.value = row.value;
+			input.placeholder = "buyer@example.com";
+			input.addEventListener("input", () => {
+				this.draft.emails[index]!.value = input.value;
+			});
+			const select = line.createEl("select", { cls: "eo-tag-select" });
+			for (const option of EMAIL_STATUS_OPTIONS) {
+				select.createEl("option", {
+					text: option.label,
+					attr: { value: option.tag },
+				});
+			}
+			if (
+				row.mark &&
+				!EMAIL_STATUS_OPTIONS.some((option) => option.tag === row.mark)
+			) {
+				select.createEl("option", {
+					text: row.mark,
+					attr: { value: row.mark },
+				});
+			}
+			select.value = row.mark;
+			select.addEventListener("change", () => {
+				this.draft.emails[index]!.mark = select.value;
+			});
+			const remove = line.createEl("button", {
+				cls: "eo-contact-remove",
+				type: "button",
+				text: "×",
+			});
+			remove.addEventListener("click", () => {
+				this.draft.emails.splice(index, 1);
+				this.renderEmailRows(rowsEl);
+			});
+		});
+	}
+
+	private collectEmails(): ContactEmailDraft[] {
+		return this.draft.emails
+			.map((row) => ({ value: row.value.trim(), mark: row.mark.trim() }))
+			.filter((row) => row.value !== "");
 	}
 
 	/** 电话 / 链接：每行一个输入框 + 渠道标签下拉框（可不选）。 */

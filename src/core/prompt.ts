@@ -3,6 +3,7 @@ import type {
 	Contact,
 	EmailRecord,
 } from "./types";
+import { usableEmails } from "./contact-parser";
 
 export interface KnowledgeArticle {
 	path: string;
@@ -98,17 +99,21 @@ function renderKnowledge(knowledge: KnowledgeBundle): string {
 }
 
 function renderContacts(contacts: Contact[]): string {
-	const payload = contacts.map((contact) => ({
-		id: contact.id,
-		raw: contact.raw,
-		name: contact.name,
-		role: contact.role,
-		emails: contact.emails,
-		phones: contact.phones,
-		links: contact.links,
-		notes: contact.notes,
-		has_email: contact.emails.length > 0,
-	}));
+	const payload = contacts.map((contact) => {
+		// 标了 `#邮箱失效*` 的邮箱不给 AI，避免它编出会被校验丢掉的信。
+		const emails = usableEmails(contact);
+		return {
+			id: contact.id,
+			raw: contact.raw,
+			name: contact.name,
+			role: contact.role,
+			emails,
+			phones: contact.phones,
+			links: contact.links,
+			notes: contact.notes,
+			has_email: emails.length > 0,
+		};
+	});
 	return JSON.stringify(payload, null, 2);
 }
 

@@ -28,6 +28,8 @@ export interface SelectDueOptions {
 	now: Date;
 	/** 正在发送 / 退避中 / 已判定永久失败的邮件键。 */
 	excludeKeys?: Set<string>;
+	/** 收件邮箱被标了 `#邮箱失效*` 的邮件不进队列（由插件层查客户笔记）。 */
+	isEmailInvalid?: (row: EmailRow) => boolean;
 	limit?: number;
 }
 
@@ -61,6 +63,7 @@ export function selectDueEmails(
 	const candidates: SendCandidate[] = [];
 	for (const row of rows) {
 		if (exclude.has(row.key)) continue;
+		if (options.isEmailInvalid?.(row)) continue;
 		const due = dueAtFor(row);
 		if (!due) continue;
 		if (due.getTime() > nowMs) continue;
@@ -83,11 +86,13 @@ export function selectDueEmails(
 export function nextDueAt(
 	rows: EmailRow[],
 	excludeKeys?: Set<string>,
+	isEmailInvalid?: (row: EmailRow) => boolean,
 ): Date | null {
 	const exclude = excludeKeys ?? new Set<string>();
 	let next: Date | null = null;
 	for (const row of rows) {
 		if (exclude.has(row.key)) continue;
+		if (isEmailInvalid?.(row)) continue;
 		const due = dueAtFor(row);
 		if (!due) continue;
 		if (!next || due.getTime() < next.getTime()) next = due;

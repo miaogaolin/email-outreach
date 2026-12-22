@@ -1,0 +1,251 @@
+import {
+	dsnStatusToStatus,
+	isBounceMessage,
+	parseBounceReport,
+} from "../src/core/bounce-report";
+import {
+	advanceBounceCursor,
+	bounceAccountKey,
+	clampBounceLookbackDays,
+	emptyBounceCheckState,
+	firstLookbackDate,
+	nextUidCursor,
+	parseBounceCheckState,
+	recentlySentRecipients,
+	serializeBounceCheckState,
+	touchBounceCheck,
+} from "../src/core/bounce-state";
+import { assert, assertEqual, suite, test } from "./harness";
+
+const NETEASE_NDR = [
+	"From: MAILER-DAEMON@163.com",
+	"To: zoe@163.com",
+	"Subject: Undelivered Mail Returned to Sender",
+	"MIME-Version: 1.0",
+	"Content-Type: multipart/report; report-type=delivery-status; boundary=\"B1\"",
+	"",
+	"--B1",
+	"Content-Type: message/delivery-status",
+	"",
+	"Reporting-MTA: dns; mx163.163.com",
+	"",
+	"Final-Recipient: rfc822; nobody@example.com",
+	"Action: failed",
+	"Status: 5.1.1",
+	"Diagnostic-Code: smtp; 550 User not found",
+	"",
+	"--B1--",
+	"",
+].join("\r\n");
+
+const QQ_NDR = [
+	"From: postmaster@qq.com",
+	"Subject: 系统退信",
+	"Content-Type: multipart/report; report-type=delivery-status",
+	"",
+	"Final-Recipient: rfc822; full@example.com",
+	"Action: failed",
+	"Status: 5.2.2",
+	"",
+	"Final-Recipient: rfc822; policy@example.com",
+	"Action: failed",
+	"Status: 5.7.1",
+	"Diagnostic-Code: smtp; 550 5.7.1 Recipient address rejected",
+	"",
+].join("\r\n");
+
+const NEWSLETTER = [
+	"From: news@example.com",
+	"Subject: Weekly digest",
+	"Content-Type: text/plain",
+	"",
+	"Hello, this is a newsletter.",
+	"",
+].join("\r\n");
+
+suite("退信（NDR）识别");
+
+test("DSN Status 映射到邮箱状态", () => {
+	assertEqual(dsnStatusToStatus("5.1.1"), "不存在", "5.1.1");
+	assertEqual(dsnStatusToStatus("5.1.10"), "不存在", "5.1.10");
+	assertEqual(dsnStatusToStatus("5.2.1"), "失效", "5.2.1 停用归失效");
+	assertEqual(dsnStatusToStatus("5.2.2"), "已满", "5.2.2");
+	assertEqual(dsnStatusToStatus("5.7.1"), "拒收", "5.7.1");
+	assertEqual(dsnStatusToStatus("4.4.1"), null, "4xx 临时不标记");
+	assertEqual(dsnStatusToStatus(""), null, "空值不标记");
+});
+
+test("认出退信，普通邮件不算", () => {
+	assertEqual(isBounceMessage(NETEASE_NDR), true, "163 退信");
+	assertEqual(isBounceMessage(QQ_NDR), true, "QQ 退信");
+	assertEqual(isBounceMessage(NEWSLETTER), false, "订阅邮件不算");
+	assertEqual(parseBounceReport(NEWSLETTER).length, 0, "普通邮件解析不出地址");
+});
+
+test("163 退信：Final-Recipient + Status 5.1.1 → 不存在", () => {
+	const entries = parseBounceReport(NETEASE_NDR);
+	assertEqual(entries.length, 1, "一条判定");
+	assertEqual(entries[0]!.address, "nobody@example.com", "收件地址");
+	assertEqual(entries[0]!.status, "不存在", "状态");
+});
+
+test("一封退信里多个收件人各自判定；4xx 不标记", () => {
+	const entries = parseBounceReport(QQ_NDR);
+	assertEqual(
+		entries.map((item) => `${item.address}:${item.status}`),
+		["full@example.com:已满", "policy@example.com:拒收"],
+		"逐条判定",
+	);
+	const delayed = [
+		"From: MAILER-DAEMON@example.com",
+		"Subject: Delayed delivery",
+		"Content-Type: multipart/report; report-type=delivery-status",
+		"",
+		"Final-Recipient: rfc822; slow@example.com",
+		"Action: delayed",
+		"Status: 4.4.1",
+		"",
+	].join("\r\n");
+	assertEqual(parseBounceReport(delayed).length, 0, "delayed / 4xx 不标记");
+});
+
+test("发件侧/内容级拒收永不标记（554 DT:SPM）", () => {
+	const spam = [
+		"From: MAILER-DAEMON@163.com",
+		"Subject: Undelivered Mail Returned to Sender",
+		"Content-Type: multipart/report; report-type=delivery-status",
+		"",
+		"Final-Recipient: rfc822; buyer@example.com",
+		"Action: failed",
+		"Status: 5.7.1",
+		"Diagnostic-Code: smtp; 554 DT:SPM 163 smtp10, please see http://mail.163.com/help",
+		"",
+	].join("\r\n");
+	assertEqual(parseBounceReport(spam).length, 0, "内容反垃圾不算地址失效");
+});
+
+test("Status 看不懂时用 Diagnostic-Code 兜底", () => {
+	const ndr = [
+		"From: MAILER-DAEMON@example.com",
+		"Subject: Mail delivery failed",
+		"Content-Type: multipart/report; report-type=delivery-status",
+		"",
+		"Final-Recipient: rfc822; gone@example.com",
+		"Action: failed",
+		"Status: 5.0.0",
+		"Diagnostic-Code: smtp; 550 5.1.1 User unknown",
+		"",
+	].join("\r\n");
+	const entries = parseBounceReport(ndr);
+	assertEqual(entries.length, 1, "兜底判出一条");
+	assertEqual(entries[0]!.status, "不存在", "按 Diagnostic-Code 分类");
+});
+
+test("没有 delivery-status 时的纯文本兜底", () => {
+	const ndr = [
+		"From: MAILER-DAEMON@example.com",
+		"Subject: Undeliverable: hello",
+		"Content-Type: text/plain",
+		"",
+		"Your message to dead@example.com could not be delivered: 550 5.1.1 user unknown",
+		"",
+	].join("\r\n");
+	const entries = parseBounceReport(ndr);
+	assertEqual(entries.length, 1, "认出一条");
+	assertEqual(entries[0]!.address, "dead@example.com", "地址");
+	assertEqual(entries[0]!.status, "不存在", "状态");
+});
+
+test("同一地址只保留第一条判定", () => {
+	const ndr = [
+		"From: MAILER-DAEMON@example.com",
+		"Subject: Undelivered Mail",
+		"Content-Type: multipart/report; report-type=delivery-status",
+		"",
+		"Final-Recipient: rfc822; dup@example.com",
+		"Action: failed",
+		"Status: 5.1.1",
+		"",
+		"Final-Recipient: rfc822; dup@example.com",
+		"Action: failed",
+		"Status: 5.2.2",
+		"",
+	].join("\r\n");
+	const entries = parseBounceReport(ndr);
+	assertEqual(entries.length, 1, "去重");
+	assertEqual(entries[0]!.status, "不存在", "保留第一条");
+});
+
+suite("退信检查进度");
+
+test("进度文件解析容错与推进", () => {
+	assertEqual(parseBounceCheckState(null).accounts, {}, "没有文件空状态");
+	assertEqual(parseBounceCheckState("not json").accounts, {}, "坏 JSON 空状态");
+	const state = parseBounceCheckState(
+		JSON.stringify({ accounts: { "zoe@163.com@imap.163.com": { lastUid: 42, checkedAt: "x" } } }),
+	);
+	const key = bounceAccountKey("zoe@163.com", "imap.163.com");
+	assertEqual(key, "zoe@163.com@imap.163.com", "账号键");
+	assertEqual(nextUidCursor(state, key), 43, "从 lastUid+1 起查");
+	assertEqual(nextUidCursor(state, "other@x"), null, "没记录返回 null（首次用 SINCE）");
+
+	const advanced = advanceBounceCursor(state, key, 50);
+	assertEqual(advanced.accounts[key]?.lastUid, 50, "推进到 50");
+	assertEqual(state.accounts[key]?.lastUid, 42, "不改原对象");
+	assertEqual(
+		advanceBounceCursor(advanced, key, 30).accounts[key]?.lastUid,
+		50,
+		"回退值不覆盖已有进度",
+	);
+
+	const touched = touchBounceCheck(emptyBounceCheckState(), key);
+	assertEqual(touched.accounts[key]?.lastUid, 0, "没有新邮件时只 touched");
+	assert(touched.accounts[key]?.checkedAt !== "", "记录了检查时间");
+	assertEqual(
+		parseBounceCheckState(serializeBounceCheckState(advanced)).accounts[key]?.lastUid,
+		50,
+		"往返一致",
+	);
+});
+
+suite("退信检查只看最近发过邮件的地址");
+
+test("只挑最近发过、且没被标过的地址", () => {
+	const now = new Date("2026-12-20T00:00:00Z");
+	const cutoff = firstLookbackDate(now, 7);
+	const records = [
+		{ email: "new@example.com", sent: true, sentAt: "2026-12-18T10:00:00+08:00" },
+		{ email: "New@Example.com", sent: true, sentAt: "2026-12-19T10:00:00+08:00" },
+		{ email: "old@example.com", sent: true, sentAt: "2026-11-01T10:00:00+08:00" },
+		{ email: "draft@example.com", sent: false, sentAt: null },
+		{ email: "no-stamp@example.com", sent: true, sentAt: null },
+	];
+	const recent = recentlySentRecipients(records, cutoff);
+	assertEqual([...recent], ["new@example.com"], "只留最近 7 天发过的，且小写去重");
+});
+
+test("回溯天数可自定义并夹到 1–90", () => {
+	assertEqual(clampBounceLookbackDays(undefined), 7, "非法值回落默认");
+	assertEqual(clampBounceLookbackDays(0), 1, "最小 1 天");
+	assertEqual(clampBounceLookbackDays(365), 90, "最大 90 天");
+	assertEqual(clampBounceLookbackDays("30"), 30, "可传字符串");
+	const now = new Date("2026-12-20T00:00:00Z");
+	assertEqual(
+		firstLookbackDate(now, 30).toISOString(),
+		"2026-11-20T00:00:00.000Z",
+		"30 天前",
+	);
+	const recent = recentlySentRecipients(
+		[{ email: "a@b.com", sent: true, sentAt: "2026-12-01T00:00:00Z" }],
+		firstLookbackDate(now, 30),
+	);
+	assertEqual([...recent], ["a@b.com"], "30 天窗口内能被选中");
+	assertEqual(
+		[...recentlySentRecipients(
+			[{ email: "a@b.com", sent: true, sentAt: "2026-12-01T00:00:00Z" }],
+			firstLookbackDate(now, 7),
+		)],
+		[],
+		"7 天窗口内就太旧了",
+	);
+});

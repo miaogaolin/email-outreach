@@ -1,5 +1,6 @@
 import type { App } from "obsidian";
 import type { EmailMetaPatch } from "../core/ai-file";
+import type { EmailStatusValue } from "../core/email-status";
 import type {
 	CustomerAIFile,
 	CustomerDevStatus,
@@ -71,6 +72,10 @@ export interface OutreachPluginApi {
 	sendTestEmail(): Promise<string>;
 	/** 当前能否手动发送（已验收 / 未发送 / 邮箱有效 / 不在发送中）。 */
 	isEmailSendable(row: EmailRow): boolean;
+	/** 收件邮箱在客户笔记里是否被标了失效状态。 */
+	isEmailInvalid(row: EmailRow): boolean;
+	/** 失效状态（未标记或「有效沟通」返回 null）。 */
+	emailInvalidStatus(row: EmailRow): EmailStatusValue | null;
 	/** 建议发送时间是否已到。 */
 	isEmailDue(row: EmailRow): boolean;
 	/** 最近一次失败原因（退避中/永久失败时用来提示）。 */
@@ -80,6 +85,9 @@ export interface OutreachPluginApi {
 		unsendable: number;
 		/** 旧版本已验收但不会自动发送的邮件数。 */
 		legacy: number;
+		/** 邮箱被标失效的已验收未发送邮件数，及按状态的明细。 */
+		suppressed: number;
+		suppressedSummary: string;
 		nextAt: Date | null;
 		sending: Set<string>;
 	};

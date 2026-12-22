@@ -11,6 +11,17 @@ export const CONTACT_LOG_PROGRESS_KEY = "进度";
  */
 export const CONTACT_LOG_PROGRESS_TARGET = "2.初步开发";
 
+/** 邮箱被标 `#有效沟通` 后客户进度要落到的阶段。 */
+export const CONTACT_LOG_PROGRESS_EFFECTIVE = "3.有效沟通";
+
+/** 进度文本开头的阶段序号（`3.有效沟通` → 3）；没有序号返回 null。 */
+function progressRank(text: string): number | null {
+	const match = /^(\d+)(?:[.、]|$)/.exec(text.trim());
+	if (!match) return null;
+	const value = Number(match[1]);
+	return Number.isFinite(value) ? value : null;
+}
+
 function pad(value: number): string {
 	return String(value).padStart(2, "0");
 }
@@ -58,6 +69,35 @@ export function advanceProgressValue(value: unknown): {
 		typeof value === "string" && value.trim() !== "" ? next : [next];
 	const changed = texts.length !== 1 || texts[0] !== next;
 	return { value: nextValue, changed };
+}
+
+/**
+ * 邮箱被标 `#有效沟通` 时把进度改成 `3.有效沟通`。
+ * 只向前推：已有的阶段序号 ≥ 3（报价 / 样品 / 订单…）不动，`不开发` 之类无序号的值也不动。
+ * 保持原有写法：数组仍是数组，字符串仍是字符串；空值按数组写。
+ */
+export function applyEffectiveContactProgress(
+	frontmatter: Record<string, unknown>,
+): { changed: boolean; previous: string } {
+	const current = frontmatter[CONTACT_LOG_PROGRESS_KEY];
+	const texts = progressTexts(current);
+	const previous = texts.length > 0 ? texts.join("、") : "";
+	const ranks = texts.map(progressRank);
+	const blocking = texts.some((text, index) => {
+		const rank = ranks[index];
+		if (rank !== null) return rank >= 3;
+		// 没有序号的值（如「不开发」）是人工结论，不覆写；「已筛选」算待开发阶段。
+		return text !== "已筛选";
+	});
+	if (blocking) return { changed: false, previous };
+	const next = CONTACT_LOG_PROGRESS_EFFECTIVE;
+	const nextValue =
+		typeof current === "string" && current.trim() !== "" ? next : [next];
+	if (texts.length === 1 && texts[0] === next) {
+		return { changed: false, previous };
+	}
+	frontmatter[CONTACT_LOG_PROGRESS_KEY] = nextValue;
+	return { changed: true, previous };
 }
 
 /**

@@ -5,13 +5,15 @@
 ## 定位与边界
 
 - 插件做：筛选客户、解析联系人、调用 AI 生成开发邮件、审核、把邮件写回 Markdown，并按提醒时间通过**用户自备的 SMTP 账号**把已验收邮件发出去（AI 选择附件、正文可内嵌图、发送时附加签名）。
-- 不收信（无 IMAP）、不监控回复、不抓客户网站、不走第三方邮件服务商中转；不支持抄送/密送。
+- 只读收件箱（IMAP INBOX）里的退信（NDR）来判断邮箱是否还有效：不展示邮件、不解析回复与退订、不改邮件状态（一律 `BODY.PEEK[]`，不发 `UID STORE`）、不删信不移动、只读 INBOX 且默认只回溯最近 7 天；不抓客户网站、不走第三方邮件服务商中转；不支持抄送/密送。
 - 一个客户可以针对多位适合的联系人各生成一封邮件（每客户每次最多 5 封）；本地没有带邮箱联系人不调用 AI，AI 判断没有合适联系人时只标记提醒。
-- 客户原始笔记只允许写：`AI开发信息`、用户勾选发送提醒 / 邮件发送成功后更新的 `最近联系时间`，以及同一时机把未开发的 `进度` 提升为 `2.初步开发`。
+- 客户原始笔记只允许写：`AI开发信息`、用户勾选发送提醒 / 邮件发送成功后更新的 `最近联系时间`，同一时机把未开发的 `进度` 提升为 `2.初步开发`，以及邮箱状态标记——只在 `## Contact` / `## 联系人` 区段里包含该邮箱的那一行邮箱后面增删一个 `#邮箱状态/<状态>` 标签。
   - `AI开发信息` 只在验收通过时写入一个双链。
   - `最近联系时间` 只写日期 `YYYY-MM-DD`，在用户勾选发送提醒主任务或邮件真的发出后写入；`跟进次数` 只读，不自动加 1。验收本身不写。
   - `进度` 只在原进度为空 / `0.` / `1.` 开头 / `已筛选` 时提升为 `2.初步开发`（数组保持数组、字符串保持字符串）；已到初步开发及更后面阶段不回退。逻辑在 `src/core/contact-log.ts` 的 `applyContactLogToFrontmatter`。
   - 验收提醒写入 AI 开发信息文件的 `## 发送提醒` 区段，不写客户笔记正文。
+  - 邮箱状态标签（`src/core/email-status.ts` 的 `setEmailStatusInContent`）：固定 5 个取值 `#邮箱状态/有效沟通`、`/失效`、`/不存在`、`/已满`、`/拒收`；未知二级值按 `失效` 处理但保留原文。只做行级操作，其它行 / 缩进 / frontmatter / 其它联系人一概不碰，写新标签时顺手清掉同一行上的旧写法标签；没有单独的数据文件。编辑入口统一在「管理当前客户联系人」的邮箱行状态下拉里，审核弹窗与邮件列表只做只读展示。
+  - `#邮箱状态/有效沟通` 是唯一不算失效的状态：保存联系人时只要还有邮箱带着它，就把客户 `进度` 改成 `3.有效沟通`（`src/core/contact-log.ts` 的 `applyEffectiveContactProgress`，只向前推：已有阶段序号 ≥ 3 或无序号的人工结论如 `不开发` 不动；数组保持数组、字符串保持字符串；不写 `最近联系时间`）。其余 4 个状态一律算失效。
 - 旧 AI 文件里的 `## AI 分析` 区段仍会解析，作为写邮件的参考上下文；新生成不再产生分析结果，也不再自动写客户分析字段。
 - 例外（用户主动操作）：ribbon「管理当前客户联系人」会改该客户笔记的 `## Contact` / `## 联系人` 区段（新增 / 编辑 / 删除，逻辑在 `src/core/contact-editor.ts`，按行操作、只动目标联系人块），其它区段与 frontmatter 不碰；不动 AI 文件里的邮件块与 `## 发送提醒`。表单里岗位可选历史项（`settings.contactRoleHistory`，最多 50 条）也可自填；渠道标签只作为电话/链接行尾的下拉选项（可不选，下拉里显示 `channelDisplayLabel` 的可读名称，按可读名称去重，写进文件仍是 `#Contact/...`），认不出行的旧渠道原样保留（`extraChannels`），不再有单独的「其它渠道」输入框；备注写在首行 `- 姓名(岗位) 备注`，岗位未知写空小括号 `- 姓名() 备注`（`splitNameAndRole` 把空括号当姓名/备注的分隔符，`raw` 会去掉这组空括号；括号紧贴姓名或括号里只有号码/符号时也当岗位分隔符，落单括号会被丢掉；备注里的号码不再被当成电话（`extractTokens(text, true)`），避免 `(222) 3333` 这种备注把姓名和括号切断）。
 - AI 输出结构由插件定义（`src/core/schema.ts`），指令文件只能提供业务知识，不能改变字段。
@@ -49,10 +51,11 @@ node scripts/smoke-load.cjs
 5. 修改邮件只能在原邮件块上追加版本（`addEmailVersion`），不新建「副本文件」。
 6. 一个客户 = 一个 `{客户名} - AI开发信息.md`；客户属性只放一个双链（默认 `AI开发信息`）。
 7. API 失败/取消不得删除已生成内容；失败原始响应写 `{输出目录}/.state/`；已有 AI 文件无法解析时不得覆盖。
-8. MIME 构建与 SMTP 协议只在 `src/core`（`mime.ts` / `smtp.ts` / `mail-compose.ts`）；`net` / `tls` 只在 `src/obsidian/smtp-transport.ts` 出现，且必须懒加载并做 `typeof require !== "function"` 守卫。
+8. MIME 构建与 SMTP / IMAP 协议只在 `src/core`（`mime.ts` / `smtp.ts` / `imap.ts` / `mail-compose.ts` / `bounce-report.ts`）；`net` / `tls` 只在 `src/obsidian/smtp-transport.ts` 与 `src/obsidian/imap-transport.ts` 出现，且必须懒加载并做 `typeof require !== "function"` 守卫。
 8.1 附件路径必须经 `resolveAttachment`（vault 解析）校验才能写进文件；正文里解析不到的图片引用要被移除并记 warning，不得让一封图片写错就永远发不出去。
 8.2 签名只在组装 MIME 时附加（`core/signature.ts` + `composeMail` 的 `signature` 入参），**不得写进邮件正文/修改历史**；正文里也不得出现姓名/职位/联系方式（由系统提示词的硬规则约束）。
 9. 发送失败（网络、认证、收件人被拒、附件缺失、超限）**一律不修改任何本地文件**，只追加 `.state/send-log.jsonl`；`sent` / `sent_at` / 提醒勾选 / `最近联系时间` 只能由「服务器返回 250」这条路径写入。
+9.1 失效邮箱：收件邮箱被标了失效状态（除 `有效沟通` 外的任何 `#邮箱状态/…`）就不发（`stage: "suppress"`，fail-closed，只写发送日志）；自动回写标签只有两条路径——SMTP 在 `rcpt` 阶段 550/551/552/553/554 且应答文本明确指向收件人（`src/core/bounce-rules.ts`，网易系 163/126/yeah.net/188 先查专属表），以及 IMAP 读到的退信（`src/core/bounce-report.ts`，`Final-Recipient` + `Status`/`Diagnostic-Code`）；发件侧/内容级拒收（`554 DT:SPM`、`MI:SPAM`、`client host blocked`、`relay denied`、认证失败）与 4xx 临时错误（含网易 `421 HL:`）永不自动标记。
 10. 同一封邮件不得并发发送（inFlight 键 `filePath#emailId`）；自动发送在 AI 生成任务运行期间暂停，避免同文件整篇写入互相覆盖。
 11. 附件/图片缺失、附件数量或体积超限、收件邮箱非法时整封拒发（fail-closed），不静默截断、不发半成品。
 
@@ -63,6 +66,8 @@ node scripts/smoke-load.cjs
 - 邮件块的可选发送元数据只有 `attachments`（`record.extraMeta.attachments`），写法是**双链单行** `- attachments: [[附件/a.pdf]], [[附件/b.jpg]]`，渲染与解析必须往返一致（`tests/email-send-state.test.ts`）。
 - 位置即语义：`- attachments:` 里的一律作为普通附件发送（图片也是）；正文 `![[图片]]` 才是 `multipart/related` 内嵌图。`- cc:` / `- bcc:` 已下线，加载时由 `removeLegacyMailMetaInContent` 清掉。
 - 正文同时支持 `![[...]]` 与 `[[...]]`：审核弹窗里都会显示双链提醒与渲染预览，并支持输入 `[[` / `![[` 弹出模糊选择；`![[非图片]]` / 找不到的 `[[...]]` 只记 warning 并按文字渲染，不阻断发送。
+- 邮箱状态：真源是客户笔记联系人行上的 `#邮箱状态/…` 标签（`src/core/email-status.ts`，缓存索引在 `src/obsidian/invalid-email-index.ts`）。`Contact.emailStatuses` 记每行邮箱的状态；`usableEmails(contact)` 给出可用邮箱：生成阶段只用可用邮箱（`contactEmails` 映射、收件人、给 AI 的联系人清单），验收 / 重新生成 / 发送前重读该客户笔记复核；除 `有效沟通` 外的状态都同样拦截，分类只作展示与统计（`summarizeInvalidStatuses`）。旧写法 `#邮箱失效/…`、`#有效沟通` 不再识别（只在清理文本时一起剥掉）。同名地址在另一份客户笔记里没被标记时不受影响。
+- 退信检查（IMAP）：`src/core/imap.ts` 只做 `LOGIN → [ID] → SELECT INBOX → UID SEARCH → UID FETCH <uid> (BODY.PEEK[]) → LOGOUT`，**不发 `UID STORE`、不改邮件状态**；`src/core/bounce-report.ts` 只解析退信（`message/delivery-status` 的 `Final-Recipient` / `Action` / `Status` / `Diagnostic-Code`，`4.x` 与 `action: delayed` 不标记）；只检查「最近 N 天内真的发过邮件」（`sent: true` + `sent_at` 在窗口内，`settings.bounceLookbackDays` 1–90 天默认 7，`recentlySentRecipients`）且尚未被标失效的地址——没发过的不查、已标记的不重复查；首次回溯窗口同样按这个天数算。进度放 `{输出目录}/.state/bounce-check.json`（按 `账号@主机` 记 `lastUid`，单轮上限 50 封、只有本轮读完才推进）；识别出的地址只在含它的客户笔记联系人行上写 `#邮箱状态/…`，找不到就跳过。
 - `.state/send-log.jsonl` 由 `src/core/send-log.ts` 维护，最多 200 条，不含密码与附件内容。
 - 一个客户可以有多封邮件（多位适合联系人），全部追加在同一个 AI 开发信息文件里，ID 连续。
 - 发送时间由 `src/core/send-time.ts` 计算，不从 AI 接收；依据客户地区时区、`跟进次数`、`最近联系时间`，以及旧版本遗留的已发送记录（只读）。

@@ -101,6 +101,20 @@ export interface Settings {
 	/** 发送时自动附加的 HTML 签名；空字符串 = 不附加。 */
 	emailSignatureHtml: string;
 
+	// 收件（IMAP）：只读收件箱里的退信，判断邮箱是否还有效
+	/** 开：启动后 + 每 30 分钟自动查一次；关：只能在设置页/命令面板手动查。 */
+	imapEnabled: boolean;
+	imapHost: string;
+	imapPort: number;
+	imapSecurity: SmtpSecurity;
+	imapUsername: string;
+	/** 实际保存在 Obsidian secretStorage；data.json 里始终留空。 */
+	imapPassword: string;
+	/** 开：IMAP 用户名/密码直接用 SMTP 那套（163/126/QQ 通常同一套）。 */
+	imapReuseSmtpAuth: boolean;
+	/** 只看最近多少天内真的发过邮件的地址（1–90 天，默认 7）；首次回溯也按它算。 */
+	bounceLookbackDays: number;
+
 	/** 联系人表单里用过的岗位（历史下拉选项）。 */
 	contactRoleHistory: string[];
 
@@ -154,6 +168,15 @@ export const DEFAULT_SETTINGS: Settings = {
 	smtpTimeoutMs: 20000,
 	autoSendEnabled: false,
 	emailSignatureHtml: DEFAULT_EMAIL_SIGNATURE,
+
+	imapEnabled: false,
+	imapHost: "",
+	imapPort: 993,
+	imapSecurity: "tls",
+	imapUsername: "",
+	imapPassword: "",
+	imapReuseSmtpAuth: true,
+	bounceLookbackDays: 7,
 
 	contactRoleHistory: [],
 
@@ -270,6 +293,87 @@ export function normalizeSmtpSettings(settings: Settings): void {
 	] as const) {
 		if (typeof settings[key] !== "string") settings[key] = "";
 	}
+	normalizeImapSettings(settings);
+}
+
+/** IMAP 字段容错：手改坏的 data.json 不能把端口搞成 NaN。 */
+export function normalizeImapSettings(settings: Settings): void {
+	settings.imapPort = clampNumber(settings.imapPort, 993, 1, 65535);
+	if (!SMTP_SECURITY_VALUES.includes(settings.imapSecurity)) {
+		settings.imapSecurity = DEFAULT_SETTINGS.imapSecurity;
+	}
+	for (const key of ["imapHost", "imapUsername"] as const) {
+		if (typeof settings[key] !== "string") settings[key] = "";
+	}
+	if (typeof settings.imapEnabled !== "boolean") settings.imapEnabled = false;
+	if (typeof settings.imapReuseSmtpAuth !== "boolean") {
+		settings.imapReuseSmtpAuth = true;
+	}
+	const days = Number(settings.bounceLookbackDays);
+	settings.bounceLookbackDays = Number.isFinite(days)
+		? Math.min(90, Math.max(1, Math.round(days)))
+		: DEFAULT_SETTINGS.bounceLookbackDays;
+}
+
+/** IMAP 实际用的用户名 / 密码（复用 SMTP 时直接取 SMTP 的）。 */
+export function resolveImapAuth(settings: Settings): {
+	username: string;
+	password: string;
+} {
+	if (settings.imapReuseSmtpAuth) {
+		return {
+			username: settings.smtpUsername.trim(),
+			password: settings.smtpPassword,
+		};
+	}
+	return {
+		username: settings.imapUsername.trim(),
+		password: settings.imapPassword,
+	};
+}
+
+/** IMAP 就绪检查（与 `getSmtpProblems` 同款；不进 `getConfigProblems`）。 */
+export function getImapProblems(settings: Settings): ConfigProblem[] {
+	const problems: ConfigProblem[] = [];
+	if (!settings.imapHost.trim()) {
+		problems.push({
+			key: "imapHost",
+			label: "IMAP 服务器",
+			message: "未填写 IMAP 主机地址（例如 imap.163.com）",
+		});
+	}
+	if (settings.imapReuseSmtpAuth) {
+		if (!settings.smtpUsername.trim()) {
+			problems.push({
+				key: "imapUsername",
+				label: "IMAP 用户名",
+				message: "选了「复用 SMTP 账号」但 SMTP 用户名是空的",
+			});
+		}
+		if (!settings.smtpPassword.trim()) {
+			problems.push({
+				key: "imapPassword",
+				label: "IMAP 密码",
+				message: "选了「复用 SMTP 账号」但 SMTP 密码 / 授权码是空的",
+			});
+		}
+	} else {
+		if (!settings.imapUsername.trim()) {
+			problems.push({
+				key: "imapUsername",
+				label: "IMAP 用户名",
+				message: "未填写 IMAP 用户名",
+			});
+		}
+		if (!settings.imapPassword.trim()) {
+			problems.push({
+				key: "imapPassword",
+				label: "IMAP 密码",
+				message: "未填写 IMAP 密码 / 授权码",
+			});
+		}
+	}
+	return problems;
 }
 
 /**

@@ -5,10 +5,17 @@ import {
 	contactRoleOptions,
 	contactTagOptions,
 	deleteContactFromContent,
+	draftHasEffectiveEmail,
+	emailMarkOf,
 	emptyContactDraft,
 	replaceContactInContent,
 } from "../../core/contact-editor";
 import { channelDisplayLabel } from "../../core/channel-labels";
+import {
+	EFFECTIVE_EMAIL_STATUS,
+	isInvalidStatus,
+	statusOfTag,
+} from "../../core/email-status";
 import { parseContacts } from "../../core/contact-parser";
 import type {
 	Contact,
@@ -27,6 +34,8 @@ export interface ContactManageHost {
 	roleHistory(): string[];
 	/** 记住这次填写的岗位，供下次下拉选择。 */
 	rememberRole(role: string | null): void;
+	/** 保存的联系人里有邮箱被标了 `#有效沟通`：把客户进度改成 3.有效沟通。 */
+	onEffectiveContact(): Promise<void>;
 }
 
 /** 当前客户笔记的联系人管理：查看、新增、编辑、删除。 */
@@ -135,7 +144,21 @@ export class ContactModal extends Modal {
 			card.createDiv({ cls: "eo-contact-role", text: `职位：${contact.role}` });
 		}
 		for (const email of contact.emails) {
-			card.createDiv({ cls: "eo-contact-line", text: `邮箱：${email}` });
+			const line = card.createDiv({ cls: "eo-contact-line" });
+			line.createSpan({ text: `邮箱：${email}` });
+			const mark = emailMarkOf(contact, email);
+			if (mark) {
+				const status = statusOfTag(mark);
+				const invalid = status ? isInvalidStatus(status) : false;
+				line.createSpan({
+					cls: invalid ? "eo-badge eo-badge-warn" : "eo-badge",
+					text: invalid
+						? status === "失效"
+							? "失效"
+							: `失效·${status}`
+						: EFFECTIVE_EMAIL_STATUS,
+				});
+			}
 		}
 		for (const phone of contact.phones) {
 			card.createDiv({ cls: "eo-contact-line", text: `电话：${phone}` });
@@ -178,6 +201,9 @@ export class ContactModal extends Modal {
 				if (!result.ok) return result.error ?? "保存失败";
 				await this.host.writeCustomerContent(this.record.path, result.content);
 				this.host.rememberRole(draft.role);
+				if (draftHasEffectiveEmail(draft)) {
+					await this.host.onEffectiveContact();
+				}
 				await this.reload();
 				new Notice(contact ? "联系人已更新" : "联系人已新增");
 				return null;

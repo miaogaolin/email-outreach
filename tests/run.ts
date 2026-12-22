@@ -38,6 +38,10 @@ import "./email-draft.test";
 import "./attachments.test";
 import "./signature.test";
 import "./schema-attachments.test";
+import "./email-status.test";
+import "./bounce-rules.test";
+import "./bounce-report.test";
+import "./imap.test";
 import { runAll } from "./harness";
 
 void runAll();

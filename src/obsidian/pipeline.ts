@@ -1,4 +1,4 @@
-import { findContact } from "../core/contact-parser";
+import { findContact, usableEmails } from "../core/contact-parser";
 import {
 	buildAttachmentCatalog,
 	extractKnowledgeFileRefs,
@@ -22,6 +22,7 @@ import {
 } from "../core/channel-greeting";
 import { aiFilePath, isoNow, joinPath, normalizeDir, sanitizeFileName } from "../core/filenames";
 import { guessLanguage, languageLabel } from "../core/language";
+import { summarizeInvalidStatuses } from "../core/email-status";
 import {
 	EMAIL_SYSTEM_PROMPT,
 	GREETING_SYSTEM_PROMPT,
@@ -305,7 +306,7 @@ export class Pipeline {
 		const errors: string[] = [];
 
 		const emailContacts = contacts.filter(
-			(contact) => contact.emails.length > 0,
+			(contact) => usableEmails(contact).length > 0,
 		);
 		const greetingEnabled =
 			this.deps.channelGreetingsEnabled &&
@@ -318,8 +319,14 @@ export class Pipeline {
 				)
 			: [];
 		if (emailContacts.length === 0 && channelGroups.length === 0) {
-			const message =
-				contacts.length === 0
+			const allMarked =
+				contacts.length > 0 &&
+				contacts.some((contact) => contact.emailStatuses.length > 0);
+			const message = allMarked
+				? `联系人的邮箱都已标记失效（${summarizeInvalidStatuses(
+						contacts.flatMap((contact) => contact.emailStatuses),
+					)}），未调用 AI`
+				: contacts.length === 0
 					? "没有解析到联系人区段，未调用 AI"
 					: "联系人都没有可用邮箱，未调用 AI";
 			const status: CustomerDevStatus = {
@@ -354,7 +361,7 @@ export class Pipeline {
 		const validationContext = {
 			contactIds: new Set(contacts.map((contact) => contact.id)),
 			contactEmails: new Map(
-				contacts.map((contact) => [contact.id, contact.emails]),
+				contacts.map((contact) => [contact.id, usableEmails(contact)]),
 			),
 			maxBodyChars: EMAIL_MAX_CHARS,
 			resolveAttachment,
@@ -462,9 +469,10 @@ export class Pipeline {
 				const history = sendHistoryFrom(customer.fm, existingEmails);
 				outcome.emails.forEach((draft, index) => {
 					const contact = findContact(contacts, draft.contactId);
-					if (!contact || contact.emails.length === 0) {
+					const recipients = contact ? usableEmails(contact) : [];
+					if (!contact || recipients.length === 0) {
 						errors.push(
-							`找不到联系人 ${draft.contactId} 的邮箱，已跳过这封邮件`,
+							`找不到联系人 ${draft.contactId} 的可用邮箱，已跳过这封邮件`,
 						);
 						return;
 					}
@@ -477,7 +485,7 @@ export class Pipeline {
 					records.push(
 						createEmailRecord({
 							contactRaw: contact.raw,
-							email: contact.emails[0]!,
+							email: recipients[0]!,
 							language: draft.language,
 							languageLabel: languageLabel(draft.language),
 							summaryZh: draft.emailSummaryZh,

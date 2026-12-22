@@ -22,6 +22,7 @@ function contact(
 		name: `联系人 ${id}`,
 		role: null,
 		emails: [],
+		emailStatuses: [],
 		phones: [],
 		links: [],
 		notes: [],

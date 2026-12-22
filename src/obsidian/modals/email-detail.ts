@@ -21,6 +21,7 @@ import {
 	suggestedTimeUtc,
 } from "../../core/send-time";
 import type { CustomerAIFile, EmailRow } from "../../core/types";
+import type { EmailStatusValue } from "../../core/email-status";
 import { BodyLiveEditor } from "../body-live-editor";
 import { AttachmentPathSuggest } from "../path-suggest";
 import { confirm } from "./confirm";
@@ -46,6 +47,8 @@ export interface EmailDetailHost {
 	sendEmail(row: EmailRow): Promise<{ ok: boolean; reason: string | null; skipped?: boolean }>;
 	/** 当前能否发送（已验收 / 未发送 / 邮箱有效）。 */
 	isEmailSendable(row: EmailRow): boolean;
+	/** 失效状态（未标记返回 null）。 */
+	emailInvalidStatus(row: EmailRow): EmailStatusValue | null;
 	/** 设置里是否启用了邮件签名。 */
 	signatureEnabled(): boolean;
 	/** 最近一次失败原因。 */
@@ -354,6 +357,19 @@ export class EmailDetailModal extends Modal {
 		this.bodyEditor = null;
 	}
 
+	/**
+	 * 失效邮箱提示条（只读）。标记在「管理当前客户联系人」的邮箱行上改，
+	 * 入口统一放到联系人编辑里，这里只把后果说清楚。
+	 */
+	private renderInvalidEmailNotice(container: HTMLElement): void {
+		const status = this.host.emailInvalidStatus(this.row);
+		if (!status) return;
+		const box = container.createDiv({ cls: "eo-invalid-box" });
+		box.createSpan({
+			text: `收件邮箱已标记失效（${status}）：不会自动发送，也不能验收。标记在客户笔记的联系人行上，可在「管理当前客户联系人」里修改。`,
+		});
+	}
+
 	private render(): void {
 		const { contentEl } = this;
 		this.disposeSuggestions();
@@ -396,6 +412,7 @@ export class EmailDetailModal extends Modal {
 		};
 		addMeta("联系人", record.contact);
 		addMeta("邮箱", record.email);
+		this.renderInvalidEmailNotice(contentEl);
 		addMeta("邮件语言", `${record.languageLabel || ""}（${record.language}）`);
 		const beijingTime = formatBeijingTime(
 			record.suggestedTime,

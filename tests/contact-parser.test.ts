@@ -1,6 +1,10 @@
 import {
 	parseContacts,
 	contactsWithEmail,
+	contactsWithUsableEmail,
+	emailStatusOf,
+	invalidStatusOf,
+	usableEmails,
 	extractContactSection,
 	findContactByEmail,
 } from "../src/core/contact-parser";
@@ -365,4 +369,53 @@ test("落单的括号不会进姓名", () => {
 - 官网销售( 备注
 `);
 	assertEqual(second.contacts[0]!.name, "官网销售 备注", "落单括号被丢掉");
+});
+
+test("邮箱状态标签：同行标记进 emailStatuses，状态解析稳定", () => {
+	const result = parseContacts(`## Contact
+- Kim Lucas 采购
+	- kim.lucas@example.com #邮箱状态/不存在
+	- kim.backup@example.com
+- Mike Wang
+	- mike@example.com #邮箱状态/有效沟通
+- Ann Lee
+	- ann@example.com #邮箱状态
+`);
+	const kim = result.contacts[0]!;
+	assertEqual(kim.emails, ["kim.lucas@example.com", "kim.backup@example.com"], "emails 保留全部地址");
+	assertEqual(
+		kim.emailStatuses.map((mark) => `${mark.email}:${mark.status}`),
+		["kim.lucas@example.com:不存在"],
+		"只标同行的那个邮箱",
+	);
+	assertEqual(usableEmails(kim), ["kim.backup@example.com"], "可用邮箱跳过失效的");
+	assertEqual(emailStatusOf(kim, "kim.lucas@example.com"), "不存在", "状态查询");
+	assertEqual(emailStatusOf(kim, "kim.backup@example.com"), null, "未标记返回 null");
+	assertEqual(invalidStatusOf(kim, "kim.lucas@example.com"), "不存在", "失效状态查询");
+	const mike = result.contacts[1]!;
+	assertEqual(mike.emailStatuses[0]?.status, "有效沟通", "有效沟通");
+	assertEqual(usableEmails(mike), ["mike@example.com"], "有效沟通仍可用");
+	assertEqual(invalidStatusOf(mike, "mike@example.com"), null, "有效沟通不算失效");
+	const ann = result.contacts[2]!;
+	assertEqual(ann.emailStatuses[0]?.status, "失效", "裸标签归失效");
+	assertEqual(usableEmails(ann), [], "全部失效");
+	assertEqual(contactsWithUsableEmail(result.contacts).length, 2, "两个联系人还有可用邮箱");
+});
+
+test("邮箱状态标签不进备注和 raw，也不影响姓名/岗位", () => {
+	const result = parseContacts(`## Contact
+- Daniel Mueller(采购) daniel@example.com #邮箱状态/拒收
+`);
+	const contact = result.contacts[0]!;
+	assertEqual(contact.name, "Daniel Mueller", "姓名");
+	assertEqual(contact.role, "采购", "岗位");
+	assert(
+		!contact.raw.includes("#邮箱状态"),
+		`raw 不应带标签：${contact.raw}`,
+	);
+	assert(
+		!contact.notes.join(" ").includes("#邮箱状态"),
+		`notes 不应带标签：${contact.notes.join(" | ")}`,
+	);
+	assertEqual(contact.emailStatuses[0]?.email, "daniel@example.com", "状态挂到邮箱");
 });

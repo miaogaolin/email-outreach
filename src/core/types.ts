@@ -1,3 +1,5 @@
+import type { EmailStatusMark } from "./email-status";
+
 export type EmailStatus = "Generated" | "Accepted" | "Rejected";
 
 export const EMAIL_STATUSES: EmailStatus[] = [
@@ -39,6 +41,8 @@ export interface Contact {
 	/** Role/title if it could be separated from the name. */
 	role: string | null;
 	emails: string[];
+	/** 带 `#邮箱状态/…` 标签的邮箱（同一行标记，逐行判定）。 */
+	emailStatuses: EmailStatusMark[];
 	phones: string[];
 	links: string[];
 	notes: string[];

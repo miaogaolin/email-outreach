@@ -4,6 +4,16 @@ import type {
 	ContactParseResult,
 	ParseWarning,
 } from "./types";
+import {
+	EFFECTIVE_EMAIL_STATUS,
+	findEmailStatusTag,
+	isInvalidStatus,
+	normalizeEmailAddress,
+	statusOfTag,
+	stripEmailMarks,
+	type EmailStatusMark,
+	type EmailStatusValue,
+} from "./email-status";
 
 const HEADING_RE = /^##[ \t]+(contact|contacts|联系人|联系方式)[ \t]*$/i;
 const SECTION_END_RE = /^#{1,2}[ \t]+\S/;
@@ -145,7 +155,7 @@ function extractTokens(text: string, keepPhones = false): TokenBag {
 }
 
 function cleanText(text: string): string {
-	return text
+	return stripEmailMarks(text)
 		.replace(/\*\*/g, "")
 		.replace(/[\u200b-\u200d\ufeff]/g, "")
 		.replace(/\s+/g, " ")
@@ -271,7 +281,10 @@ function parseHeaderLine(text: string): {
 
 /** `raw` 里去掉「岗位未知」的空小括号，避免它出现在 AI 提示词和邮件元数据里。 */
 function cleanRaw(text: string): string {
-	return text.replace(/[（(]\s*[）)]/g, " ").replace(/\s+/g, " ").trim();
+	return stripEmailMarks(text)
+		.replace(/[（(]\s*[）)]/g, " ")
+		.replace(/\s+/g, " ")
+		.trim();
 }
 
 /** 名称行里括号身份后面的备注 + 标签，一起收进联系人备注。 */
@@ -332,6 +345,7 @@ export function parseContacts(markdown: string): ContactParseResult {
 				name: string;
 				role: string | null;
 				emails: string[];
+				emailStatuses: EmailStatusMark[];
 				phones: string[];
 				links: string[];
 				notes: string[];
@@ -340,6 +354,22 @@ export function parseContacts(markdown: string): ContactParseResult {
 				endLine: number;
 		  }
 		| null = null;
+
+	/** 同一行里既有邮箱又有 `#邮箱状态/…` 时，该行邮箱都带上这个状态。 */
+	const marksFromLine = (
+		emails: string[],
+		line: string,
+	): EmailStatusMark[] => {
+		const tag = findEmailStatusTag(line);
+		if (!tag) return [];
+		const status = statusOfTag(tag);
+		if (!status) return [];
+		return emails.map((email) => ({
+			email: normalizeEmailAddress(email),
+			status,
+			tag,
+		}));
+	};
 
 	const flush = (): void => {
 		if (!current) return;
@@ -359,6 +389,7 @@ export function parseContacts(markdown: string): ContactParseResult {
 			name,
 			role: current.role,
 			emails: current.emails,
+			emailStatuses: current.emailStatuses,
 			phones: current.phones,
 			links: current.links,
 			notes: current.notes,
@@ -439,6 +470,7 @@ export function parseContacts(markdown: string): ContactParseResult {
 				name: header.name,
 				role: header.role,
 				emails: header.emails,
+				emailStatuses: marksFromLine(header.emails, trimmed),
 				phones: header.phones,
 				links: header.links,
 				notes: header.notes,
@@ -468,6 +500,7 @@ export function parseContacts(markdown: string): ContactParseResult {
 					name: header.name,
 					role: header.role,
 					emails: header.emails,
+					emailStatuses: marksFromLine(header.emails, body),
 					phones: header.phones,
 					links: header.links,
 					notes: header.notes,
@@ -493,6 +526,7 @@ export function parseContacts(markdown: string): ContactParseResult {
 		const tokens = extractTokens(bodyText);
 		current.endLine = i + 1;
 		current.emails.push(...tokens.emails);
+		current.emailStatuses.push(...marksFromLine(tokens.emails, bodyText));
 		current.phones.push(...tokens.phones);
 		current.links.push(...tokens.links);
 		current.channels.push(...extractContactChannels(bodyText));
@@ -515,6 +549,13 @@ export function parseContacts(markdown: string): ContactParseResult {
 	// Deduplicate per contact while keeping order.
 	for (const contact of contacts) {
 		contact.emails = dedupe(contact.emails);
+		const seenStatus = new Set<string>();
+		contact.emailStatuses = contact.emailStatuses.filter((mark) => {
+			const key = normalizeEmailAddress(mark.email);
+			if (!key || seenStatus.has(key)) return false;
+			seenStatus.add(key);
+			return true;
+		});
 		contact.phones = dedupe(contact.phones);
 		contact.links = dedupe(contact.links);
 		const seenChannels = new Set<string>();
@@ -547,6 +588,53 @@ export function parseContacts(markdown: string): ContactParseResult {
 /** Contacts that can actually receive an email. */
 export function contactsWithEmail(contacts: Contact[]): Contact[] {
 	return contacts.filter((contact) => contact.emails.length > 0);
+}
+
+/** 联系人里状态不是「失效」的邮箱，保持原顺序。 */
+export function usableEmails(contact: Contact): string[] {
+	const blocked = new Set(
+		(contact.emailStatuses ?? [])
+			.filter((mark) => isInvalidStatus(mark.status))
+			.map((mark) => normalizeEmailAddress(mark.email)),
+	);
+	return contact.emails.filter(
+		(address) => !blocked.has(normalizeEmailAddress(address)),
+	);
+}
+
+/** 某个邮箱的状态；没被标记返回 null。 */
+export function emailStatusOf(
+	contact: Contact,
+	email: string | null | undefined,
+): EmailStatusValue | null {
+	const target = normalizeEmailAddress(email);
+	if (!target) return null;
+	const mark = (contact.emailStatuses ?? []).find(
+		(item) => normalizeEmailAddress(item.email) === target,
+	);
+	return mark ? mark.status : null;
+}
+
+/** 某个邮箱被标了失效状态时返回该状态；否则 null。 */
+export function invalidStatusOf(
+	contact: Contact,
+	email: string | null | undefined,
+): EmailStatusValue | null {
+	const status = emailStatusOf(contact, email);
+	return status && isInvalidStatus(status) ? status : null;
+}
+
+/** 还有可用邮箱的联系人。 */
+export function contactsWithUsableEmail(contacts: Contact[]): Contact[] {
+	return contacts.filter((contact) => usableEmails(contact).length > 0);
+}
+
+/** 某个邮箱是否被标了 `#邮箱状态/有效沟通`。 */
+export function isEffectiveEmail(
+	contact: Contact,
+	email: string | null | undefined,
+): boolean {
+	return emailStatusOf(contact, email) === EFFECTIVE_EMAIL_STATUS;
 }
 
 /** Return the raw `## Contact` / `## 联系人` section, or an empty string. */
