@@ -34,19 +34,47 @@ function normalizeCharset(value: string | undefined): string {
 	return label;
 }
 
-/** 字节 + charset → 字符串；不认识的字符集回落 UTF-8，不抛错。 */
+function tryDecode(
+	bytes: Uint8Array,
+	label: string,
+	fatal = false,
+): string | null {
+	try {
+		if (typeof TextDecoder === "undefined") return null;
+		return new TextDecoder(label, { fatal }).decode(bytes);
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * 字节 + charset → 字符串；不抛错。
+ * - 声明了 charset 就按声明的解；不认识的字符集回落 UTF-8。
+ * - 没声明 charset 时先严格解 UTF-8，不合法多半是没声明的 GBK/GB18030。
+ */
 export function decodeBytesWithCharset(
 	bytes: Uint8Array,
 	charset?: string,
 ): string {
-	const label = normalizeCharset(charset);
-	try {
-		if (typeof TextDecoder !== "undefined") {
-			return new TextDecoder(label, { fatal: false }).decode(bytes);
+	const declared = (charset ?? "")
+		.trim()
+		.toLowerCase()
+		.replace(/^["']|["']$/g, "");
+	if (!declared || declared === "utf-8" || declared === "utf8") {
+		const strict = tryDecode(bytes, "utf-8", true);
+		if (strict !== null) return strict;
+		if (!declared) {
+			const gb = tryDecode(bytes, "gb18030");
+			if (gb !== null) return gb;
 		}
-	} catch {
-		// TextDecoder 不支持该 label（或极小运行时没有 ICU）：退回 UTF-8。
+		return utf8Decode(bytes);
 	}
+	const decoded = tryDecode(bytes, normalizeCharset(declared));
+	if (decoded !== null) return decoded;
+	const strictUtf8 = tryDecode(bytes, "utf-8", true);
+	if (strictUtf8 !== null) return strictUtf8;
+	const gb = tryDecode(bytes, "gb18030");
+	if (gb !== null) return gb;
 	return utf8Decode(bytes);
 }
 
@@ -237,7 +265,11 @@ export function decodedHeaderText(raw: string): string {
 	const headers = parseHeaders(headerBlock);
 	const lines: string[] = [];
 	for (const [key, value] of headers) {
-		lines.push(`${key}: ${decodeEncodedWords(value)}`);
+		// 有些中文退信直接把 GBK 字节写进 Subject（不用 RFC2047），也顺手解开。
+		const decodedValue = /[\u0080-\u00ff]/.test(value)
+			? decodeBytesWithCharset(latin1Bytes(value))
+			: value;
+		lines.push(`${key}: ${decodeEncodedWords(decodedValue)}`);
 	}
 	return `${lines.join("\n")}\n`;
 }

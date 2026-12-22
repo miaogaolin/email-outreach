@@ -16,6 +16,7 @@ import {
 	serializeBounceCheckState,
 	touchBounceCheck,
 } from "../src/core/bounce-state";
+import { setEmailStatusInContent } from "../src/core/email-status";
 import { assert, assertEqual, suite, test } from "./harness";
 
 const NETEASE_NDR = [
@@ -316,6 +317,109 @@ test("纯文本退信：quoted-printable 与 HTML 部分也能认", () => {
 	assertEqual(htmlEntries.length, 1, "HTML 部分认出一条");
 	assertEqual(htmlEntries[0]!.address, "holivieri@avecsecurite.com.ar", "html 地址");
 	assertEqual(htmlEntries[0]!.status, "失效", "html 状态");
+});
+
+test("英文 No MX / 无 MX 记录、引用原信 To: 里的地址也能认", () => {
+	const en = [
+		"From: Mail Delivery System <MAILER-DAEMON@mx.example.com>",
+		"Subject: Undelivered Mail Returned to Sender",
+		'Content-Type: text/plain; charset="utf-8"',
+		"",
+		"This is the mail system at host mx.example.com.",
+		"<holivieri@avecsecurite.com.ar>: No MX record for domain avecsecurite.com.ar",
+		"",
+	].join("\r\n");
+	const enEntries = parseBounceReport(en);
+	assertEqual(enEntries.length, 1, "No MX record 认出一条");
+	assertEqual(enEntries[0]!.status, "失效", "No MX record 归失效");
+
+	// 地址只出现在引用的原信 `To:` 行（不是外层信封头）。
+	const quoted = [
+		"From: postmaster@ppemax.com",
+		"To: sales8@ppemax.com",
+		"Subject: 系统退信",
+		'Content-Type: text/plain; charset="utf-8"',
+		"",
+		"您的邮件无法送达，原因如下：",
+		"退信原因：查询不到收件域的MX记录",
+		"-----原始邮件-----",
+		"From: sales8@ppemax.com",
+		"To: holivieri@avecsecurite.com.ar",
+		"",
+	].join("\r\n");
+	const quotedEntries = parseBounceReport(quoted);
+	assertEqual(quotedEntries.length, 1, "引用 To: 也能认出一条");
+	assertEqual(quotedEntries[0]!.address, "holivieri@avecsecurite.com.ar", "不会认成发件人自己");
+	assertEqual(quotedEntries[0]!.status, "失效", "状态");
+});
+
+test("裸 GBK 字节的 Subject / 未声明字符集的 GBK 正文也能认", () => {
+	const gbk = (...bytes: number[]): string =>
+		bytes.map((byte) => String.fromCharCode(byte)).join("");
+	const subject = gbk(0xcf, 0xb5, 0xcd, 0xb3, 0xcd, 0xcb, 0xd0, 0xc5);
+	const raw = [
+		"From: postmaster@ppemax.com",
+		`Subject: ${subject}`,
+		"Content-Type: text/plain",
+		"",
+		`${gbk(0xca, 0xd5, 0xbc, 0xfe, 0xc8, 0xcb, 0xa3, 0xba)}holivieri@avecsecurite.com.ar`,
+		gbk(
+			0xcd, 0xcb, 0xd0, 0xc5, 0xd4, 0xad, 0xd2, 0xf2, 0xa3, 0xba,
+			0xb2, 0xe9, 0xd1, 0xaf, 0xb2, 0xbb, 0xb5, 0xbd,
+			0xca, 0xd5, 0xbc, 0xfe, 0xd3, 0xf2, 0xb5, 0xc4,
+			0x4d, 0x58, 0xbc, 0xc7, 0xc2, 0xbc,
+		),
+		"",
+	].join("\r\n");
+	assertEqual(isBounceMessage(raw), true, "裸 GBK Subject 也认出退信");
+	const entries = parseBounceReport(raw);
+	assertEqual(entries.length, 1, "未声明字符集的 GBK 正文认出一条");
+	assertEqual(entries[0]!.address, "holivieri@avecsecurite.com.ar", "地址");
+	assertEqual(entries[0]!.status, "失效", "状态");
+});
+
+test("端到端：退信解析 → 写回客户笔记的 #邮箱状态 标签", () => {
+	const ndr = [
+		"From: postmaster@ppemax.com",
+		"Subject: =?gbk?B?z7XNs83L0MU=?=",
+		'Content-Type: text/plain; charset="gb2312"',
+		"Content-Transfer-Encoding: base64",
+		"",
+		"ytW8/sjLo7pob2xpdmllcmlAYXZlY3NlY3VyaXRlLmNvbS5hcg0KzcvQxdSt0vKjurLp0a+yu7W9ytW8/tPytcRNWLzHwrwNCg==",
+		"",
+	].join("\r\n");
+	const entries = parseBounceReport(ndr);
+	assertEqual(entries.length, 1, "先解析出地址与状态");
+	const note = [
+		"---",
+		"客商编号: W26071305",
+		"---",
+		"",
+		"## Contact",
+		"",
+		"- Mr. Olivieri (Gerente) holivieri@avecsecurite.com.ar #Contact/Email",
+		"- info@avecsecurite.com.ar #Contact/Email",
+		"",
+		"## 备注",
+		"备注内容",
+		"",
+	].join("\n");
+	const result = setEmailStatusInContent(
+		note,
+		entries[0]!.address,
+		entries[0]!.status,
+	);
+	assertEqual(result.changed, true, "写回有改动");
+	assert(
+		result.content.includes(
+			"- Mr. Olivieri (Gerente) holivieri@avecsecurite.com.ar #邮箱状态/失效 #Contact/Email",
+		),
+		`标签应插在地址后面：${result.content}`,
+	);
+	assert(
+		result.content.includes("- info@avecsecurite.com.ar #Contact/Email"),
+		"其它联系人不被改动",
+	);
 });
 
 test("同一地址只保留第一条判定", () => {

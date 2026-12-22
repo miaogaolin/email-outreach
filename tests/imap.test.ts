@@ -221,6 +221,38 @@ test("增量查询：按 lastUid+1 搜，并滤掉服务器回带的老 UID", as
 	);
 });
 
+test("时间窗重扫取最新一批（避免漏掉最新退信）", async () => {
+	const transport = new ScriptedImapTransport([
+		"* OK IMAP4rev1 ready",
+		"* CAPABILITY IMAP4rev1",
+		"@OK CAPABILITY completed",
+		"@OK LOGIN completed",
+		"* CAPABILITY IMAP4rev1",
+		"@OK CAPABILITY completed",
+		"@OK ID completed",
+		"* 1 EXISTS",
+		"@OK SELECT completed",
+		"* SEARCH 1 2 3 4 5",
+		"@OK SEARCH completed",
+		"* 1 FETCH (UID 4 BODY[] {4}",
+		"~raw4",
+		")",
+		"@OK FETCH completed",
+		"* 2 FETCH (UID 5 BODY[] {4}",
+		"~raw5",
+		")",
+		"@OK FETCH completed",
+		"@OK LOGOUT completed",
+	]);
+	const result = await fetchInboxMessages(transport, CONFIG, {
+		sinceUid: null,
+		sinceDate: new Date("2026-12-01T00:00:00Z"),
+		limit: 2,
+	});
+	assertEqual(result.uids, [4, 5], "取最新的两个 UID，而不是最旧的两个");
+	assertEqual(result.lastUid, 5, "进度记到最新 UID");
+});
+
 test("登录失败给出中文提示", async () => {
 	const transport = new ScriptedImapTransport([
 		"* OK IMAP4rev1 ready",

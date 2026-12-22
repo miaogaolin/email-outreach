@@ -315,7 +315,14 @@ export async function fetchInboxMessages(
 			uids = uids.filter((uid) => uid >= options.sinceUid!);
 		}
 		const limit = Math.max(0, options.limit);
-		uids = uids.slice(0, limit);
+		if (uids.length > limit) {
+			// 增量搜索（UID n:*）从旧到新一批批追；按时间窗重扫（SINCE，首次/手动）
+			// 取**最新**的一批，否则收件箱一多、最新的那封退信永远读不到。
+			uids =
+				options.sinceUid !== null
+					? uids.slice(0, limit)
+					: uids.slice(uids.length - limit);
+		}
 		for (const uid of uids) {
 			const fetched = await session.command(
 				`UID FETCH ${uid} (BODY.PEEK[])`,
