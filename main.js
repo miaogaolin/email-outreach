@@ -4711,50 +4711,118 @@ function statusOfRecord(record) {
         return fromStatus;
     }
     const diagnostic = record.diagnostic;
-    if (!diagnostic)
-        return null;
-    if ((0, bounce_rules_1.isSenderSideRejection)(diagnostic))
-        return null;
-    const verdict = (0, bounce_rules_1.classifyBounceReply)({
-        stage: "rcpt",
-        code: codeOfDiagnostic(diagnostic),
-        reply: diagnostic,
-        recipient: record.address,
-    });
-    if (verdict)
-        return verdict.status;
-    // 明确是 5xx 收件人级失败但原因看不懂：按未分类失效处理（4xx 不算）。
-    if (/^5\./.test(record.status) || codeOfDiagnostic(diagnostic) !== null) {
+    if (diagnostic) {
+        if ((0, bounce_rules_1.isSenderSideRejection)(diagnostic))
+            return null;
+        const verdict = (0, bounce_rules_1.classifyBounceReply)({
+            stage: "rcpt",
+            code: codeOfDiagnostic(diagnostic),
+            reply: diagnostic,
+            recipient: record.address,
+        });
+        if (verdict)
+            return verdict.status;
+    }
+    // 明确是 5xx 收件人级失败但原因看不懂（或干脆没写诊断，例如只有 `Status: 5.4.4`
+    // 的域名/MX 查询失败）：按未分类失效处理（4xx 临时错误不算）。
+    if (/^5\./.test(record.status))
+        return "失效";
+    if (diagnostic) {
         const code = codeOfDiagnostic(diagnostic);
         if (code !== null && code >= 500)
-            return "失效";
-        if (/^5\./.test(record.status))
             return "失效";
     }
     return null;
 }
-/** 没有 delivery-status 部分的兜底：在同一段文本里找「5xx / 5.x.x + 邮箱地址」。 */
+const FALLBACK_ADDRESS_RE = /[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+/** 退信里的发件侧/守护进程地址，不当成失效收件人。 */
+const DAEMON_LOCAL_RE = /^(mailer-daemon|mail-daemon|postmaster|noreply|no-reply|bounce|bounces|mailer)$/i;
+/** 指明「哪个收件人失败」的行（中英文都认）。 */
+const RECIPIENT_LINE_RE = /^\s*(x-failed-recipients|final-recipient|original-recipient|rcpt to|recipient|failed recipient|收件人|收件地址)\s*[:：]?/i;
+/** 外层信封头（From/To 通常是发件人自己），里面的地址不当收件人候选。 */
+const ENVELOPE_HEADER_RE = /^\s*(from|to|cc|bcc|reply-to|return-path|delivered-to|sender|received|date|message-id|发件人)\s*[:：]/i;
+/** 明确是永久失败的文字：5xx 状态码，或域名/MX 解析失败的说法。 */
+const HARD_FAILURE_RE = /\b5\d\d\b|\b5\.\d+\.\d+\b|(查询不到|找不到|无法解析|解析失败|不存在)[^]{0,12}(mx|收件域|域名)|(mx|收件域|域名)[^]{0,12}(查询不到|找不到|无法解析|解析失败|不存在|not found|missing|does not exist)|(host or )?domain( name)? not found|name service error|no such domain|\bnxdomain\b|host not found/i;
+const TEMPORARY_WORD_RE = /temporar(?:y|ily)|临时|稍后重试/i;
+function addressesInLine(line) {
+    var _a;
+    const found = (_a = line.match(FALLBACK_ADDRESS_RE)) !== null && _a !== void 0 ? _a : [];
+    return found
+        .map((item) => item.toLowerCase())
+        .filter((item) => !DAEMON_LOCAL_RE.test(item.slice(0, item.indexOf("@"))));
+}
+/** 这一行里的状态码全是 4xx（临时错误）？ */
+function hasOnlyTemporaryCodes(text) {
+    var _a;
+    const codes = (_a = text.match(/\b[245]\d\d\b/g)) !== null && _a !== void 0 ? _a : [];
+    return codes.length > 0 && codes.every((code) => code.startsWith("4"));
+}
+/** 这一行能不能当作「硬退信原因」；发件侧拒收与临时错误（4xx）都不算。 */
+function hardReasonOf(line) {
+    if (!HARD_FAILURE_RE.test(line))
+        return null;
+    if ((0, bounce_rules_1.isSenderSideRejection)(line))
+        return null;
+    if (TEMPORARY_WORD_RE.test(line) || hasOnlyTemporaryCodes(line))
+        return null;
+    return line.trim();
+}
+/**
+ * 没有 delivery-status 部分的纯文本兜底。
+ * - 地址与 5xx / 失败原因在同一行：直接按这一行判定（原有行为）。
+ * - 地址与失败原因分在不同行（中文「系统退信」常见）：整封退信里配一次，
+ *   优先用「收件人 / X-Failed-Recipients」这类明确行，其次用正文里的邮箱地址。
+ */
 function fallbackFromText(raw) {
-    var _a, _b, _c, _d;
+    var _a, _b;
     const out = [];
     const lines = raw.replace(/\r\n?/g, "\n").split("\n");
+    const labeled = [];
+    const loose = [];
+    const reasons = [];
     for (const line of lines) {
-        if (!/\b5\d\d\b|\b5\.\d+\.\d+\b/.test(line))
+        const isRecipientLine = RECIPIENT_LINE_RE.test(line);
+        const isEnvelopeHeader = !isRecipientLine && ENVELOPE_HEADER_RE.test(line);
+        const addresses = isEnvelopeHeader ? [] : addressesInLine(line);
+        if (isRecipientLine)
+            labeled.push(...addresses);
+        else
+            loose.push(...addresses);
+        const reason = hardReasonOf(line);
+        if (!reason)
             continue;
-        if ((0, bounce_rules_1.isSenderSideRejection)(line))
+        reasons.push(reason);
+        for (const address of addresses) {
+            const verdict = (0, bounce_rules_1.classifyBounceReply)({
+                stage: "rcpt",
+                code: codeOfDiagnostic(line),
+                reply: line,
+                recipient: address,
+            });
+            if (!out.some((item) => item.address === address)) {
+                out.push({ address, status: (_a = verdict === null || verdict === void 0 ? void 0 : verdict.status) !== null && _a !== void 0 ? _a : "失效" });
+            }
+        }
+    }
+    if (out.length > 0)
+        return out;
+    if (reasons.length === 0)
+        return out;
+    const recipients = labeled.length > 0 ? labeled : loose;
+    const reasonText = reasons.join(" ");
+    const code = codeOfDiagnostic(reasonText);
+    const seen = new Set();
+    for (const address of recipients) {
+        if (seen.has(address))
             continue;
-        const match = /[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.exec(line);
-        if (!match)
-            continue;
-        const address = match[0].toLowerCase();
+        seen.add(address);
         const verdict = (0, bounce_rules_1.classifyBounceReply)({
             stage: "rcpt",
-            code: codeOfDiagnostic(line),
-            reply: line,
+            code,
+            reply: reasonText,
             recipient: address,
         });
-        const status = (_a = verdict === null || verdict === void 0 ? void 0 : verdict.status) !== null && _a !== void 0 ? _a : ((_d = dsnStatusToStatus((_c = (_b = /\b5\.\d+\.\d+\b/.exec(line)) === null || _b === void 0 ? void 0 : _b[0]) !== null && _c !== void 0 ? _c : "")) !== null && _d !== void 0 ? _d : "失效");
-        out.push({ address, status });
+        out.push({ address, status: (_b = verdict === null || verdict === void 0 ? void 0 : verdict.status) !== null && _b !== void 0 ? _b : "失效" });
     }
     return out;
 }
@@ -4786,7 +4854,7 @@ function parseBounceReport(raw) {
         if (status)
             push(record.address, status);
     }
-    if (out.length > 0)
+    if (out.length > 0 || records.length > 0)
         return out;
     for (const entry of fallbackFromText(raw)) {
         push(entry.address, entry.status);

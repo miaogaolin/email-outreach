@@ -156,6 +156,107 @@ test("没有 delivery-status 时的纯文本兜底", () => {
 	assertEqual(entries[0]!.status, "不存在", "状态");
 });
 
+test("Status 5.4.4 没写 Diagnostic-Code 也算失效", () => {
+	const ndr = [
+		"From: MAILER-DAEMON@example.com",
+		"Subject: Undelivered Mail",
+		"Content-Type: multipart/report; report-type=delivery-status",
+		"",
+		"Final-Recipient: rfc822; holivieri@avecsecurite.com.ar",
+		"Action: failed",
+		"Status: 5.4.4",
+		"",
+	].join("\r\n");
+	const entries = parseBounceReport(ndr);
+	assertEqual(entries.length, 1, "认出一条");
+	assertEqual(entries[0]!.status, "失效", "5.4.4 归失效");
+
+	const temporary = [
+		"From: MAILER-DAEMON@example.com",
+		"Subject: Delayed Mail",
+		"Content-Type: multipart/report; report-type=delivery-status",
+		"",
+		"Final-Recipient: rfc822; slow@example.com",
+		"Action: failed",
+		"Status: 4.4.3",
+		"",
+	].join("\r\n");
+	assertEqual(parseBounceReport(temporary).length, 0, "4.4.3 临时错误不标记");
+});
+
+test("MX / 域名查询失败（Postfix 与中文退信）", () => {
+	const postfixText = [
+		"From: MAILER-DAEMON@example.com",
+		"Subject: Mail delivery failed",
+		"Content-Type: text/plain",
+		"",
+		"<holivieri@avecsecurite.com.ar>: Host or domain name not found. Name service",
+		"    error for name=avecsecurite.com.ar type=MX: Host not found, try again",
+		"",
+	].join("\r\n");
+	const postfix = parseBounceReport(postfixText);
+	assertEqual(postfix.length, 1, "Postfix 纯文本认出一条");
+	assertEqual(postfix[0]!.address, "holivieri@avecsecurite.com.ar", "地址");
+	assertEqual(postfix[0]!.status, "失效", "MX 查询失败归失效");
+
+	// 中文「系统退信」：地址与原因分在不同行、且没写 5xx 数字。
+	const chineseText = [
+		"From: postmaster@qq.com",
+		"Subject: 系统退信",
+		"Content-Type: text/plain",
+		"",
+		"您好，您发送的邮件被退回：",
+		"发件人：me@myco.com",
+		"收件人：holivieri@avecsecurite.com.ar",
+		"退信原因：查询不到收件域的MX记录",
+		"",
+	].join("\r\n");
+	const chinese = parseBounceReport(chineseText);
+	assertEqual(chinese.length, 1, "中文纯文本认出一条");
+	assertEqual(chinese[0]!.address, "holivieri@avecsecurite.com.ar", "只认收件人，不认发件人");
+	assertEqual(chinese[0]!.status, "失效", "中文 MX 记录失败归失效");
+
+	// 同一封带 550 5.4.4 的 DSN 也能归失效。
+	const dsn = [
+		"From: MAILER-DAEMON@qq.com",
+		"Subject: 系统退信",
+		"Content-Type: multipart/report; report-type=delivery-status",
+		"",
+		"Final-Recipient: rfc822; holivieri@avecsecurite.com.ar",
+		"Action: failed",
+		"Status: 5.4.4",
+		"Diagnostic-Code: smtp; 550 5.4.4 查询不到收件域的MX记录",
+		"",
+	].join("\r\n");
+	const entries = parseBounceReport(dsn);
+	assertEqual(entries.length, 1, "DSN 认出一条");
+	assertEqual(entries[0]!.status, "失效", "DSN MX 失败归失效");
+});
+
+test("纯文本兜底仍然不标记临时错误与发件侧拒收", () => {
+	const temporary = [
+		"From: MAILER-DAEMON@example.com",
+		"Subject: 系统退信",
+		"Content-Type: text/plain",
+		"",
+		"收件人：slow@example.com",
+		"退信原因：451 4.4.3 查询不到收件域的MX记录",
+		"",
+	].join("\r\n");
+	assertEqual(parseBounceReport(temporary).length, 0, "4xx 临时 DNS 失败不标记");
+
+	const spacing = [
+		"From: MAILER-DAEMON@163.com",
+		"Subject: 系统退信",
+		"Content-Type: text/plain",
+		"",
+		"收件人：blocked@example.com",
+		"退信原因：550 5.7.1 Client host blocked by SPF",
+		"",
+	].join("\r\n");
+	assertEqual(parseBounceReport(spacing).length, 0, "发件侧拒收不标记");
+});
+
 test("同一地址只保留第一条判定", () => {
 	const ndr = [
 		"From: MAILER-DAEMON@example.com",
