@@ -101,6 +101,9 @@ export interface Settings {
 	/** 发送时自动附加的 HTML 签名；空字符串 = 不附加。 */
 	emailSignatureHtml: string;
 
+	/** 联系人表单里用过的岗位（历史下拉选项）。 */
+	contactRoleHistory: string[];
+
 	// Session-ish state that must survive restarts
 	selectedCustomers: string[];
 }
@@ -151,6 +154,8 @@ export const DEFAULT_SETTINGS: Settings = {
 	smtpTimeoutMs: 20000,
 	autoSendEnabled: false,
 	emailSignatureHtml: DEFAULT_EMAIL_SIGNATURE,
+
+	contactRoleHistory: [],
 
 	selectedCustomers: [],
 };

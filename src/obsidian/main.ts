@@ -20,7 +20,7 @@ import {
 } from "../core/ai-file";
 import type { AILogEntry } from "../core/ai-log";
 import { normalizeTableColumnWidths } from "../core/column-widths";
-import { findContactByEmail } from "../core/contact-parser";
+import { findContactByEmail, parseContacts } from "../core/contact-parser";
 import {
 	advanceProgressValue,
 	applyContactLogToFrontmatter,
@@ -110,6 +110,8 @@ import type {
 } from "../core/types";
 import { MAX_EMAILS_PER_CUSTOMER } from "../core/types";
 import {
+	parseSingleWikilink,
+	shortLinkTarget,
 	toWikilink,
 } from "../core/wikilinks";
 import { AIClient, CanceledError } from "./ai-client";
@@ -121,6 +123,7 @@ import {
 	refreshBasesViews,
 } from "./bases-view";
 import { CustomerRepo } from "./customer-repo";
+import { migrateAILinks } from "./customer-links";
 import { EmailStore } from "./email-store";
 import { EmailListView } from "./email-list-view";
 import { KnowledgeLoader } from "./knowledge-loader";
@@ -210,10 +213,19 @@ export default class EmailOutreachPlugin
 			void this.openWorkbench();
 		});
 
+		this.addRibbonIcon("users", "Email Outreach：管理当前客户联系人", () => {
+			void this.manageCurrentContacts();
+		});
+
 		this.addCommand({
 			id: "open-workbench",
 			name: "打开客户开发工作台",
 			callback: () => void this.openWorkbench(),
+		});
+		this.addCommand({
+			id: "manage-current-contacts",
+			name: "管理当前客户文件的联系人",
+			callback: () => void this.manageCurrentContacts(),
 		});
 		this.addCommand({
 			id: "open-email-list",
@@ -258,7 +270,10 @@ export default class EmailOutreachPlugin
 
 		// 定时发送：布局就绪后先补发一次（覆盖关机错过的发送时间），之后每 60 秒一轮。
 		this.sendScheduler.start((id) => this.registerInterval(id));
-		this.app.workspace.onLayoutReady(() => this.sendScheduler.trigger());
+		this.app.workspace.onLayoutReady(() => {
+			this.sendScheduler.trigger();
+			void this.migrateCustomerAILinks();
+		});
 		this.registerDomEvent(window, "focus", () => this.sendScheduler.trigger());
 
 		if (this.settings.workbenchMode !== "builtin") {
@@ -302,6 +317,24 @@ export default class EmailOutreachPlugin
 		}
 		// 修复历史空文件留下的「上次已生成」：启动时按当前文件状态清一次。
 		await this.clearStaleGeneratedStatuses();
+	}
+
+	/**
+	 * 启动时把客户属性里带目录的双链（`[[4. AI Output/客户/X - AI开发信息]]`）
+	 * 改成 Obsidian 习惯的短双链。幂等；解析不到或同名歧义的值一律不碰。
+	 */
+	async migrateCustomerAILinks(): Promise<void> {
+		const propertyName = this.settings.linkPropertyName || "AI开发信息";
+		const migrated = await migrateAILinks(
+			this.adapter,
+			this.repo.list(true),
+			propertyName,
+		);
+		if (migrated === 0) return;
+		new Notice(`已把 ${migrated} 个客户的「${propertyName}」双链改为短链`);
+		this.repo.invalidate();
+		this.refreshWorkbenchViews();
+		await this.refreshEmailList();
 	}
 
 	private initializeServices(): void {
@@ -478,6 +511,12 @@ export default class EmailOutreachPlugin
 			merged.excludeProgressPrefixes = [];
 		}
 		if (!Array.isArray(merged.selectedCustomers)) merged.selectedCustomers = [];
+		merged.contactRoleHistory = Array.isArray(merged.contactRoleHistory)
+			? merged.contactRoleHistory
+					.map((role) => String(role ?? "").trim())
+					.filter((role) => role !== "")
+					.slice(0, 50)
+			: [];
 		if (!Array.isArray(merged.availableModels)) merged.availableModels = [];
 		// 手改坏的 data.json 不能让筛选/冷却失效。
 		merged.generationFilter = normalizeGenerationFilter(
@@ -756,18 +795,103 @@ export default class EmailOutreachPlugin
 		await this.refreshEmailList();
 	}
 
-	async openContacts(record: CustomerRecord): Promise<void> {
-		try {
-			const payload = await this.repo.load(
-				record,
-				Math.max(500, this.settings.truncateBodyChars),
-			);
-			new ContactModal(this.app, record, payload.contacts, () => {
-				void this.openFile(record.path);
-			}).open();
-		} catch (error) {
-			new Notice(error instanceof Error ? error.message : String(error));
+	/** 读取客户笔记最新内容（绕过缓存，避免写入后读到旧内容）。 */
+	async readCustomerContent(path: string): Promise<string> {
+		const file = this.adapter.getFile(path);
+		if (!file) throw new Error(`文件不存在：${path}`);
+		return this.app.vault.read(file);
+	}
+
+	/** 写回客户笔记正文；联系人管理只改 `## 联系人` 区段。 */
+	async writeCustomerContent(path: string, content: string): Promise<void> {
+		await this.adapter.write(path, content);
+		this.repo.invalidate();
+		this.refreshWorkbenchViews();
+		await this.refreshEmailList();
+	}
+
+	/** 记下联系人表单里填过的岗位，下次作为下拉选项。 */
+	rememberContactRole(role: string | null): void {
+		const value = (role ?? "").trim();
+		if (!value) return;
+		const history = this.settings.contactRoleHistory ?? [];
+		if (history.some((item) => item.toLowerCase() === value.toLowerCase())) {
+			return;
 		}
+		this.settings.contactRoleHistory = [value, ...history].slice(0, 50);
+		void this.saveSettings();
+	}
+
+	/** 记录对象：优先用工作台缓存，其次现场构造一个。 */
+	private customerRecordFor(path: string): CustomerRecord {
+		const cached = this.repo.find(path);
+		if (cached) return cached;
+		this.repo.invalidate();
+		const refreshed = this.repo.find(path);
+		if (refreshed) return refreshed;
+		const file = this.adapter.getFile(path);
+		return {
+			path,
+			name:
+				file?.basename ??
+				(path.split("/").pop() ?? path).replace(/\.md$/i, ""),
+			fm: this.adapter.getFrontmatter(path) ?? {},
+			tags: [],
+			mtime: file?.stat?.mtime ?? 0,
+		};
+	}
+
+	/**
+	 * ribbon 入口：管理当前打开文件对应客户笔记的联系人。
+	 * 支持客户笔记本身，也支持当前打开的是 AI 开发信息文件（按 customer 双链反查）。
+	 */
+	async manageCurrentContacts(): Promise<void> {
+		const file = this.app.workspace.getActiveFile();
+		if (!file || file.extension !== "md") {
+			new Notice("请先打开一个客户笔记");
+			return;
+		}
+		const fm = this.adapter.getFrontmatter(file.path) ?? {};
+		const isAIFile =
+			file.basename.includes(AI_FILE_SUFFIX) || fm["type"] === "AI开发信息";
+		if (isAIFile) {
+			const link = parseSingleWikilink(fm["customer"]);
+			const resolved = link
+				? this.adapter.resolveLinkPath(link, file.path)
+				: null;
+			if (!resolved) {
+				new Notice("这个 AI 开发信息文件找不到对应的客户笔记");
+				return;
+			}
+			await this.openContacts(this.customerRecordFor(resolved));
+			return;
+		}
+		const customerDir = normalizeDir(this.settings.customerDir);
+		const inCustomerDir =
+			customerDir !== "" && file.path.startsWith(`${customerDir}/`);
+		const content = await this.readCustomerContent(file.path);
+		if (!inCustomerDir && !parseContacts(content).headingFound) {
+			new Notice("请先打开一个客户笔记");
+			return;
+		}
+		await this.openContacts(this.customerRecordFor(file.path));
+	}
+
+	async openContacts(record: CustomerRecord): Promise<void> {
+		new ContactModal(
+			this.app,
+			record,
+			{
+				readCustomerContent: (path) => this.readCustomerContent(path),
+				writeCustomerContent: (path, content) =>
+					this.writeCustomerContent(path, content),
+				roleHistory: () => this.settings.contactRoleHistory.slice(),
+				rememberRole: (role) => this.rememberContactRole(role),
+			},
+			() => {
+				void this.openFile(record.path);
+			},
+		).open();
 	}
 
 	openEmailDetail(key: string): void {
@@ -1298,15 +1422,24 @@ export default class EmailOutreachPlugin
 			return false;
 		}
 		const customer = await this.resolveCustomer(row.filePath, link);
-		const linkPath = row.filePath.replace(/\.md$/i, "");
+		const resolveFromCustomer = (target: string): string | null =>
+			this.adapter.resolveLinkPath(target, customer?.path ?? row.filePath);
+		const linkTarget = shortLinkTarget(row.filePath, resolveFromCustomer);
 		let willWriteLink = false;
 		let existingLink: string | null = null;
 		if (customer && this.settings.writeCustomerLink) {
 			const existing = customer.fm[propertyName];
 			if (existing === undefined || String(existing).trim() === "") {
 				willWriteLink = true;
-			} else if (!String(existing).includes(linkPath)) {
-				existingLink = String(existing);
+			} else {
+				const existingTarget = parseSingleWikilink(existing);
+				const resolved = existingTarget
+					? resolveFromCustomer(existingTarget)
+					: null;
+				const sameFile =
+					resolved === row.filePath ||
+					String(existing).includes(`[[${linkTarget}]]`);
+				if (!sameFile) existingLink = String(existing);
 			}
 		}
 
@@ -1432,7 +1565,7 @@ export default class EmailOutreachPlugin
 				}
 				if (willWriteLink && customer) {
 					container.createEl("p", {
-						text: `会把客户属性「${propertyName}」写为 ${toWikilink(linkPath)}。`,
+						text: `会把客户属性「${propertyName}」写为 ${toWikilink(linkTarget)}。`,
 					});
 				}
 				if (existingLink) {
@@ -1474,7 +1607,7 @@ export default class EmailOutreachPlugin
 		if (willWriteLink && customer) {
 			try {
 				await this.adapter.updateFrontmatter(customer.path, (frontmatter) => {
-					frontmatter[propertyName] = toWikilink(linkPath);
+					frontmatter[propertyName] = toWikilink(linkTarget);
 				});
 				messages.push(`已写入客户属性「${propertyName}」`);
 			} catch (error) {

@@ -1,0 +1,296 @@
+import { channelDisplayLabel } from "./channel-labels";
+import { parseContacts } from "./contact-parser";
+import type { Contact, ContactChannel } from "./types";
+
+const EMAIL_RE = /^[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
+const CHANNEL_TAG_RE = /^#Contact(?:\/[A-Za-z0-9_-]+)?$/i;
+const HEADING_LINE_RE = /^#{1,2}[ \t]+\S/;
+
+/** 渠道下拉框的固定选项（实际选项还会并入客户笔记里已用过的标签）。 */
+export const CONTACT_TAG_OPTIONS = [
+	"#Contact/WA",
+	"#Contact/LinkedIn",
+	"#Contact/Telegram",
+	"#Contact/WeChat",
+	"#Contact/Facebook",
+	"#Contact/Instagram",
+	"#Contact/Line",
+	"#Contact/Email",
+];
+
+/** 电话/链接行：`tag` 为空表示不加渠道标签。 */
+export interface ContactDraftValue {
+	value: string;
+	tag: string;
+}
+
+export interface ContactDraft {
+	name: string;
+	role: string | null;
+	/** 显示在 `姓名(职位)` 后面的那行备注；空字符串表示没有。 */
+	note: string;
+	emails: string[];
+	phones: ContactDraftValue[];
+	links: ContactDraftValue[];
+	/** 归不到电话/链接行的渠道（原样写回，不在表单里展示）。 */
+	extraChannels: ContactChannel[];
+}
+
+export interface ContactTarget {
+	/** 解析时的联系人行号（1-based）与原文，用于挡住「保存时文件已变」。 */
+	line: number;
+	raw: string;
+}
+
+export interface ContactEditResult {
+	ok: boolean;
+	content: string;
+	error?: string;
+}
+
+export function emptyContactDraft(): ContactDraft {
+	return {
+		name: "",
+		role: null,
+		note: "",
+		emails: [],
+		phones: [],
+		links: [],
+		extraChannels: [],
+	};
+}
+
+/**
+ * 下拉选项 = 固定渠道标签 + 笔记里已经出现过的标签。
+ * 按「可读名称」去重（`#Contact/WA` 与 `#Contact/WhatsApp` 都是 WhatsApp，只留第一个），
+ * 返回值仍是标准标签，界面上用 `channelDisplayLabel` 显示名称。
+ */
+export function contactTagOptions(used: readonly string[] = []): string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	const push = (raw: string): void => {
+		const tag = raw.trim();
+		if (!tag) return;
+		const key = channelDisplayLabel(tag).toLowerCase();
+		if (seen.has(key)) return;
+		seen.add(key);
+		out.push(tag);
+	};
+	for (const tag of CONTACT_TAG_OPTIONS) push(tag);
+	for (const tag of used) push(tag);
+	return out;
+}
+
+/** 岗位下拉选项 = 历史选项 + 当前笔记里已存在的岗位。 */
+export function contactRoleOptions(
+	history: readonly string[] = [],
+	current: readonly string[] = [],
+): string[] {
+	const out: string[] = [];
+	for (const raw of [...history, ...current]) {
+		const value = raw.trim();
+		if (!value) continue;
+		if (out.some((item) => item.toLowerCase() === value.toLowerCase())) continue;
+		out.push(value);
+	}
+	return out;
+}
+
+function splitLines(content: string): { lines: string[]; eol: string } {
+	const eol = content.includes("\r\n") ? "\r\n" : "\n";
+	return { lines: content.replace(/\r\n?/g, "\n").split("\n"), eol };
+}
+
+function cleanList(values: readonly string[]): string[] {
+	const seen = new Set<string>();
+	const out: string[] = [];
+	for (const value of values) {
+		const trimmed = value.trim();
+		if (!trimmed) continue;
+		const key = trimmed.toLowerCase();
+		if (seen.has(key)) continue;
+		seen.add(key);
+		out.push(trimmed);
+	}
+	return out;
+}
+
+function cleanValueRows(rows: readonly ContactDraftValue[]): ContactDraftValue[] {
+	const seen = new Set<string>();
+	const out: ContactDraftValue[] = [];
+	for (const row of rows) {
+		const value = row.value.trim();
+		if (!value) continue;
+		const key = value.toLowerCase();
+		if (seen.has(key)) continue;
+		seen.add(key);
+		out.push({ value, tag: row.tag.trim() });
+	}
+	return out;
+}
+
+export function contactDraftFromContact(contact: Contact): ContactDraft {
+	const channels = contact.channels.map((channel) => ({ ...channel }));
+	const takeTag = (value: string): string => {
+		const key = value.trim();
+		if (!key) return "";
+		const index = channels.findIndex(
+			(channel) => channel.content.trim() === key,
+		);
+		if (index < 0) return "";
+		return channels.splice(index, 1)[0]!.tag;
+	};
+	const phones = contact.phones.map((value) => ({ value, tag: takeTag(value) }));
+	const links = contact.links.map((value) => ({ value, tag: takeTag(value) }));
+	return {
+		name: contact.name,
+		role: contact.role,
+		note: contact.notes.join("；"),
+		emails: contact.emails.slice(),
+		phones,
+		links,
+		extraChannels: channels,
+	};
+}
+
+export function validateContactDraft(draft: ContactDraft): string[] {
+	const errors: string[] = [];
+	if (!draft.name.trim()) errors.push("姓名不能为空");
+	for (const email of draft.emails) {
+		const value = email.trim();
+		if (!value) continue;
+		if (!EMAIL_RE.test(value)) errors.push(`邮箱格式不正确：${value}`);
+	}
+	for (const row of [...draft.phones, ...draft.links]) {
+		const tag = row.tag.trim();
+		if (!tag) continue;
+		if (!CHANNEL_TAG_RE.test(tag)) {
+			errors.push(`渠道标签要以 #Contact 开头：${tag}`);
+		}
+	}
+	return errors;
+}
+
+/**
+ * 规范化的一整块联系人行（不含区段标题）。
+ * 备注写在首行：`- 姓名(岗位) 备注`；岗位未知时写成空小括号 `- 姓名() 备注`，
+ * 这样姓名里的空格不会和备注混在一起。
+ */
+export function renderContactBlock(draft: ContactDraft): string[] {
+	const name = draft.name.trim();
+	const role = (draft.role ?? "").trim();
+	const note = draft.note.trim();
+	const head = `- ${name}(${role})${note ? ` ${note}` : ""}`;
+	const lines: string[] = [head];
+	// 标签挂在邮箱行上时（`#Contact/Email`），合并回邮箱行，避免多出一行重复的邮箱。
+	const extra = draft.extraChannels.map((channel) => ({ ...channel }));
+	const takeExtraFor = (value: string): ContactChannel | null => {
+		if (!value) return null;
+		const index = extra.findIndex(
+			(channel) => channel.content.trim().toLowerCase() === value.toLowerCase(),
+		);
+		if (index < 0) return null;
+		return extra.splice(index, 1)[0]!;
+	};
+	for (const email of cleanList(draft.emails)) {
+		const channel = takeExtraFor(email);
+		lines.push(`\t- ${email}${channel ? ` ${channel.tag}` : ""}`);
+	}
+	for (const row of cleanValueRows(draft.phones)) {
+		lines.push(`\t- ${row.value}${row.tag ? ` ${row.tag}` : ""}`);
+	}
+	for (const row of cleanValueRows(draft.links)) {
+		lines.push(`\t- ${row.value}${row.tag ? ` ${row.tag}` : ""}`);
+	}
+	for (const channel of extra) {
+		const tag = channel.tag.trim();
+		const content = channel.content.trim();
+		if (!tag) continue;
+		lines.push(`\t- ${content ? `${content} ${tag}` : tag}`);
+	}
+	return lines;
+}
+
+function targetIndex(content: string, target: ContactTarget): {
+	contacts: ReturnType<typeof parseContacts>;
+	index: number;
+} {
+	const parsed = parseContacts(content);
+	const index = parsed.contacts.findIndex(
+		(contact) =>
+			contact.line === target.line && contact.raw.trim() === target.raw.trim(),
+	);
+	return { contacts: parsed, index };
+}
+
+function staleResult(content: string): ContactEditResult {
+	return {
+		ok: false,
+		content,
+		error: "联系人区段已经被改动，请重新打开联系人管理",
+	};
+}
+
+export function replaceContactInContent(
+	content: string,
+	target: ContactTarget,
+	draft: ContactDraft,
+): ContactEditResult {
+	const errors = validateContactDraft(draft);
+	if (errors.length > 0) return { ok: false, content, error: errors.join("；") };
+	const { contacts, index } = targetIndex(content, target);
+	if (index < 0) return staleResult(content);
+	const contact = contacts.contacts[index]!;
+	const startLine = contact.line;
+	const endLine = contact.endLine ?? contact.line;
+	const { lines, eol } = splitLines(content);
+	const block = renderContactBlock(draft);
+	lines.splice(startLine - 1, endLine - startLine + 1, ...block);
+	return { ok: true, content: lines.join(eol) };
+}
+
+export function deleteContactFromContent(
+	content: string,
+	target: ContactTarget,
+): ContactEditResult {
+	const { contacts, index } = targetIndex(content, target);
+	if (index < 0) return staleResult(content);
+	const contact = contacts.contacts[index]!;
+	const startLine = contact.line;
+	const endLine = contact.endLine ?? contact.line;
+	const { lines, eol } = splitLines(content);
+	lines.splice(startLine - 1, endLine - startLine + 1);
+	const pos = startLine - 1;
+	const before = lines[pos - 1];
+	const after = lines[pos];
+	if (lines[pos] !== undefined && lines[pos]!.trim() === "") {
+		const beforeBlank =
+			before === undefined || before.trim() === "" || HEADING_LINE_RE.test(before);
+		const afterBlank =
+			after === undefined || after.trim() === "" || HEADING_LINE_RE.test(after);
+		if (beforeBlank || afterBlank) lines.splice(pos, 1);
+	}
+	return { ok: true, content: lines.join(eol) };
+}
+
+export function appendContactToContent(
+	content: string,
+	draft: ContactDraft,
+): ContactEditResult {
+	const errors = validateContactDraft(draft);
+	if (errors.length > 0) return { ok: false, content, error: errors.join("；") };
+	const { lines, eol } = splitLines(content);
+	const block = renderContactBlock(draft);
+	const parsed = parseContacts(content);
+	if (parsed.headingFound && parsed.sectionEndLine !== undefined) {
+		const start = (parsed.sectionStartLine ?? parsed.sectionEndLine + 1) - 1;
+		let at = parsed.sectionEndLine;
+		while (at > start && (lines[at - 1] ?? "").trim() === "") at--;
+		lines.splice(at, 0, ...block);
+		return { ok: true, content: lines.join(eol) };
+	}
+	while (lines.length > 0 && lines[lines.length - 1]!.trim() === "") lines.pop();
+	if (lines.length > 0) lines.push("");
+	lines.push("## 联系人", ...block);
+	return { ok: true, content: lines.join(eol) };
+}

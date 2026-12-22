@@ -14,7 +14,7 @@ import {
 import { pruneSelection, selectionSummary } from "../src/core/selection";
 import type { CustomerGeneration } from "../src/core/generation";
 import { guessLanguage, languageLabel } from "../src/core/language";
-import { extractWikiLinks, parseSingleWikilink, pathToLinkTarget } from "../src/core/wikilinks";
+import { extractWikiLinks, parseSingleWikilink, pathToLinkTarget, shortLinkTarget } from "../src/core/wikilinks";
 import { summaryWarnings, looksChinese } from "../src/core/summary";
 import { aiFileName, aiFilePath, fileSettingCandidates, sanitizeFileName } from "../src/core/filenames";
 import { parseFollowUpCount } from "../src/core/follow-up";
@@ -387,6 +387,26 @@ test("extracts links, strips aliases and headings, skips attachments", () => {
 	);
 	assertEqual(parseSingleWikilink('"[[Gallaway Safety & Supply]]"'), "Gallaway Safety & Supply", "单链接");
 	assertEqual(pathToLinkTarget("a/b.md"), "a/b", "去扩展名");
+});
+
+suite("shortLinkTarget");
+test("basename 唯一时用短链，重名时保留路径", () => {
+	const full = "4. AI Output/客户/Plusafe - AI开发信息.md";
+	assertEqual(
+		shortLinkTarget(full, () => "4. AI Output/客户/Plusafe - AI开发信息.md"),
+		"Plusafe - AI开发信息",
+		"唯一命中 → 短链",
+	);
+	assertEqual(
+		shortLinkTarget(full, () => null),
+		"4. AI Output/客户/Plusafe - AI开发信息",
+		"解析不到 → 完整路径",
+	);
+	assertEqual(
+		shortLinkTarget(full, () => "归档/Plusafe - AI开发信息.md"),
+		"4. AI Output/客户/Plusafe - AI开发信息",
+		"同名却指到另一个文件 → 完整路径",
+	);
 });
 
 suite("summary");

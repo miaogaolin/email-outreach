@@ -44,6 +44,7 @@ const mail_sender_1 = require("src/obsidian/mail-sender.ts");
 const send_scheduler_1 = require("src/obsidian/send-scheduler.ts");
 const bases_view_1 = require("src/obsidian/bases-view.ts");
 const customer_repo_1 = require("src/obsidian/customer-repo.ts");
+const customer_links_1 = require("src/obsidian/customer-links.ts");
 const email_store_1 = require("src/obsidian/email-store.ts");
 const email_list_view_1 = require("src/obsidian/email-list-view.ts");
 const knowledge_loader_1 = require("src/obsidian/knowledge-loader.ts");
@@ -91,10 +92,18 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         this.addRibbonIcon("mail", "Email Outreach：客户开发工作台", () => {
             void this.openWorkbench();
         });
+        this.addRibbonIcon("users", "Email Outreach：管理当前客户联系人", () => {
+            void this.manageCurrentContacts();
+        });
         this.addCommand({
             id: "open-workbench",
             name: "打开客户开发工作台",
             callback: () => void this.openWorkbench(),
+        });
+        this.addCommand({
+            id: "manage-current-contacts",
+            name: "管理当前客户文件的联系人",
+            callback: () => void this.manageCurrentContacts(),
         });
         this.addCommand({
             id: "open-email-list",
@@ -136,7 +145,10 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         await this.loadViewsOnce();
         // 定时发送：布局就绪后先补发一次（覆盖关机错过的发送时间），之后每 60 秒一轮。
         this.sendScheduler.start((id) => this.registerInterval(id));
-        this.app.workspace.onLayoutReady(() => this.sendScheduler.trigger());
+        this.app.workspace.onLayoutReady(() => {
+            this.sendScheduler.trigger();
+            void this.migrateCustomerAILinks();
+        });
         this.registerDomEvent(window, "focus", () => this.sendScheduler.trigger());
         if (this.settings.workbenchMode !== "builtin") {
             this.basesAvailable = (0, bases_view_1.registerBasesView)(this);
@@ -177,6 +189,20 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         }
         // 修复历史空文件留下的「上次已生成」：启动时按当前文件状态清一次。
         await this.clearStaleGeneratedStatuses();
+    }
+    /**
+     * 启动时把客户属性里带目录的双链（`[[4. AI Output/客户/X - AI开发信息]]`）
+     * 改成 Obsidian 习惯的短双链。幂等；解析不到或同名歧义的值一律不碰。
+     */
+    async migrateCustomerAILinks() {
+        const propertyName = this.settings.linkPropertyName || "AI开发信息";
+        const migrated = await (0, customer_links_1.migrateAILinks)(this.adapter, this.repo.list(true), propertyName);
+        if (migrated === 0)
+            return;
+        new obsidian_1.Notice(`已把 ${migrated} 个客户的「${propertyName}」双链改为短链`);
+        this.repo.invalidate();
+        this.refreshWorkbenchViews();
+        await this.refreshEmailList();
     }
     initializeServices() {
         this.adapter = new vault_adapter_1.VaultAdapter(this.app);
@@ -334,6 +360,12 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         }
         if (!Array.isArray(merged.selectedCustomers))
             merged.selectedCustomers = [];
+        merged.contactRoleHistory = Array.isArray(merged.contactRoleHistory)
+            ? merged.contactRoleHistory
+                .map((role) => String(role !== null && role !== void 0 ? role : "").trim())
+                .filter((role) => role !== "")
+                .slice(0, 50)
+            : [];
         if (!Array.isArray(merged.availableModels))
             merged.availableModels = [];
         // 手改坏的 data.json 不能让筛选/冷却失效。
@@ -585,16 +617,95 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
     async refreshEmails() {
         await this.refreshEmailList();
     }
+    /** 读取客户笔记最新内容（绕过缓存，避免写入后读到旧内容）。 */
+    async readCustomerContent(path) {
+        const file = this.adapter.getFile(path);
+        if (!file)
+            throw new Error(`文件不存在：${path}`);
+        return this.app.vault.read(file);
+    }
+    /** 写回客户笔记正文；联系人管理只改 `## 联系人` 区段。 */
+    async writeCustomerContent(path, content) {
+        await this.adapter.write(path, content);
+        this.repo.invalidate();
+        this.refreshWorkbenchViews();
+        await this.refreshEmailList();
+    }
+    /** 记下联系人表单里填过的岗位，下次作为下拉选项。 */
+    rememberContactRole(role) {
+        var _a;
+        const value = (role !== null && role !== void 0 ? role : "").trim();
+        if (!value)
+            return;
+        const history = (_a = this.settings.contactRoleHistory) !== null && _a !== void 0 ? _a : [];
+        if (history.some((item) => item.toLowerCase() === value.toLowerCase())) {
+            return;
+        }
+        this.settings.contactRoleHistory = [value, ...history].slice(0, 50);
+        void this.saveSettings();
+    }
+    /** 记录对象：优先用工作台缓存，其次现场构造一个。 */
+    customerRecordFor(path) {
+        var _a, _b, _c, _d, _e;
+        const cached = this.repo.find(path);
+        if (cached)
+            return cached;
+        this.repo.invalidate();
+        const refreshed = this.repo.find(path);
+        if (refreshed)
+            return refreshed;
+        const file = this.adapter.getFile(path);
+        return {
+            path,
+            name: (_a = file === null || file === void 0 ? void 0 : file.basename) !== null && _a !== void 0 ? _a : ((_b = path.split("/").pop()) !== null && _b !== void 0 ? _b : path).replace(/\.md$/i, ""),
+            fm: (_c = this.adapter.getFrontmatter(path)) !== null && _c !== void 0 ? _c : {},
+            tags: [],
+            mtime: (_e = (_d = file === null || file === void 0 ? void 0 : file.stat) === null || _d === void 0 ? void 0 : _d.mtime) !== null && _e !== void 0 ? _e : 0,
+        };
+    }
+    /**
+     * ribbon 入口：管理当前打开文件对应客户笔记的联系人。
+     * 支持客户笔记本身，也支持当前打开的是 AI 开发信息文件（按 customer 双链反查）。
+     */
+    async manageCurrentContacts() {
+        var _a;
+        const file = this.app.workspace.getActiveFile();
+        if (!file || file.extension !== "md") {
+            new obsidian_1.Notice("请先打开一个客户笔记");
+            return;
+        }
+        const fm = (_a = this.adapter.getFrontmatter(file.path)) !== null && _a !== void 0 ? _a : {};
+        const isAIFile = file.basename.includes(filenames_1.AI_FILE_SUFFIX) || fm["type"] === "AI开发信息";
+        if (isAIFile) {
+            const link = (0, wikilinks_1.parseSingleWikilink)(fm["customer"]);
+            const resolved = link
+                ? this.adapter.resolveLinkPath(link, file.path)
+                : null;
+            if (!resolved) {
+                new obsidian_1.Notice("这个 AI 开发信息文件找不到对应的客户笔记");
+                return;
+            }
+            await this.openContacts(this.customerRecordFor(resolved));
+            return;
+        }
+        const customerDir = (0, filenames_1.normalizeDir)(this.settings.customerDir);
+        const inCustomerDir = customerDir !== "" && file.path.startsWith(`${customerDir}/`);
+        const content = await this.readCustomerContent(file.path);
+        if (!inCustomerDir && !(0, contact_parser_1.parseContacts)(content).headingFound) {
+            new obsidian_1.Notice("请先打开一个客户笔记");
+            return;
+        }
+        await this.openContacts(this.customerRecordFor(file.path));
+    }
     async openContacts(record) {
-        try {
-            const payload = await this.repo.load(record, Math.max(500, this.settings.truncateBodyChars));
-            new contacts_1.ContactModal(this.app, record, payload.contacts, () => {
-                void this.openFile(record.path);
-            }).open();
-        }
-        catch (error) {
-            new obsidian_1.Notice(error instanceof Error ? error.message : String(error));
-        }
+        new contacts_1.ContactModal(this.app, record, {
+            readCustomerContent: (path) => this.readCustomerContent(path),
+            writeCustomerContent: (path, content) => this.writeCustomerContent(path, content),
+            roleHistory: () => this.settings.contactRoleHistory.slice(),
+            rememberRole: (role) => this.rememberContactRole(role),
+        }, () => {
+            void this.openFile(record.path);
+        }).open();
     }
     openEmailDetail(key) {
         const row = this.emailStore.findRow(key);
@@ -1020,7 +1131,8 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             return false;
         }
         const customer = await this.resolveCustomer(row.filePath, link);
-        const linkPath = row.filePath.replace(/\.md$/i, "");
+        const resolveFromCustomer = (target) => { var _a; return this.adapter.resolveLinkPath(target, (_a = customer === null || customer === void 0 ? void 0 : customer.path) !== null && _a !== void 0 ? _a : row.filePath); };
+        const linkTarget = (0, wikilinks_1.shortLinkTarget)(row.filePath, resolveFromCustomer);
         let willWriteLink = false;
         let existingLink = null;
         if (customer && this.settings.writeCustomerLink) {
@@ -1028,8 +1140,15 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             if (existing === undefined || String(existing).trim() === "") {
                 willWriteLink = true;
             }
-            else if (!String(existing).includes(linkPath)) {
-                existingLink = String(existing);
+            else {
+                const existingTarget = (0, wikilinks_1.parseSingleWikilink)(existing);
+                const resolved = existingTarget
+                    ? resolveFromCustomer(existingTarget)
+                    : null;
+                const sameFile = resolved === row.filePath ||
+                    String(existing).includes(`[[${linkTarget}]]`);
+                if (!sameFile)
+                    existingLink = String(existing);
             }
         }
         const contact = await this.loadContactForRow(customer, row);
@@ -1137,7 +1256,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
                     }
                     if (willWriteLink && customer) {
                         container.createEl("p", {
-                            text: `会把客户属性「${propertyName}」写为 ${(0, wikilinks_1.toWikilink)(linkPath)}。`,
+                            text: `会把客户属性「${propertyName}」写为 ${(0, wikilinks_1.toWikilink)(linkTarget)}。`,
                         });
                     }
                     if (existingLink) {
@@ -1176,7 +1295,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         if (willWriteLink && customer) {
             try {
                 await this.adapter.updateFrontmatter(customer.path, (frontmatter) => {
-                    frontmatter[propertyName] = (0, wikilinks_1.toWikilink)(linkPath);
+                    frontmatter[propertyName] = (0, wikilinks_1.toWikilink)(linkTarget);
                 });
                 messages.push(`已写入客户属性「${propertyName}」`);
             }
@@ -4685,6 +4804,276 @@ function sumColumnWidths(ids, widths) {
 }
 
 };
+__modules["src/core/contact-editor.ts"] = function(module, exports, require) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.CONTACT_TAG_OPTIONS = void 0;
+exports.emptyContactDraft = emptyContactDraft;
+exports.contactTagOptions = contactTagOptions;
+exports.contactRoleOptions = contactRoleOptions;
+exports.contactDraftFromContact = contactDraftFromContact;
+exports.validateContactDraft = validateContactDraft;
+exports.renderContactBlock = renderContactBlock;
+exports.replaceContactInContent = replaceContactInContent;
+exports.deleteContactFromContent = deleteContactFromContent;
+exports.appendContactToContent = appendContactToContent;
+const channel_labels_1 = require("src/core/channel-labels.ts");
+const contact_parser_1 = require("src/core/contact-parser.ts");
+const EMAIL_RE = /^[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
+const CHANNEL_TAG_RE = /^#Contact(?:\/[A-Za-z0-9_-]+)?$/i;
+const HEADING_LINE_RE = /^#{1,2}[ \t]+\S/;
+/** 渠道下拉框的固定选项（实际选项还会并入客户笔记里已用过的标签）。 */
+exports.CONTACT_TAG_OPTIONS = [
+    "#Contact/WA",
+    "#Contact/LinkedIn",
+    "#Contact/Telegram",
+    "#Contact/WeChat",
+    "#Contact/Facebook",
+    "#Contact/Instagram",
+    "#Contact/Line",
+    "#Contact/Email",
+];
+function emptyContactDraft() {
+    return {
+        name: "",
+        role: null,
+        note: "",
+        emails: [],
+        phones: [],
+        links: [],
+        extraChannels: [],
+    };
+}
+/**
+ * 下拉选项 = 固定渠道标签 + 笔记里已经出现过的标签。
+ * 按「可读名称」去重（`#Contact/WA` 与 `#Contact/WhatsApp` 都是 WhatsApp，只留第一个），
+ * 返回值仍是标准标签，界面上用 `channelDisplayLabel` 显示名称。
+ */
+function contactTagOptions(used = []) {
+    const out = [];
+    const seen = new Set();
+    const push = (raw) => {
+        const tag = raw.trim();
+        if (!tag)
+            return;
+        const key = (0, channel_labels_1.channelDisplayLabel)(tag).toLowerCase();
+        if (seen.has(key))
+            return;
+        seen.add(key);
+        out.push(tag);
+    };
+    for (const tag of exports.CONTACT_TAG_OPTIONS)
+        push(tag);
+    for (const tag of used)
+        push(tag);
+    return out;
+}
+/** 岗位下拉选项 = 历史选项 + 当前笔记里已存在的岗位。 */
+function contactRoleOptions(history = [], current = []) {
+    const out = [];
+    for (const raw of [...history, ...current]) {
+        const value = raw.trim();
+        if (!value)
+            continue;
+        if (out.some((item) => item.toLowerCase() === value.toLowerCase()))
+            continue;
+        out.push(value);
+    }
+    return out;
+}
+function splitLines(content) {
+    const eol = content.includes("\r\n") ? "\r\n" : "\n";
+    return { lines: content.replace(/\r\n?/g, "\n").split("\n"), eol };
+}
+function cleanList(values) {
+    const seen = new Set();
+    const out = [];
+    for (const value of values) {
+        const trimmed = value.trim();
+        if (!trimmed)
+            continue;
+        const key = trimmed.toLowerCase();
+        if (seen.has(key))
+            continue;
+        seen.add(key);
+        out.push(trimmed);
+    }
+    return out;
+}
+function cleanValueRows(rows) {
+    const seen = new Set();
+    const out = [];
+    for (const row of rows) {
+        const value = row.value.trim();
+        if (!value)
+            continue;
+        const key = value.toLowerCase();
+        if (seen.has(key))
+            continue;
+        seen.add(key);
+        out.push({ value, tag: row.tag.trim() });
+    }
+    return out;
+}
+function contactDraftFromContact(contact) {
+    const channels = contact.channels.map((channel) => ({ ...channel }));
+    const takeTag = (value) => {
+        const key = value.trim();
+        if (!key)
+            return "";
+        const index = channels.findIndex((channel) => channel.content.trim() === key);
+        if (index < 0)
+            return "";
+        return channels.splice(index, 1)[0].tag;
+    };
+    const phones = contact.phones.map((value) => ({ value, tag: takeTag(value) }));
+    const links = contact.links.map((value) => ({ value, tag: takeTag(value) }));
+    return {
+        name: contact.name,
+        role: contact.role,
+        note: contact.notes.join("；"),
+        emails: contact.emails.slice(),
+        phones,
+        links,
+        extraChannels: channels,
+    };
+}
+function validateContactDraft(draft) {
+    const errors = [];
+    if (!draft.name.trim())
+        errors.push("姓名不能为空");
+    for (const email of draft.emails) {
+        const value = email.trim();
+        if (!value)
+            continue;
+        if (!EMAIL_RE.test(value))
+            errors.push(`邮箱格式不正确：${value}`);
+    }
+    for (const row of [...draft.phones, ...draft.links]) {
+        const tag = row.tag.trim();
+        if (!tag)
+            continue;
+        if (!CHANNEL_TAG_RE.test(tag)) {
+            errors.push(`渠道标签要以 #Contact 开头：${tag}`);
+        }
+    }
+    return errors;
+}
+/**
+ * 规范化的一整块联系人行（不含区段标题）。
+ * 备注写在首行：`- 姓名(岗位) 备注`；岗位未知时写成空小括号 `- 姓名() 备注`，
+ * 这样姓名里的空格不会和备注混在一起。
+ */
+function renderContactBlock(draft) {
+    var _a;
+    const name = draft.name.trim();
+    const role = ((_a = draft.role) !== null && _a !== void 0 ? _a : "").trim();
+    const note = draft.note.trim();
+    const head = `- ${name}(${role})${note ? ` ${note}` : ""}`;
+    const lines = [head];
+    // 标签挂在邮箱行上时（`#Contact/Email`），合并回邮箱行，避免多出一行重复的邮箱。
+    const extra = draft.extraChannels.map((channel) => ({ ...channel }));
+    const takeExtraFor = (value) => {
+        if (!value)
+            return null;
+        const index = extra.findIndex((channel) => channel.content.trim().toLowerCase() === value.toLowerCase());
+        if (index < 0)
+            return null;
+        return extra.splice(index, 1)[0];
+    };
+    for (const email of cleanList(draft.emails)) {
+        const channel = takeExtraFor(email);
+        lines.push(`\t- ${email}${channel ? ` ${channel.tag}` : ""}`);
+    }
+    for (const row of cleanValueRows(draft.phones)) {
+        lines.push(`\t- ${row.value}${row.tag ? ` ${row.tag}` : ""}`);
+    }
+    for (const row of cleanValueRows(draft.links)) {
+        lines.push(`\t- ${row.value}${row.tag ? ` ${row.tag}` : ""}`);
+    }
+    for (const channel of extra) {
+        const tag = channel.tag.trim();
+        const content = channel.content.trim();
+        if (!tag)
+            continue;
+        lines.push(`\t- ${content ? `${content} ${tag}` : tag}`);
+    }
+    return lines;
+}
+function targetIndex(content, target) {
+    const parsed = (0, contact_parser_1.parseContacts)(content);
+    const index = parsed.contacts.findIndex((contact) => contact.line === target.line && contact.raw.trim() === target.raw.trim());
+    return { contacts: parsed, index };
+}
+function staleResult(content) {
+    return {
+        ok: false,
+        content,
+        error: "联系人区段已经被改动，请重新打开联系人管理",
+    };
+}
+function replaceContactInContent(content, target, draft) {
+    var _a;
+    const errors = validateContactDraft(draft);
+    if (errors.length > 0)
+        return { ok: false, content, error: errors.join("；") };
+    const { contacts, index } = targetIndex(content, target);
+    if (index < 0)
+        return staleResult(content);
+    const contact = contacts.contacts[index];
+    const startLine = contact.line;
+    const endLine = (_a = contact.endLine) !== null && _a !== void 0 ? _a : contact.line;
+    const { lines, eol } = splitLines(content);
+    const block = renderContactBlock(draft);
+    lines.splice(startLine - 1, endLine - startLine + 1, ...block);
+    return { ok: true, content: lines.join(eol) };
+}
+function deleteContactFromContent(content, target) {
+    var _a;
+    const { contacts, index } = targetIndex(content, target);
+    if (index < 0)
+        return staleResult(content);
+    const contact = contacts.contacts[index];
+    const startLine = contact.line;
+    const endLine = (_a = contact.endLine) !== null && _a !== void 0 ? _a : contact.line;
+    const { lines, eol } = splitLines(content);
+    lines.splice(startLine - 1, endLine - startLine + 1);
+    const pos = startLine - 1;
+    const before = lines[pos - 1];
+    const after = lines[pos];
+    if (lines[pos] !== undefined && lines[pos].trim() === "") {
+        const beforeBlank = before === undefined || before.trim() === "" || HEADING_LINE_RE.test(before);
+        const afterBlank = after === undefined || after.trim() === "" || HEADING_LINE_RE.test(after);
+        if (beforeBlank || afterBlank)
+            lines.splice(pos, 1);
+    }
+    return { ok: true, content: lines.join(eol) };
+}
+function appendContactToContent(content, draft) {
+    var _a, _b;
+    const errors = validateContactDraft(draft);
+    if (errors.length > 0)
+        return { ok: false, content, error: errors.join("；") };
+    const { lines, eol } = splitLines(content);
+    const block = renderContactBlock(draft);
+    const parsed = (0, contact_parser_1.parseContacts)(content);
+    if (parsed.headingFound && parsed.sectionEndLine !== undefined) {
+        const start = ((_a = parsed.sectionStartLine) !== null && _a !== void 0 ? _a : parsed.sectionEndLine + 1) - 1;
+        let at = parsed.sectionEndLine;
+        while (at > start && ((_b = lines[at - 1]) !== null && _b !== void 0 ? _b : "").trim() === "")
+            at--;
+        lines.splice(at, 0, ...block);
+        return { ok: true, content: lines.join(eol) };
+    }
+    while (lines.length > 0 && lines[lines.length - 1].trim() === "")
+        lines.pop();
+    if (lines.length > 0)
+        lines.push("");
+    lines.push("## 联系人", ...block);
+    return { ok: true, content: lines.join(eol) };
+}
+
+};
 __modules["src/core/contact-log.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -4817,7 +5206,7 @@ function normalizePhone(raw) {
  * Emails are only ever returned for the line they literally appear on, which is
  * what keeps contact blocks from leaking addresses into each other.
  */
-function extractTokens(text) {
+function extractTokens(text, keepPhones = false) {
     const emails = [];
     const phones = [];
     const links = [];
@@ -4858,15 +5247,20 @@ function extractTokens(text) {
         tags.push(match);
         return " ";
     });
-    rest = rest.replace(PHONE_RE, (match) => {
-        // Skip things that are clearly not phone numbers (dates, long ids).
-        const phone = normalizePhone(match);
-        if (phone) {
-            phones.push(phone);
-            return " ";
-        }
-        return match;
-    });
+    if (keepPhones) {
+        // 备注里的号码原样留着：`(222) 3333` 这类备注被拆成电话会丢信息。
+    }
+    else {
+        rest = rest.replace(PHONE_RE, (match) => {
+            // Skip things that are clearly not phone numbers (dates, long ids).
+            const phone = normalizePhone(match);
+            if (phone) {
+                phones.push(phone);
+                return " ";
+            }
+            return match;
+        });
+    }
     return {
         emails: dedupe(emails),
         phones: dedupe(phones),
@@ -4917,24 +5311,87 @@ function extractContactChannels(text) {
  * The text after the parenthesis is returned as `rest` so callers can keep it
  * as a note. A mid-line parenthesis only counts as a role when its content
  * looks like one, so `Alena (Ingram) Godfrey 采购` keeps its full name.
+ *
+ * 空小括号（`- Ana Lopez() 备注`）是插件写出的「岗位未知」占位符：它把姓名
+ * 和后面的备注切开，即使姓名里有空格也不会混淆。
  */
 function splitNameAndRole(text) {
-    var _a, _b;
+    var _a, _b, _c;
     const cleaned = cleanText(text);
     for (const match of cleaned.matchAll(PAREN_GROUP_RE)) {
         const role = cleanText((_a = match[1]) !== null && _a !== void 0 ? _a : "");
-        if (!role)
-            continue;
         const index = (_b = match.index) !== null && _b !== void 0 ? _b : 0;
         const before = cleanText(cleaned.slice(0, index));
         const after = cleanText(cleaned.slice(index + match[0].length));
+        if (!role) {
+            if (before)
+                return { name: stripTrailingOpenParen(before), role: null, rest: after };
+            continue;
+        }
         const atEnd = after.length === 0;
         const looksLikeRole = CJK_RE.test(role) || ROLE_WORD_RE.test(role);
-        if (!atEnd && !looksLikeRole)
+        // 插件写出的格式是 `姓名(岗位)`：括号紧贴姓名（中间没有空格）或括号里
+        // 只有号码/符号时，也当岗位分隔符，避免 `姓名(222) 备注` 这类写法把括号漏进姓名。
+        const attached = index > 0 && !/\s/.test((_c = cleaned[index - 1]) !== null && _c !== void 0 ? _c : "");
+        const symbolOnly = /^[\d\s+\-.()#]+$/.test(role);
+        if (!atEnd && !looksLikeRole && !attached && !symbolOnly)
             continue;
-        return { name: before, role, rest: after };
+        return { name: stripTrailingOpenParen(before), role, rest: after };
     }
-    return { name: cleaned, role: null, rest: "" };
+    return { name: stripTrailingOpenParen(cleaned), role: null, rest: "" };
+}
+/** 去掉没有配对的括号（脏数据里可能出现），避免落单括号跑进姓名。 */
+function stripTrailingOpenParen(text) {
+    const value = text.trim();
+    if (!/[（(]/.test(value))
+        return value;
+    const drop = new Set();
+    const stack = [];
+    for (let i = 0; i < value.length; i++) {
+        const char = value[i];
+        if (char === "(" || char === "（")
+            stack.push(i);
+        else if (char === ")" || char === "）")
+            stack.pop();
+    }
+    for (const index of stack)
+        drop.add(index);
+    if (drop.size === 0)
+        return value;
+    let out = "";
+    for (let i = 0; i < value.length; i++) {
+        if (drop.has(i))
+            continue;
+        out += value[i];
+    }
+    return out.replace(/\s{2,}/g, " ").trim();
+}
+/**
+ * 解析联系人首行（`姓名(岗位) 备注`）。
+ * 先在原文上切姓名/岗位/备注，再对姓名和备注分别提取邮箱/电话/链接，
+ * 这样备注里的号码或括号不会把括号和姓名切断。
+ */
+function parseHeaderLine(text) {
+    const split = splitNameAndRole(text);
+    const nameTokens = extractTokens(split.name);
+    // 备注里只摘邮箱/链接/#标签，号码和括号原样保留（`(222) 3333` 不会被拆成电话）。
+    const restTokens = extractTokens(split.rest, true);
+    return {
+        name: cleanText(nameTokens.rest),
+        role: split.role,
+        emails: dedupe([...nameTokens.emails, ...restTokens.emails]),
+        phones: nameTokens.phones,
+        links: dedupe([...nameTokens.links, ...restTokens.links]),
+        notes: contactNotes(cleanText(restTokens.rest), [
+            ...nameTokens.tags,
+            ...restTokens.tags,
+        ]),
+        channels: extractContactChannels(text),
+    };
+}
+/** `raw` 里去掉「岗位未知」的空小括号，避免它出现在 AI 提示词和邮件元数据里。 */
+function cleanRaw(text) {
+    return text.replace(/[（(]\s*[）)]/g, " ").replace(/\s+/g, " ").trim();
 }
 /** 名称行里括号身份后面的备注 + 标签，一起收进联系人备注。 */
 function contactNotes(rest, tags) {
@@ -5012,6 +5469,7 @@ function parseContacts(markdown) {
             notes: current.notes,
             channels: current.channels,
             line: current.line,
+            endLine: current.endLine,
         });
         current = null;
         plainMode = false;
@@ -5070,8 +5528,10 @@ function parseContacts(markdown) {
         // details in top-level bullets below it (no nested indentation).
         if (!list && indent === 0) {
             if (!looksLikeNameLine(trimmed)) {
-                if (current)
+                if (current) {
                     current.notes.push(trimmed);
+                    current.endLine = i + 1;
+                }
                 else {
                     warnings.push({
                         line: i + 1,
@@ -5082,18 +5542,18 @@ function parseContacts(markdown) {
                 continue;
             }
             flush();
-            const tokens = extractTokens(trimmed);
-            const split = splitNameAndRole(tokens.rest);
+            const header = parseHeaderLine(trimmed);
             current = {
-                raw: trimmed,
-                name: split.name,
-                role: split.role,
-                emails: tokens.emails,
-                phones: tokens.phones,
-                links: tokens.links,
-                notes: contactNotes(split.rest, tokens.tags),
-                channels: extractContactChannels(trimmed),
+                raw: cleanRaw(trimmed),
+                name: header.name,
+                role: header.role,
+                emails: header.emails,
+                phones: header.phones,
+                links: header.links,
+                notes: header.notes,
+                channels: header.channels,
                 line: i + 1,
+                endLine: i + 1,
             };
             plainMode = true;
             continue;
@@ -5109,17 +5569,18 @@ function parseContacts(markdown) {
                     nextNonEmptyIndent(i + 1) > 0);
             if (looksLikeNewBulletContact) {
                 flush();
-                const split = splitNameAndRole(preview.rest);
+                const header = parseHeaderLine(body);
                 current = {
-                    raw: trimmed.replace(/^[-*+]\s+/, ""),
-                    name: split.name,
-                    role: split.role,
-                    emails: preview.emails,
-                    phones: preview.phones,
-                    links: preview.links,
-                    notes: contactNotes(split.rest, preview.tags),
-                    channels: extractContactChannels(body),
+                    raw: cleanRaw(trimmed.replace(/^[-*+]\s+/, "")),
+                    name: header.name,
+                    role: header.role,
+                    emails: header.emails,
+                    phones: header.phones,
+                    links: header.links,
+                    notes: header.notes,
+                    channels: header.channels,
                     line: i + 1,
+                    endLine: i + 1,
                 };
                 plainMode = false;
                 continue;
@@ -5135,6 +5596,7 @@ function parseContacts(markdown) {
         }
         const bodyText = list ? ((_e = list[2]) !== null && _e !== void 0 ? _e : "") : trimmed;
         const tokens = extractTokens(bodyText);
+        current.endLine = i + 1;
         current.emails.push(...tokens.emails);
         current.phones.push(...tokens.phones);
         current.links.push(...tokens.links);
@@ -5173,7 +5635,14 @@ function parseContacts(markdown) {
             text: "## Contact",
         });
     }
-    return { headingFound: true, headingLine, contacts, warnings };
+    return {
+        headingFound: true,
+        headingLine,
+        contacts,
+        warnings,
+        sectionStartLine: start + 1,
+        sectionEndLine: end,
+    };
 }
 /** Contacts that can actually receive an email. */
 function contactsWithEmail(contacts) {
@@ -10512,6 +10981,7 @@ exports.extractWikiLinks = extractWikiLinks;
 exports.pathToLinkTarget = pathToLinkTarget;
 exports.parseSingleWikilink = parseSingleWikilink;
 exports.toWikilink = toWikilink;
+exports.shortLinkTarget = shortLinkTarget;
 const WIKI_LINK_RE = /(!?)\[\[([^\]\n]+)\]\]/g;
 const ATTACHMENT_EXTENSIONS = new Set([
     "png",
@@ -10595,6 +11065,22 @@ function parseSingleWikilink(value) {
 }
 function toWikilink(target) {
     return `[[${target}]]`;
+}
+/**
+ * 生成「Obsidian 风格」的双链目标：basename 能被 resolve 解析回同一个文件时
+ * 只写文件名（`客户名 - AI开发信息`），否则退回完整路径（同名文件不会指错）。
+ */
+function shortLinkTarget(fullPath, resolve) {
+    var _a;
+    const target = pathToLinkTarget(fullPath.trim().replace(/\\/g, "/"));
+    const base = (_a = target.split("/").pop()) !== null && _a !== void 0 ? _a : "";
+    if (!base)
+        return target;
+    const resolved = resolve(base);
+    if (!resolved)
+        return target;
+    const resolvedTarget = pathToLinkTarget(resolved.trim().replace(/\\/g, "/"));
+    return resolvedTarget === target ? base : target;
 }
 
 };
@@ -12293,6 +12779,50 @@ function fillContactCounts(repo, rows, table, isCurrent) {
         }
     };
     void Promise.all(Array.from({ length: Math.min(CONCURRENCY, pending.length) }, worker));
+}
+
+};
+__modules["src/obsidian/customer-links.ts"] = function(module, exports, require) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.migrateAILinks = migrateAILinks;
+const filenames_1 = require("src/core/filenames.ts");
+const wikilinks_1 = require("src/core/wikilinks.ts");
+/**
+ * 把客户属性里带目录的 AI 开发信息双链改成短双链（`[[X - AI开发信息]]`）。
+ * 幂等：已经是短链、解析不到文件、或同名冲突（短链解析不回同一个文件）时都不改。
+ * 返回实际改写的客户数量。
+ */
+async function migrateAILinks(adapter, records, propertyName) {
+    var _a;
+    let migrated = 0;
+    for (const record of records) {
+        const raw = record.fm[propertyName];
+        if (typeof raw !== "string")
+            continue;
+        const target = (0, wikilinks_1.parseSingleWikilink)(raw);
+        if (!target || !target.includes("/"))
+            continue;
+        const resolved = adapter.resolveLinkPath(target, record.path);
+        if (!resolved || !resolved.toLowerCase().endsWith(".md"))
+            continue;
+        const base = ((_a = resolved.split("/").pop()) !== null && _a !== void 0 ? _a : "").replace(/\.md$/i, "");
+        if (!base.endsWith(filenames_1.AI_FILE_SUFFIX))
+            continue;
+        const short = (0, wikilinks_1.shortLinkTarget)(resolved, (candidate) => adapter.resolveLinkPath(candidate, record.path));
+        if (short.includes("/") || short === target)
+            continue;
+        try {
+            await adapter.updateFrontmatter(record.path, (frontmatter) => {
+                frontmatter[propertyName] = (0, wikilinks_1.toWikilink)(short);
+            });
+            migrated++;
+        }
+        catch (error) {
+            console.warn("[email-outreach] 迁移客户属性双链失败", record.path, error);
+        }
+    }
+    return migrated;
 }
 
 };
@@ -14255,59 +14785,250 @@ class ProgressModal extends obsidian_1.Modal {
 exports.ProgressModal = ProgressModal;
 
 };
+__modules["src/obsidian/modals/contact-form.ts"] = function(module, exports, require) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.ContactFormModal = void 0;
+const obsidian_1 = require("obsidian");
+const channel_labels_1 = require("src/core/channel-labels.ts");
+const contact_editor_1 = require("src/core/contact-editor.ts");
+let datalistSeq = 0;
+function parseLines(value) {
+    return value
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line !== "");
+}
+/** 联系人新增 / 编辑表单。 */
+class ContactFormModal extends obsidian_1.Modal {
+    constructor(app, options) {
+        super(app);
+        this.options = options;
+        this.placeholders = {
+            phones: "+56 9 1234 5678",
+            links: "https://linkedin.com/in/…",
+        };
+        this.draft = {
+            name: options.draft.name,
+            role: options.draft.role,
+            note: options.draft.note,
+            emails: options.draft.emails.slice(),
+            phones: options.draft.phones.map((row) => ({ ...row })),
+            links: options.draft.links.map((row) => ({ ...row })),
+            extraChannels: options.draft.extraChannels.map((row) => ({ ...row })),
+        };
+    }
+    onOpen() {
+        const { contentEl } = this;
+        contentEl.addClass("eo-modal", "eo-contact-form");
+        contentEl.createEl("h2", { text: this.options.title });
+        const nameInput = this.textField(contentEl, "姓名", this.draft.name, "必填，例如 Don Swope");
+        const roleInput = this.roleField(contentEl);
+        const noteInput = this.textField(contentEl, "备注", this.draft.note, "显示在 姓名(职位) 后面，可空");
+        const emailArea = this.areaField(contentEl, "邮箱", this.draft.emails.join("\n"), "每行一个邮箱");
+        this.phoneRowsEl = this.valueSection(contentEl, "电话", "phones", "+56 9 1234 5678");
+        this.linkRowsEl = this.valueSection(contentEl, "链接", "links", "https://linkedin.com/in/…");
+        this.errorEl = contentEl.createDiv({ cls: "eo-warning-box eo-hidden" });
+        const buttons = contentEl.createDiv({ cls: "eo-modal-buttons" });
+        buttons
+            .createEl("button", { text: "取消" })
+            .addEventListener("click", () => this.close());
+        const save = buttons.createEl("button", { cls: "mod-cta", text: "保存" });
+        save.addEventListener("click", () => {
+            void this.submit({
+                name: nameInput.value,
+                role: roleInput.value.trim() || null,
+                note: noteInput.value.trim(),
+                emails: parseLines(emailArea.value),
+                phones: this.collectRows("phones"),
+                links: this.collectRows("links"),
+                extraChannels: this.draft.extraChannels,
+            });
+        });
+        nameInput.focus();
+    }
+    textField(container, label, value, placeholder) {
+        const wrap = container.createDiv({ cls: "eo-form-field" });
+        wrap.createEl("label", { text: label });
+        const input = wrap.createEl("input", { cls: "eo-form-input", type: "text" });
+        input.value = value;
+        input.placeholder = placeholder;
+        return input;
+    }
+    areaField(container, label, value, placeholder) {
+        const wrap = container.createDiv({ cls: "eo-form-field" });
+        wrap.createEl("label", { text: label });
+        const area = wrap.createEl("textarea", { cls: "eo-form-input" });
+        area.value = value;
+        area.placeholder = placeholder;
+        area.rows = 2;
+        return area;
+    }
+    /** 岗位：可从历史选项里选，也可以直接输入新的。 */
+    roleField(container) {
+        var _a;
+        const input = this.textField(container, "岗位", (_a = this.draft.role) !== null && _a !== void 0 ? _a : "", "可空（留空会写成空小括号），可下拉选或直接输入新的");
+        const listId = `eo-role-options-${++datalistSeq}`;
+        input.setAttribute("list", listId);
+        const datalist = container.createEl("datalist");
+        datalist.id = listId;
+        for (const role of this.options.roleOptions) {
+            datalist.createEl("option", { attr: { value: role } });
+        }
+        return input;
+    }
+    /** 电话 / 链接：每行一个输入框 + 渠道标签下拉框（可不选）。 */
+    valueSection(container, label, kind, placeholder) {
+        const wrap = container.createDiv({ cls: "eo-form-field" });
+        wrap.createEl("label", { text: label });
+        const rows = wrap.createDiv({ cls: "eo-contact-rows" });
+        this.placeholders[kind] = placeholder;
+        const add = wrap.createEl("button", {
+            cls: "eo-contact-add",
+            type: "button",
+            text: `+ 添加${label}`,
+        });
+        add.addEventListener("click", () => {
+            this.draft[kind].push({ value: "", tag: "" });
+            this.renderRows(kind, rows);
+        });
+        this.renderRows(kind, rows);
+        return rows;
+    }
+    renderRows(kind, rowsEl) {
+        const container = rowsEl !== null && rowsEl !== void 0 ? rowsEl : (kind === "phones" ? this.phoneRowsEl : this.linkRowsEl);
+        if (!container)
+            return;
+        container.empty();
+        this.draft[kind].forEach((row, index) => {
+            const line = container.createDiv({ cls: "eo-contact-row" });
+            const input = line.createEl("input", { cls: "eo-form-input", type: "text" });
+            input.value = row.value;
+            input.placeholder = this.placeholders[kind];
+            input.addEventListener("input", () => {
+                this.draft[kind][index].value = input.value;
+            });
+            const select = line.createEl("select", { cls: "eo-tag-select" });
+            select.createEl("option", { text: "无", attr: { value: "" } });
+            for (const tag of this.options.tagOptions) {
+                select.createEl("option", {
+                    text: (0, channel_labels_1.channelDisplayLabel)(tag),
+                    attr: { value: tag },
+                });
+            }
+            if (row.tag && !this.options.tagOptions.includes(row.tag)) {
+                select.createEl("option", {
+                    text: (0, channel_labels_1.channelDisplayLabel)(row.tag),
+                    attr: { value: row.tag },
+                });
+            }
+            select.value = row.tag;
+            select.addEventListener("change", () => {
+                this.draft[kind][index].tag = select.value;
+            });
+            const remove = line.createEl("button", {
+                cls: "eo-contact-remove",
+                type: "button",
+                text: "×",
+            });
+            remove.addEventListener("click", () => {
+                this.draft[kind].splice(index, 1);
+                this.renderRows(kind);
+            });
+        });
+    }
+    collectRows(kind) {
+        return this.draft[kind]
+            .map((row) => ({ value: row.value.trim(), tag: row.tag.trim() }))
+            .filter((row) => row.value !== "");
+    }
+    async submit(draft) {
+        const errors = (0, contact_editor_1.validateContactDraft)(draft);
+        if (errors.length > 0) {
+            this.showErrors(errors);
+            return;
+        }
+        const error = await this.options.onSubmit(draft);
+        if (error) {
+            this.showErrors([error]);
+            return;
+        }
+        this.close();
+    }
+    showErrors(errors) {
+        this.errorEl.empty();
+        this.errorEl.removeClass("eo-hidden");
+        for (const message of errors)
+            this.errorEl.createDiv({ text: message });
+    }
+    onClose() {
+        this.contentEl.empty();
+    }
+}
+exports.ContactFormModal = ContactFormModal;
+
+};
 __modules["src/obsidian/modals/contacts.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.ContactModal = void 0;
 const obsidian_1 = require("obsidian");
+const contact_editor_1 = require("src/core/contact-editor.ts");
+const channel_labels_1 = require("src/core/channel-labels.ts");
+const contact_parser_1 = require("src/core/contact-parser.ts");
+const confirm_1 = require("src/obsidian/modals/confirm.ts");
+const contact_form_1 = require("src/obsidian/modals/contact-form.ts");
+/** 当前客户笔记的联系人管理：查看、新增、编辑、删除。 */
 class ContactModal extends obsidian_1.Modal {
-    constructor(app, record, parsed, onOpenNote) {
+    constructor(app, record, host, onOpenNote) {
         super(app);
         this.record = record;
-        this.parsed = parsed;
+        this.host = host;
         this.onOpenNote = onOpenNote;
+        this.content = "";
+        this.parsed = {
+            headingFound: false,
+            headingLine: null,
+            contacts: [],
+            warnings: [],
+        };
     }
     onOpen() {
         const { contentEl } = this;
         contentEl.addClass("eo-modal", "eo-contact-modal");
         contentEl.createEl("h2", { text: `${this.record.name} · 联系人` });
-        contentEl.createEl("p", {
+        this.bodyEl = contentEl.createDiv({ cls: "eo-contact-body" });
+        void this.reload();
+    }
+    async reload() {
+        try {
+            this.content = await this.host.readCustomerContent(this.record.path);
+        }
+        catch (error) {
+            new obsidian_1.Notice(`读取客户笔记失败：${error instanceof Error ? error.message : String(error)}`);
+            return;
+        }
+        this.parsed = (0, contact_parser_1.parseContacts)(this.content);
+        this.render();
+    }
+    render() {
+        this.bodyEl.empty();
+        const withEmail = this.parsed.contacts.filter((contact) => contact.emails.length > 0).length;
+        this.bodyEl.createEl("p", {
             cls: "eo-muted",
-            text: `解析自 ${this.parsed.headingFound ? `第 ${this.parsed.headingLine} 行的联系人区段` : "（没有找到联系人区段）"}，共 ${this.parsed.contacts.length} 个条目，其中 ${this.parsed.contacts.filter((contact) => contact.emails.length > 0).length} 个有邮箱。`,
+            text: this.parsed.headingFound
+                ? `解析自第 ${this.parsed.headingLine} 行的联系人区段，共 ${this.parsed.contacts.length} 个条目，其中 ${withEmail} 个有邮箱。`
+                : "没有找到联系人区段，点「新增联系人」会自动创建 ## 联系人 区段。",
         });
-        const list = contentEl.createDiv({ cls: "eo-contact-list" });
+        const list = this.bodyEl.createDiv({ cls: "eo-contact-list" });
         if (this.parsed.contacts.length === 0) {
-            list.createDiv({
-                cls: "eo-empty",
-                text: "没有解析出联系人。客户文件里需要有 ## Contact 或 ## 联系人 区段。",
-            });
+            list.createDiv({ cls: "eo-empty", text: "还没有联系人。" });
         }
         for (const contact of this.parsed.contacts) {
-            const card = list.createDiv({ cls: "eo-contact-card" });
-            const head = card.createDiv({ cls: "eo-contact-head" });
-            head.createSpan({ cls: "eo-contact-id", text: contact.id });
-            head.createSpan({ cls: "eo-contact-name", text: contact.raw });
-            if (contact.emails.length === 0) {
-                head.createSpan({ cls: "eo-badge eo-badge-warn", text: "无邮箱" });
-            }
-            if (contact.role) {
-                card.createDiv({ cls: "eo-contact-role", text: `职位：${contact.role}` });
-            }
-            for (const email of contact.emails) {
-                card.createDiv({ cls: "eo-contact-line", text: `邮箱：${email}` });
-            }
-            for (const phone of contact.phones) {
-                card.createDiv({ cls: "eo-contact-line", text: `电话：${phone}` });
-            }
-            for (const link of contact.links) {
-                card.createDiv({ cls: "eo-contact-line", text: `链接：${link}` });
-            }
-            for (const note of contact.notes) {
-                card.createDiv({ cls: "eo-contact-line eo-muted", text: `备注：${note}` });
-            }
+            this.renderCard(list, contact);
         }
         if (this.parsed.warnings.length > 0) {
-            const warnings = contentEl.createDiv({ cls: "eo-warning-box" });
+            const warnings = this.bodyEl.createDiv({ cls: "eo-warning-box" });
             warnings.createEl("h4", { text: "解析提示" });
             for (const warning of this.parsed.warnings) {
                 warnings.createDiv({
@@ -14315,7 +15036,10 @@ class ContactModal extends obsidian_1.Modal {
                 });
             }
         }
-        const buttons = contentEl.createDiv({ cls: "eo-modal-buttons" });
+        const buttons = this.bodyEl.createDiv({ cls: "eo-modal-buttons" });
+        buttons
+            .createEl("button", { text: "+ 新增联系人" })
+            .addEventListener("click", () => this.openForm(null));
         buttons
             .createEl("button", { text: "打开客户文件" })
             .addEventListener("click", () => {
@@ -14325,6 +15049,99 @@ class ContactModal extends obsidian_1.Modal {
         buttons
             .createEl("button", { cls: "mod-cta", text: "关闭" })
             .addEventListener("click", () => this.close());
+    }
+    renderCard(container, contact) {
+        const card = container.createDiv({ cls: "eo-contact-card" });
+        const head = card.createDiv({ cls: "eo-contact-head" });
+        head.createSpan({ cls: "eo-contact-id", text: contact.id });
+        head.createSpan({ cls: "eo-contact-name", text: contact.raw });
+        if (contact.emails.length === 0) {
+            head.createSpan({ cls: "eo-badge eo-badge-warn", text: "无邮箱" });
+        }
+        const actions = head.createSpan({ cls: "eo-contact-actions" });
+        actions
+            .createEl("button", { text: "编辑" })
+            .addEventListener("click", () => this.openForm(contact));
+        actions
+            .createEl("button", { cls: "mod-warning", text: "删除" })
+            .addEventListener("click", () => void this.remove(contact));
+        if (contact.role) {
+            card.createDiv({ cls: "eo-contact-role", text: `职位：${contact.role}` });
+        }
+        for (const email of contact.emails) {
+            card.createDiv({ cls: "eo-contact-line", text: `邮箱：${email}` });
+        }
+        for (const phone of contact.phones) {
+            card.createDiv({ cls: "eo-contact-line", text: `电话：${phone}` });
+        }
+        for (const link of contact.links) {
+            card.createDiv({ cls: "eo-contact-line", text: `链接：${link}` });
+        }
+        for (const channel of contact.channels) {
+            card.createDiv({
+                cls: "eo-contact-line",
+                text: `渠道：${(0, channel_labels_1.channelDisplayLabel)(channel.tag)}${channel.content ? ` ${channel.content}` : ""}`,
+            });
+        }
+        for (const note of contact.notes) {
+            card.createDiv({ cls: "eo-contact-line eo-muted", text: `备注：${note}` });
+        }
+    }
+    openForm(contact) {
+        const currentRoles = this.parsed.contacts
+            .map((item) => { var _a; return (_a = item.role) !== null && _a !== void 0 ? _a : ""; })
+            .filter((role) => role !== "");
+        const usedTags = this.parsed.contacts.flatMap((item) => item.channels.map((channel) => channel.tag));
+        new contact_form_1.ContactFormModal(this.app, {
+            title: contact ? `编辑联系人 · ${contact.name}` : `新增联系人 · ${this.record.name}`,
+            draft: contact ? (0, contact_editor_1.contactDraftFromContact)(contact) : (0, contact_editor_1.emptyContactDraft)(),
+            roleOptions: (0, contact_editor_1.contactRoleOptions)(this.host.roleHistory(), currentRoles),
+            tagOptions: (0, contact_editor_1.contactTagOptions)(usedTags),
+            onSubmit: async (draft) => {
+                var _a;
+                const latest = await this.host.readCustomerContent(this.record.path);
+                const result = contact
+                    ? (0, contact_editor_1.replaceContactInContent)(latest, { line: contact.line, raw: contact.raw }, draft)
+                    : (0, contact_editor_1.appendContactToContent)(latest, draft);
+                if (!result.ok)
+                    return (_a = result.error) !== null && _a !== void 0 ? _a : "保存失败";
+                await this.host.writeCustomerContent(this.record.path, result.content);
+                this.host.rememberRole(draft.role);
+                await this.reload();
+                new obsidian_1.Notice(contact ? "联系人已更新" : "联系人已新增");
+                return null;
+            },
+        }).open();
+    }
+    async remove(contact) {
+        var _a;
+        const ok = await (0, confirm_1.confirm)(this.app, {
+            title: "删除联系人",
+            confirmText: "删除",
+            danger: true,
+            build: (container) => {
+                container.createEl("p", { text: `将从「${this.record.name}」删除联系人：` });
+                container.createEl("p", { text: contact.raw });
+                container.createEl("p", {
+                    cls: "eo-muted",
+                    text: "已生成的邮件和「发送提醒」不会改动；此后这些邮件可能匹配不到该联系人，后面的联系人编号会顺延。",
+                });
+            },
+        });
+        if (!ok)
+            return;
+        const latest = await this.host.readCustomerContent(this.record.path);
+        const result = (0, contact_editor_1.deleteContactFromContent)(latest, {
+            line: contact.line,
+            raw: contact.raw,
+        });
+        if (!result.ok) {
+            new obsidian_1.Notice((_a = result.error) !== null && _a !== void 0 ? _a : "删除失败");
+            return;
+        }
+        await this.host.writeCustomerContent(this.record.path, result.content);
+        await this.reload();
+        new obsidian_1.Notice("联系人已删除");
     }
     onClose() {
         this.contentEl.empty();
@@ -17914,6 +18731,7 @@ exports.DEFAULT_SETTINGS = {
     smtpTimeoutMs: 20000,
     autoSendEnabled: false,
     emailSignatureHtml: exports.DEFAULT_EMAIL_SIGNATURE,
+    contactRoleHistory: [],
     selectedCustomers: [],
 };
 function getConfigProblems(settings) {

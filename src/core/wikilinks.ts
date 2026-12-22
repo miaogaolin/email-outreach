@@ -83,3 +83,20 @@ export function parseSingleWikilink(value: unknown): string | null {
 export function toWikilink(target: string): string {
 	return `[[${target}]]`;
 }
+
+/**
+ * 生成「Obsidian 风格」的双链目标：basename 能被 resolve 解析回同一个文件时
+ * 只写文件名（`客户名 - AI开发信息`），否则退回完整路径（同名文件不会指错）。
+ */
+export function shortLinkTarget(
+	fullPath: string,
+	resolve: (target: string) => string | null,
+): string {
+	const target = pathToLinkTarget(fullPath.trim().replace(/\\/g, "/"));
+	const base = target.split("/").pop() ?? "";
+	if (!base) return target;
+	const resolved = resolve(base);
+	if (!resolved) return target;
+	const resolvedTarget = pathToLinkTarget(resolved.trim().replace(/\\/g, "/"));
+	return resolvedTarget === target ? base : target;
+}

@@ -13,6 +13,7 @@
   - `进度` 只在原进度为空 / `0.` / `1.` 开头 / `已筛选` 时提升为 `2.初步开发`（数组保持数组、字符串保持字符串）；已到初步开发及更后面阶段不回退。逻辑在 `src/core/contact-log.ts` 的 `applyContactLogToFrontmatter`。
   - 验收提醒写入 AI 开发信息文件的 `## 发送提醒` 区段，不写客户笔记正文。
 - 旧 AI 文件里的 `## AI 分析` 区段仍会解析，作为写邮件的参考上下文；新生成不再产生分析结果，也不再自动写客户分析字段。
+- 例外（用户主动操作）：ribbon「管理当前客户联系人」会改该客户笔记的 `## Contact` / `## 联系人` 区段（新增 / 编辑 / 删除，逻辑在 `src/core/contact-editor.ts`，按行操作、只动目标联系人块），其它区段与 frontmatter 不碰；不动 AI 文件里的邮件块与 `## 发送提醒`。表单里岗位可选历史项（`settings.contactRoleHistory`，最多 50 条）也可自填；渠道标签只作为电话/链接行尾的下拉选项（可不选，下拉里显示 `channelDisplayLabel` 的可读名称，按可读名称去重，写进文件仍是 `#Contact/...`），认不出行的旧渠道原样保留（`extraChannels`），不再有单独的「其它渠道」输入框；备注写在首行 `- 姓名(岗位) 备注`，岗位未知写空小括号 `- 姓名() 备注`（`splitNameAndRole` 把空括号当姓名/备注的分隔符，`raw` 会去掉这组空括号；括号紧贴姓名或括号里只有号码/符号时也当岗位分隔符，落单括号会被丢掉；备注里的号码不再被当成电话（`extractTokens(text, true)`），避免 `(222) 3333` 这种备注把姓名和括号切断）。
 - AI 输出结构由插件定义（`src/core/schema.ts`），指令文件只能提供业务知识，不能改变字段。
 - 系统提示词固定在代码里（`src/core/prompt.ts` 的 `EMAIL_SYSTEM_PROMPT` 等），**不提供设置项**。里面只写代码会校验/补全的硬约束（JSON 契约、`contact_id`、附件与内嵌图、不写签名、不输出发送时间）和两条安全底线；写作风格、角色、市场策略一律写在 AI 指令文件里。同一规则只在系统提示词或用户提示词里出现一次。
 
@@ -73,6 +74,7 @@ node scripts/smoke-load.cjs
 - 渠道破冰：设置页 `channelGreetingEnabled`（总开关）+ `channelConfigs`（渠道 / 指导文件 / 列表上下位置就是优先级，越靠前越优先 / enabled）决定每位联系人选哪个 `#Contact/...` 渠道（`src/core/channel-config.ts`，Email 不参与，关闭顺延到下一条）。生成时按客户 + 渠道分组调 AI（`GREETING_SYSTEM_PROMPT` + `buildGreetingUserPrompt`，`validateGreetingResult` 校验），文案存在 AI 开发信息文件 trailing 的 `## 渠道破冰` 区段（`src/core/channel-greeting.ts`，整段重写：重跑覆盖、失效清理、AI 失败保留旧记录）。验收邮件时按「联系人 id + 渠道名」把文案写成原渠道提醒任务的 `- 文案：…` 子项；总开关关闭时不生成也不改已有内容。
 - 插件加载时自动把未勾选的旧格式提醒迁移成新格式，并用 `cleanupOrphanReminderMarkersInContent` 清理没有对应任务的孤立标记；已勾选/已带 sent 标记的提醒保持原样。勾选新格式主任务会直接经 `adapter.updateFrontmatter` 写 `最近联系时间`（`YYYY-MM-DD`），不弹确认框、不改 `跟进次数`，并写 `<!-- eo-reminder-sent: ID -->` 防重复。
 - 邮件 `sent: true` 时提醒任务必须保持勾选：加载和 AI 文件被修改时用 `reconcileSentEmailRemindersInContent` 按 `sent` 对账。Reminder 插件「稍后提醒」会把任务改回未勾选（隐藏的 sent 标记仍在），对账只补勾并补 sent 标记，保留用户推迟的时间，不动未发送的邮件；`markEmailReminderSentInContent` 在已有 sent 标记但复选框被勾掉时也要补勾。
+- 客户属性 `AI开发信息` 写**短双链** `[[客户名 - AI开发信息]]`（`core/wikilinks.ts` 的 `shortLinkTarget`：basename 能唯一解析回该 AI 文件才写短链，同名冲突时退回完整路径）；写入与判断「是否已指向同一文件」都按链接解析比对（`adapter.resolveLinkPath`），不按字符串包含。插件加载时 `src/obsidian/customer-links.ts` 的 `migrateAILinks` 会把带目录的旧值改短（幂等、解析不到或不唯一不改）；AI 文件里的 `customer: "[[客户]]"` 本来就是短链。
 - 不写 `customer_path`；客户定位只用 `customer: "[[...]]"`。
 - 旧 AI 文件的分析区段仍按原格式解析；新生成不再写分析字段。
 - `email_summary_zh` 必须简体中文，30–60 字仅告警、不拦截。

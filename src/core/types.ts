@@ -46,6 +46,8 @@ export interface Contact {
 	channels: ContactChannel[];
 	/** 1-based line number of the contact line in the customer file. */
 	line: number;
+	/** 1-based line number of the last line belonging to this contact. */
+	endLine?: number;
 }
 
 export interface ParseWarning {
@@ -59,6 +61,10 @@ export interface ContactParseResult {
 	headingLine: number | null;
 	contacts: Contact[];
 	warnings: ParseWarning[];
+	/** 1-based line number of the first line after the contact heading. */
+	sectionStartLine?: number;
+	/** 1-based line number of the last line of the contact section. */
+	sectionEndLine?: number;
 }
 
 export interface LanguageSuggestion {

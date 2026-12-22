@@ -71,7 +71,7 @@ function normalizePhone(raw: string): string | null {
  * Emails are only ever returned for the line they literally appear on, which is
  * what keeps contact blocks from leaking addresses into each other.
  */
-function extractTokens(text: string): TokenBag {
+function extractTokens(text: string, keepPhones = false): TokenBag {
 	const emails: string[] = [];
 	const phones: string[] = [];
 	const links: string[] = [];
@@ -121,15 +121,19 @@ function extractTokens(text: string): TokenBag {
 		return " ";
 	});
 
-	rest = rest.replace(PHONE_RE, (match) => {
-		// Skip things that are clearly not phone numbers (dates, long ids).
-		const phone = normalizePhone(match);
-		if (phone) {
-			phones.push(phone);
-			return " ";
-		}
-		return match;
-	});
+	if (keepPhones) {
+		// 备注里的号码原样留着：`(222) 3333` 这类备注被拆成电话会丢信息。
+	} else {
+		rest = rest.replace(PHONE_RE, (match) => {
+			// Skip things that are clearly not phone numbers (dates, long ids).
+			const phone = normalizePhone(match);
+			if (phone) {
+				phones.push(phone);
+				return " ";
+			}
+			return match;
+		});
+	}
 
 	return {
 		emails: dedupe(emails),
@@ -181,6 +185,9 @@ function extractContactChannels(text: string): ContactChannel[] {
  * The text after the parenthesis is returned as `rest` so callers can keep it
  * as a note. A mid-line parenthesis only counts as a role when its content
  * looks like one, so `Alena (Ingram) Godfrey 采购` keeps its full name.
+ *
+ * 空小括号（`- Ana Lopez() 备注`）是插件写出的「岗位未知」占位符：它把姓名
+ * 和后面的备注切开，即使姓名里有空格也不会混淆。
  */
 function splitNameAndRole(text: string): {
 	name: string;
@@ -190,16 +197,81 @@ function splitNameAndRole(text: string): {
 	const cleaned = cleanText(text);
 	for (const match of cleaned.matchAll(PAREN_GROUP_RE)) {
 		const role = cleanText(match[1] ?? "");
-		if (!role) continue;
 		const index = match.index ?? 0;
 		const before = cleanText(cleaned.slice(0, index));
 		const after = cleanText(cleaned.slice(index + match[0].length));
+		if (!role) {
+			if (before) return { name: stripTrailingOpenParen(before), role: null, rest: after };
+			continue;
+		}
 		const atEnd = after.length === 0;
 		const looksLikeRole = CJK_RE.test(role) || ROLE_WORD_RE.test(role);
-		if (!atEnd && !looksLikeRole) continue;
-		return { name: before, role, rest: after };
+		// 插件写出的格式是 `姓名(岗位)`：括号紧贴姓名（中间没有空格）或括号里
+		// 只有号码/符号时，也当岗位分隔符，避免 `姓名(222) 备注` 这类写法把括号漏进姓名。
+		const attached = index > 0 && !/\s/.test(cleaned[index - 1] ?? "");
+		const symbolOnly = /^[\d\s+\-.()#]+$/.test(role);
+		if (!atEnd && !looksLikeRole && !attached && !symbolOnly) continue;
+		return { name: stripTrailingOpenParen(before), role, rest: after };
 	}
-	return { name: cleaned, role: null, rest: "" };
+	return { name: stripTrailingOpenParen(cleaned), role: null, rest: "" };
+}
+
+/** 去掉没有配对的括号（脏数据里可能出现），避免落单括号跑进姓名。 */
+function stripTrailingOpenParen(text: string): string {
+	const value = text.trim();
+	if (!/[（(]/.test(value)) return value;
+	const drop = new Set<number>();
+	const stack: number[] = [];
+	for (let i = 0; i < value.length; i++) {
+		const char = value[i];
+		if (char === "(" || char === "（") stack.push(i);
+		else if (char === ")" || char === "）") stack.pop();
+	}
+	for (const index of stack) drop.add(index);
+	if (drop.size === 0) return value;
+	let out = "";
+	for (let i = 0; i < value.length; i++) {
+		if (drop.has(i)) continue;
+		out += value[i];
+	}
+	return out.replace(/\s{2,}/g, " ").trim();
+}
+
+/**
+ * 解析联系人首行（`姓名(岗位) 备注`）。
+ * 先在原文上切姓名/岗位/备注，再对姓名和备注分别提取邮箱/电话/链接，
+ * 这样备注里的号码或括号不会把括号和姓名切断。
+ */
+function parseHeaderLine(text: string): {
+	name: string;
+	role: string | null;
+	emails: string[];
+	phones: string[];
+	links: string[];
+	notes: string[];
+	channels: ContactChannel[];
+} {
+	const split = splitNameAndRole(text);
+	const nameTokens = extractTokens(split.name);
+	// 备注里只摘邮箱/链接/#标签，号码和括号原样保留（`(222) 3333` 不会被拆成电话）。
+	const restTokens = extractTokens(split.rest, true);
+	return {
+		name: cleanText(nameTokens.rest),
+		role: split.role,
+		emails: dedupe([...nameTokens.emails, ...restTokens.emails]),
+		phones: nameTokens.phones,
+		links: dedupe([...nameTokens.links, ...restTokens.links]),
+		notes: contactNotes(cleanText(restTokens.rest), [
+			...nameTokens.tags,
+			...restTokens.tags,
+		]),
+		channels: extractContactChannels(text),
+	};
+}
+
+/** `raw` 里去掉「岗位未知」的空小括号，避免它出现在 AI 提示词和邮件元数据里。 */
+function cleanRaw(text: string): string {
+	return text.replace(/[（(]\s*[）)]/g, " ").replace(/\s+/g, " ").trim();
 }
 
 /** 名称行里括号身份后面的备注 + 标签，一起收进联系人备注。 */
@@ -244,7 +316,6 @@ export function parseContacts(markdown: string): ContactParseResult {
 	if (start < 0) {
 		return { headingFound: false, headingLine: null, contacts: [], warnings };
 	}
-
 	let end = lines.length;
 	for (let i = start; i < lines.length; i++) {
 		if (SECTION_END_RE.test(lines[i] ?? "")) {
@@ -266,6 +337,7 @@ export function parseContacts(markdown: string): ContactParseResult {
 				notes: string[];
 				channels: ContactChannel[];
 				line: number;
+				endLine: number;
 		  }
 		| null = null;
 
@@ -292,6 +364,7 @@ export function parseContacts(markdown: string): ContactParseResult {
 			notes: current.notes,
 			channels: current.channels,
 			line: current.line,
+			endLine: current.endLine,
 		});
 		current = null;
 		plainMode = false;
@@ -347,8 +420,10 @@ export function parseContacts(markdown: string): ContactParseResult {
 		// details in top-level bullets below it (no nested indentation).
 		if (!list && indent === 0) {
 			if (!looksLikeNameLine(trimmed)) {
-				if (current) current.notes.push(trimmed);
-				else {
+				if (current) {
+					current.notes.push(trimmed);
+					current.endLine = i + 1;
+				} else {
 					warnings.push({
 						line: i + 1,
 						message: "联系人区段中出现无法归属到联系人的内容",
@@ -358,18 +433,18 @@ export function parseContacts(markdown: string): ContactParseResult {
 				continue;
 			}
 			flush();
-			const tokens = extractTokens(trimmed);
-			const split = splitNameAndRole(tokens.rest);
+			const header = parseHeaderLine(trimmed);
 			current = {
-				raw: trimmed,
-				name: split.name,
-				role: split.role,
-				emails: tokens.emails,
-				phones: tokens.phones,
-				links: tokens.links,
-				notes: contactNotes(split.rest, tokens.tags),
-				channels: extractContactChannels(trimmed),
+				raw: cleanRaw(trimmed),
+				name: header.name,
+				role: header.role,
+				emails: header.emails,
+				phones: header.phones,
+				links: header.links,
+				notes: header.notes,
+				channels: header.channels,
 				line: i + 1,
+				endLine: i + 1,
 			};
 			plainMode = true;
 			continue;
@@ -387,17 +462,18 @@ export function parseContacts(markdown: string): ContactParseResult {
 					nextNonEmptyIndent(i + 1) > 0);
 			if (looksLikeNewBulletContact) {
 				flush();
-				const split = splitNameAndRole(preview.rest);
+				const header = parseHeaderLine(body);
 				current = {
-					raw: trimmed.replace(/^[-*+]\s+/, ""),
-					name: split.name,
-					role: split.role,
-					emails: preview.emails,
-					phones: preview.phones,
-					links: preview.links,
-					notes: contactNotes(split.rest, preview.tags),
-					channels: extractContactChannels(body),
+					raw: cleanRaw(trimmed.replace(/^[-*+]\s+/, "")),
+					name: header.name,
+					role: header.role,
+					emails: header.emails,
+					phones: header.phones,
+					links: header.links,
+					notes: header.notes,
+					channels: header.channels,
 					line: i + 1,
+					endLine: i + 1,
 				};
 				plainMode = false;
 				continue;
@@ -415,6 +491,7 @@ export function parseContacts(markdown: string): ContactParseResult {
 
 		const bodyText = list ? (list[2] ?? "") : trimmed;
 		const tokens = extractTokens(bodyText);
+		current.endLine = i + 1;
 		current.emails.push(...tokens.emails);
 		current.phones.push(...tokens.phones);
 		current.links.push(...tokens.links);
@@ -457,7 +534,14 @@ export function parseContacts(markdown: string): ContactParseResult {
 		});
 	}
 
-	return { headingFound: true, headingLine, contacts, warnings };
+	return {
+		headingFound: true,
+		headingLine,
+		contacts,
+		warnings,
+		sectionStartLine: start + 1,
+		sectionEndLine: end,
+	};
 }
 
 /** Contacts that can actually receive an email. */

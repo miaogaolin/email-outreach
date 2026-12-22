@@ -284,3 +284,85 @@ test("解析联系人行上的 #Contact 渠道标签与内容", () => {
 	assertEqual(ana.channels[0]!.content, "+52 55 1234 5678", "Ana WA 号码");
 	assertEqual(ana.channels[1]!.content, "+12345678 #VIP", "保留同行其他说明");
 });
+
+test("联系人块行号与区段范围", () => {
+	const result = parseContacts(`---
+地区: 美国
+---
+## Contact
+- A
+	- a@example.com
+- B
+	- b@example.com
+
+## 后续
+正文`);
+	assertEqual(result.headingLine, 4, "标题行号");
+	assertEqual(result.sectionStartLine, 5, "区段正文起始行");
+	assertEqual(result.sectionEndLine, 9, "区段末行（含块后空行，不含后续区段）");
+	assertEqual(result.contacts[0]!.line, 5, "第一个联系人起始行");
+	assertEqual(result.contacts[0]!.endLine, 6, "第一个联系人末行");
+	assertEqual(result.contacts[1]!.line, 7, "第二个联系人起始行");
+	assertEqual(result.contacts[1]!.endLine, 8, "第二个联系人末行");
+});
+
+test("空小括号表示岗位未知：姓名与备注分开，raw 不带空括号", () => {
+	const result = parseContacts(`## Contact
+- Mary Ann Gallaway() 负责德州
+	- mary@gallawaysafety.com
+- Ana Lopez()
+	- ana@example.com
+`);
+	assertEqual(result.contacts.length, 2, "两个联系人");
+	const mary = result.contacts[0]!;
+	assertEqual(mary.name, "Mary Ann Gallaway", "含空格姓名");
+	assertEqual(mary.role, null, "没有岗位");
+	assertEqual(mary.notes, ["负责德州"], "备注");
+	assertEqual(mary.raw, "Mary Ann Gallaway 负责德州", "raw 去掉空括号");
+	assertEqual(mary.emails, ["mary@gallawaysafety.com"], "邮箱");
+	const ana = result.contacts[1]!;
+	assertEqual(ana.name, "Ana Lopez", "姓名");
+	assertEqual(ana.role, null, "没有岗位");
+	assertEqual(ana.notes, [], "没有备注");
+	assertEqual(ana.raw, "Ana Lopez", "raw 去掉空括号");
+});
+
+test("岗位是数字/符号时括号也不会漏进姓名", () => {
+	const result = parseContacts(`## Contact
+- 官网销售(222) 3333
+- Don Swope (222) 3333
+	- don@example.com
+`);
+	const first = result.contacts[0]!;
+	assertEqual(first.name, "官网销售", "姓名不带括号");
+	assertEqual(first.role, "222", "岗位");
+	assertEqual(first.notes, ["3333"], "备注");
+	const second = result.contacts[1]!;
+	assertEqual(second.name, "Don Swope", "带空格的括号也能切开");
+	assertEqual(second.role, "222", "岗位");
+	assertEqual(second.notes, ["3333"], "备注");
+	assertEqual(second.emails, ["don@example.com"], "子项邮箱仍解析");
+});
+
+test("备注里的号码和括号保持原样，不会被拆成电话", () => {
+	const result = parseContacts(`## Contact
+- Mary Ann Gallaway() 电话 (222) 3333
+	- mary@gallawaysafety.com
+`);
+	const contact = result.contacts[0]!;
+	assertEqual(contact.name, "Mary Ann Gallaway", "姓名完整");
+	assertEqual(contact.role, null, "岗位空");
+	assertEqual(contact.phones, [], "备注里的号码不当电话");
+	assertEqual(contact.notes, ["电话 (222) 3333"], "备注原样保留");
+});
+
+test("落单的括号不会进姓名", () => {
+	const result = parseContacts(`## Contact
+- 官网销售((
+`);
+	assertEqual(result.contacts[0]!.name, "官网销售", "去掉落单括号");
+	const second = parseContacts(`## Contact
+- 官网销售( 备注
+`);
+	assertEqual(second.contacts[0]!.name, "官网销售 备注", "落单括号被丢掉");
+});

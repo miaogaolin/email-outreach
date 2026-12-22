@@ -1,0 +1,273 @@
+import {
+	appendContactToContent,
+	contactDraftFromContact,
+	contactRoleOptions,
+	contactTagOptions,
+	CONTACT_TAG_OPTIONS,
+	deleteContactFromContent,
+	emptyContactDraft,
+	renderContactBlock,
+	replaceContactInContent,
+	validateContactDraft,
+	type ContactDraft,
+} from "../src/core/contact-editor";
+import { channelDisplayLabel } from "../src/core/channel-labels";
+import { parseContacts } from "../src/core/contact-parser";
+import { suite, test, assert, assertEqual } from "./harness";
+
+const NOTE = `---
+地区: 美国
+AI开发信息: "[[BDG Safety - AI开发信息]]"
+---
+主要是安全帽和 PPE
+## Contact
+- Collin See(工程师) 合伙人
+	- https://www.linkedin.com/in/collin-see-17b06a148/
+	- collin@bulldoggroup.net
+	- 16199927621
+- Don Swope(首席运营官) 合伙人
+	- don@sway-collective.com
+	- 16192285966 #Contact/WA 
+
+## 沟通
+- [x] 第 2 次跟进 (@2026-10-10 15:22)
+`;
+
+const DRAFT: ContactDraft = {
+	name: "Don Swope",
+	role: "首席运营官",
+	note: "合伙人",
+	emails: ["don@sway-collective.com"],
+	phones: [
+		{ value: "16192285966", tag: "#Contact/WA" },
+		{ value: "16190000000", tag: "" },
+	],
+	links: [],
+	extraChannels: [],
+};
+
+suite("contact-editor");
+
+test("renderContactBlock：备注在职位后面，电话行带渠道标签", () => {
+	const lines = renderContactBlock(DRAFT);
+	assertEqual(
+		lines,
+		[
+			"- Don Swope(首席运营官) 合伙人",
+			"\t- don@sway-collective.com",
+			"\t- 16192285966 #Contact/WA",
+			"\t- 16190000000",
+		],
+		"渲染行",
+	);
+});
+
+test("岗位未知时写成空小括号，备注不会和姓名混淆", () => {
+	const lines = renderContactBlock({ ...DRAFT, role: null, phones: [] });
+	assertEqual(
+		lines,
+		["- Don Swope() 合伙人", "\t- don@sway-collective.com"],
+		"空小括号写法",
+	);
+	// 往返：带空格的姓名 + 备注仍能正确拆开。
+	const parsed = parseContacts(`## Contact\n${lines.join("\n")}\n`);
+	const contact = parsed.contacts[0]!;
+	assertEqual(contact.name, "Don Swope", "姓名");
+	assertEqual(contact.role, null, "没有岗位");
+	assertEqual(contact.notes, ["合伙人"], "备注");
+
+	const spaced = parseContacts(
+		"## Contact\n- Mary Ann Gallaway() 负责德州\n\t- mary@gallawaysafety.com\n",
+	);
+	assertEqual(spaced.contacts[0]!.name, "Mary Ann Gallaway", "含空格姓名完整");
+	assertEqual(spaced.contacts[0]!.role, null, "岗位为空");
+	assertEqual(spaced.contacts[0]!.notes, ["负责德州"], "备注独立");
+	assertEqual(spaced.contacts[0]!.emails, ["mary@gallawaysafety.com"], "邮箱");
+});
+
+test("渲染 → 解析往返一致（岗位/备注/电话标签）", () => {
+	const parsed = parseContacts(`## Contact\n${renderContactBlock(DRAFT).join("\n")}\n`);
+	const contact = parsed.contacts[0]!;
+	assertEqual(contact.name, "Don Swope", "姓名");
+	assertEqual(contact.role, "首席运营官", "职位");
+	assertEqual(contact.notes, ["合伙人"], "备注回到首行");
+	assertEqual(contact.emails, ["don@sway-collective.com"], "邮箱");
+	assertEqual(contact.phones, ["16192285966", "16190000000"], "电话");
+	assertEqual(
+		contact.channels,
+		[{ tag: "#Contact/WA", content: "16192285966" }],
+		"渠道标签",
+	);
+	const again = contactDraftFromContact(contact);
+	assertEqual(renderContactBlock(again), renderContactBlock(DRAFT), "二次渲染一致");
+});
+
+test("contactDraftFromContact 把已有渠道标签挂回对应电话/链接行", () => {
+	const parsed = parseContacts(NOTE);
+	const first = contactDraftFromContact(parsed.contacts[0]!);
+	assertEqual(first.note, "合伙人", "备注");
+	assertEqual(
+		first.links,
+		[{ value: "https://www.linkedin.com/in/collin-see-17b06a148/", tag: "" }],
+		"链接行无标签",
+	);
+	const second = contactDraftFromContact(parsed.contacts[1]!);
+	assertEqual(
+		second.phones,
+		[{ value: "16192285966", tag: "#Contact/WA" }],
+		"电话带 WA 标签",
+	);
+	assertEqual(second.extraChannels, [], "没有剩余渠道");
+});
+
+test("认不出行的渠道原样保留", () => {
+	const parsed = parseContacts(`## Contact
+- Ana
+	- #Contact/TG @ana_tg
+`);
+	const draft = contactDraftFromContact(parsed.contacts[0]!);
+	assertEqual(draft.extraChannels.length, 1, "剩一个渠道");
+	const lines = renderContactBlock({ ...draft, role: "采购" });
+	assert(
+		lines.includes("\t- @ana_tg #Contact/TG"),
+		"认不出行的渠道原样写回",
+	);
+});
+
+test("邮箱行上的渠道标签合并回邮箱行", () => {
+	const parsed = parseContacts(`## Contact
+- Ana(采购)
+	- ana@example.com #Contact/Email
+`);
+	const draft = contactDraftFromContact(parsed.contacts[0]!);
+	assertEqual(draft.emails, ["ana@example.com"], "邮箱");
+	assertEqual(draft.extraChannels.length, 1, "渠道标签留在 extraChannels");
+	assertEqual(
+		renderContactBlock(draft),
+		["- Ana(采购)", "\t- ana@example.com #Contact/Email"],
+		"合并成一行",
+	);
+});
+
+test("带括号/号码的备注与数字岗位都能原样往返", () => {
+	const rows: ContactDraft[] = [
+		{ ...DRAFT, role: "222", note: "3333", phones: [] },
+		{ ...DRAFT, role: null, note: "电话 (222) 3333", phones: [] },
+	];
+	for (const draft of rows) {
+		const text = `## Contact\n${renderContactBlock(draft).join("\n")}\n`;
+		const again = contactDraftFromContact(parseContacts(text).contacts[0]!);
+		assertEqual(again.name, draft.name, "姓名不串括号");
+		assertEqual(again.role, draft.role, "岗位");
+		assertEqual(again.note, draft.note, "备注");
+		assertEqual(again.phones, [], "备注里的号码没变成电话");
+		assertEqual(renderContactBlock(again), renderContactBlock(draft), "渲染稳定");
+	}
+});
+
+test("replaceContactInContent 只改目标联系人块", () => {
+	const parsed = parseContacts(NOTE);
+	const first = parsed.contacts[0]!;
+	const second = parsed.contacts[1]!;
+	const draft = contactDraftFromContact(first);
+	draft.role = "采购总监";
+	draft.note = "决策人";
+	draft.emails = ["collin@newmail.com"];
+	const result = replaceContactInContent(
+		NOTE,
+		{ line: first.line, raw: first.raw },
+		draft,
+	);
+	assert(result.ok, `应成功：${result.error}`);
+	const after = parseContacts(result.content);
+	assertEqual(after.contacts[0]!.role, "采购总监", "职位已改");
+	assertEqual(after.contacts[0]!.notes, ["决策人"], "备注已改");
+	assertEqual(after.contacts[0]!.emails, ["collin@newmail.com"], "邮箱已改");
+	assertEqual(after.contacts[1]!.raw, second.raw, "第二个联系人原文不变");
+	assert(result.content.includes("## 沟通\n- [x] 第 2 次跟进"), "后续区段不变");
+	assert(result.content.startsWith("---\n地区: 美国\n"), "frontmatter 不变");
+});
+
+test("replaceContactInContent 在文件已变时拒绝写入", () => {
+	const result = replaceContactInContent(
+		NOTE,
+		{ line: 6, raw: "已被删掉的联系人" },
+		DRAFT,
+	);
+	assertEqual(result.ok, false, "应失败");
+	assert(result.error && result.error.includes("已经被改动"), "有中文错误");
+	assertEqual(result.content, NOTE, "内容不变");
+});
+
+test("deleteContactFromContent 移掉整块且不留多余空行", () => {
+	const parsed = parseContacts(NOTE);
+	const second = parsed.contacts[1]!;
+	const result = deleteContactFromContent(NOTE, {
+		line: second.line,
+		raw: second.raw,
+	});
+	assert(result.ok, "删除成功");
+	const after = parseContacts(result.content);
+	assertEqual(after.contacts.length, 1, "只剩一个联系人");
+	assert(!result.content.includes("Don Swope"), "原文已移除");
+	assert(result.content.includes("## 沟通\n- [x] 第 2 次跟进"), "后续区段不留空行");
+});
+
+test("appendContactToContent 追加到区段末尾，其它行不变", () => {
+	const parsed = parseContacts(NOTE);
+	const last = parsed.contacts[1]!;
+	const result = appendContactToContent(NOTE, DRAFT);
+	assert(result.ok, "追加成功");
+	const after = parseContacts(result.content);
+	assertEqual(after.contacts.length, 3, "多了一个联系人");
+	assertEqual(after.contacts[2]!.name, "Don Swope", "新联系人入列");
+	assertEqual(after.contacts[2]!.notes, ["合伙人"], "备注落在首行");
+	assert(
+		result.content.indexOf(`${last.raw}`) <
+			result.content.lastIndexOf("- Don Swope(首席运营官)"),
+		"插在原联系人后面",
+	);
+	assert(
+		result.content.lastIndexOf("- Don Swope(首席运营官)") <
+			result.content.indexOf("## 沟通"),
+		"仍在联系人区段内",
+	);
+});
+
+test("appendContactToContent 没有区段时新建 ## 联系人", () => {
+	const bare = "---\n地区: 智利\n---\n只有正文\n";
+	const result = appendContactToContent(bare, DRAFT);
+	assert(result.ok, "追加成功");
+	assert(result.content.includes("## 联系人\n- Don Swope"), "新建区段");
+	const after = parseContacts(result.content);
+	assertEqual(after.contacts.length, 1, "解析到新联系人");
+	assert(result.content.startsWith("---\n地区: 智利\n---\n只有正文\n"), "正文不变");
+});
+
+test("validateContactDraft 拦截空姓名、非法邮箱与非法标签", () => {
+	const errors = validateContactDraft({
+		...DRAFT,
+		name: "  ",
+		emails: ["not-an-email"],
+		phones: [{ value: "12345678", tag: "#WA" }],
+	});
+	assertEqual(errors.length, 3, "三条错误");
+	assert(errors[0]!.includes("姓名"), "姓名错误");
+	assert(errors[1]!.includes("not-an-email"), "邮箱错误");
+	assert(errors[2]!.includes("#WA"), "标签错误");
+	assertEqual(validateContactDraft(DRAFT), [], "正常草稿无错误");
+	assertEqual(validateContactDraft(emptyContactDraft()).length, 1, "空草稿只差姓名");
+});
+
+test("渠道/岗位下拉选项", () => {
+	const tags = contactTagOptions(["#Contact/WA", "#Contact/Line"]);
+	assertEqual(tags[0], CONTACT_TAG_OPTIONS[0], "固定选项在前");
+	assert(tags.includes("#Contact/Line"), "保留笔记里用过的标签");
+	assertEqual(new Set(tags).size, tags.length, "没有重复");
+	// 可读名称相同的标签只留一个（WA / WhatsApp 都是 WhatsApp）。
+	const deduped = contactTagOptions(["#Contact/WhatsApp"]);
+	assert(!deduped.includes("#Contact/WhatsApp"), "WhatsApp 别名被去重");
+	assertEqual(channelDisplayLabel(deduped[0]!), "WhatsApp", "显示为可读名称");
+	const roles = contactRoleOptions(["采购", "老板"], ["采购", "工程师"]);
+	assertEqual(roles, ["采购", "老板", "工程师"], "历史 + 当前，去重");
+});
