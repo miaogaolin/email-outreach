@@ -46,9 +46,7 @@ export interface OutreachPluginApi {
 	openAIFile(path: string): void;
 	openFile(path: string): Promise<void>;
 	openWorkbench(): void;
-	openBaseStarter(): void;
 
-	buildStarterBase(path: string): Promise<void>;
 	runSelfCheck(): Promise<string>;
 	refreshEmailList(): Promise<void>;
 	getAIFile(path: string): CustomerAIFile | null;

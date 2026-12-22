@@ -28,7 +28,6 @@ export interface FilterCondition {
 
 export interface FilterConfig {
 	conditions: FilterCondition[];
-	showExcluded: boolean;
 }
 
 export interface ExclusionRules {
@@ -267,8 +266,36 @@ export function describeFilterConfig(config: FilterConfig): string {
 	const parts = config.conditions
 		.filter((condition) => condition.key?.trim())
 		.map(describeFilterCondition);
-	if (config.showExcluded) parts.push("显示已排除");
 	return parts.length > 0 ? parts.join("；") : "无属性条件";
+}
+
+/** 生效的属性条件条数（没有选属性的空行不算）。 */
+export function countActiveConditions(config: FilterConfig): number {
+	return config.conditions.filter((condition) => condition.key?.trim()).length;
+}
+
+/**
+ * 值选择控件的候选计算：按输入内容过滤已有值、排除已经选中的值，
+ * 并在输入内容不等于任何已有值（且尚未选中）时给出可新建的值。
+ */
+export function pickFilterSuggestions(
+	suggestions: string[],
+	query: string,
+	selected: string[] = [],
+): { matches: string[]; createValue: string | null } {
+	const trimmed = query.trim();
+	const needle = trimmed.toLowerCase();
+	const selectedKeys = new Set(selected.map((value) => value.trim().toLowerCase()));
+	const matches = suggestions.filter((suggestion) => {
+		const key = suggestion.trim().toLowerCase();
+		if (!key || selectedKeys.has(key)) return false;
+		return needle === "" || key.includes(needle);
+	});
+	const createValue =
+		trimmed !== "" && !selectedKeys.has(needle) && !matches.some((item) => item.toLowerCase() === needle)
+			? trimmed
+			: null;
+	return { matches, createValue };
 }
 
 export function matchesFilters(
@@ -312,7 +339,8 @@ export function applyFilters(
 	const generation = runtime?.generation;
 	for (const record of records) {
 		if (!matchesFilters(record, config)) continue;
-		if (!config.showExcluded && isExcluded(record, rules)) {
+		// 公海/共享固定排除，没有「显示已排除」开关。
+		if (isExcluded(record, rules)) {
 			excluded.push(record);
 			continue;
 		}

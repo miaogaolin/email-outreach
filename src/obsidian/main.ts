@@ -119,7 +119,6 @@ import { SendScheduler } from "./send-scheduler";
 import {
 	registerBasesView,
 	refreshBasesViews,
-	BASES_VIEW_TYPE,
 } from "./bases-view";
 import { CustomerRepo } from "./customer-repo";
 import { EmailStore } from "./email-store";
@@ -141,7 +140,6 @@ import { VaultAdapter } from "./vault-adapter";
 import { whatsAppEditorExtension } from "./whatsapp-editor";
 import { registerWhatsAppLinkDecorator } from "./whatsapp-links";
 import { WorkbenchView } from "./workbench-view";
-import { BaseStarterModal } from "./modals/base-starter";
 import { ColumnsModal } from "./modals/columns";
 import { confirm, confirmChoice, ProgressModal } from "./modals/confirm";
 import { ContactModal } from "./modals/contacts";
@@ -228,11 +226,6 @@ export default class EmailOutreachPlugin
 			callback: () => void this.runSelfCheck().then((report) => {
 				new SelfCheckModal(this.app, report).open();
 			}),
-		});
-		this.addCommand({
-			id: "generate-starter-base",
-			name: "生成示例 Base 文件",
-			callback: () => this.openBaseStarter(),
 		});
 		this.addCommand({
 			id: "reload-views",
@@ -471,9 +464,11 @@ export default class EmailOutreachPlugin
 		const merged: Settings = { ...DEFAULT_SETTINGS, ...(stored ?? {}) };
 		merged.builtinFilters = {
 			conditions: [],
-			showExcluded: false,
 			...(stored?.builtinFilters ?? {}),
 		};
+		// 公海/共享固定排除，旧版本保存的 showExcluded 直接丢弃。
+		delete (merged.builtinFilters as unknown as Record<string, unknown>)
+			.showExcluded;
 		// 旧版本保存过 lastTasks；任务选择已经删除，这里顺手清掉。
 		delete (merged as unknown as Record<string, unknown>).lastTasks;
 		if (!Array.isArray(merged.excludeTags)) {
@@ -789,52 +784,6 @@ export default class EmailOutreachPlugin
 			return;
 		}
 		new EmailDetailModal(this.app, row, this).open();
-	}
-
-	openBaseStarter(): void {
-		const dir = normalizeDir(this.settings.customerDir);
-		const suggested = dir
-			? `${dir.split("/").slice(0, -1).join("/")}/客户开发.base`
-			: "客户开发.base";
-		new BaseStarterModal(this.app, suggested, (path) =>
-			this.buildStarterBase(path),
-		).open();
-	}
-
-	async buildStarterBase(path: string): Promise<void> {
-		const customerDir = normalizeDir(this.settings.customerDir);
-		if (!customerDir) {
-			throw new Error("请先在设置里填写客户目录");
-		}
-		const normalized = path.replace(/\\/g, "/").replace(/\.base$/i, "") + ".base";
-		const excluded = (this.settings.excludeTags ?? []).filter(Boolean);
-		const excludeLine =
-			excluded.length > 0
-				? `    - '!file.tags.containsAny(${excluded.map((tag) => `"${tag}"`).join(", ")})'\n`
-				: "";
-		const content =
-			"filters:\n" +
-			"  and:\n" +
-			`    - file.folder == "${customerDir}"\n` +
-			excludeLine +
-			"views:\n" +
-			`  - type: ${BASES_VIEW_TYPE}\n` +
-			"    name: Email Outreach 客户工作台\n" +
-			"    order:\n" +
-			"      - file.name\n" +
-			"      - 客户类型\n" +
-			"      - 地区\n" +
-			"      - fit\n" +
-			"      - indent\n" +
-			"      - potential\n" +
-			"      - risk\n" +
-			"      - 跟进次数\n" +
-			"      - 最近联系时间\n" +
-			"    sort:\n" +
-			"      - property: fit\n" +
-			"        direction: DESC\n";
-		await this.adapter.write(normalized, content);
-		new Notice(`已生成 ${normalized}`);
 	}
 
 	// -------------------------------------------------------------------- run

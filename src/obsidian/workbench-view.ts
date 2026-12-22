@@ -2,14 +2,9 @@ import { ItemView, type App, type WorkspaceLeaf } from "obsidian";
 import {
 	applyFilters,
 	collectPropertyKeys,
-	conditionValues,
+	countActiveConditions,
 	describeFilterConfig,
-	distinctValues,
-	FILTER_OP_LABELS,
 	inferPropertyType,
-	supportsMultipleValues,
-	type FilterCondition,
-	type FilterOp,
 } from "../core/filters";
 import {
 	describeGenerationFilter,
@@ -30,6 +25,7 @@ import { renderRunBar, type RunBarHandle } from "./run-bar";
 import { fillContactCounts } from "./contact-counts";
 import { summarizeRunStatuses, statusLabel } from "../core/run-status";
 import { ColumnsModal } from "./modals/columns";
+import { FilterModal } from "./modals/filter";
 import { DEV_STATUS_COLUMN_ID, renderDevStatusCell } from "./dev-status-cell";
 import { captureViewScroll, restoreViewScroll } from "./scroll-preserve";
 
@@ -69,8 +65,6 @@ export class WorkbenchView extends ItemView {
 	private appRef: App;
 	private plugin: OutreachPluginApi;
 	private sortState: { key: string; dir: 1 | -1 } | null;
-	/** 重新渲染筛选框后保持值选择器展开。 */
-	private openValuePicker: FilterCondition | null = null;
 	/** 每次重绘递增；异步补联系人数量时用它丢弃过期结果。 */
 	private renderToken = 0;
 	/** 当前表格的控制器：重绘前断开列宽 ResizeObserver。 */
@@ -143,13 +137,24 @@ export class WorkbenchView extends ItemView {
 			void this.openColumnsModal(records);
 		});
 		addButton("邮件列表", () => plugin.openEmailList());
-		addButton("生成示例 Base", () => plugin.openBaseStarter());
 
-		const collapsed = plugin.settings.builtinFiltersCollapsed;
-		const filterBox = container.createDiv({
-			cls: collapsed ? "eo-filter-box eo-filter-collapsed" : "eo-filter-box",
+		// 筛选不再铺在工作台上：一个按钮 + 一行摘要，点开弹窗。
+		const filterRow = container.createDiv({ cls: "eo-filter-summary-row" });
+		const activeConditions = countActiveConditions(plugin.settings.builtinFilters);
+		filterRow
+			.createEl("button", {
+				cls: activeConditions > 0 ? "eo-filter-open active" : "eo-filter-open",
+				text:
+					activeConditions > 0 ? `筛选 (${activeConditions})` : "筛选",
+				attr: { "aria-label": "打开筛选弹窗" },
+			})
+			.addEventListener("click", () => {
+				void this.openFilterModal(records);
+			});
+		filterRow.createSpan({
+			cls: "eo-muted eo-filter-summary",
+			text: this.filterSummaryText(),
 		});
-		this.renderFilters(filterBox, records);
 
 		// 最近生成时间来自 AI 开发信息文件。一次渲染只建一次索引，
 		// 并且必须用全量客户，否则 basename 唯一性判断会失真。
@@ -259,9 +264,7 @@ export class WorkbenchView extends ItemView {
 				`有 ${generation.unmatchedFiles.length} 个 AI 文件无法对应客户`,
 			);
 		}
-		infoParts.push(
-			`筛选：${describeGenerationFilter(plugin.settings.generationFilter)}`,
-		);
+		infoParts.push(`筛选：${this.filterSummaryText()}`);
 		infoParts.push(
 			`排序：${
 				this.sortState
@@ -398,374 +401,22 @@ export class WorkbenchView extends ItemView {
 		return columns;
 	}
 
-	/** 「最近生成」筛选：与属性条件相互独立（AND），两个视图共用同一份设置。 */
-	private renderGenerationRow(box: HTMLElement): void {
-		const plugin = this.plugin;
-		const filter = plugin.settings.generationFilter;
-		const row = box.createDiv({ cls: "eo-filter-row eo-filter-generation" });
-		row.createSpan({ cls: "eo-filter-label", text: "最近生成" });
-
-		const modeSelect = row.createEl("select", {
-			attr: { "aria-label": "最近生成筛选" },
-		});
-		const modes: Array<[GenerationFilterMode, string]> = [
-			["off", "不限"],
-			["stale", "≥ N 天未生成"],
-			["fresh", "N 天内生成过"],
-			["never", "从未生成"],
-		];
-		for (const [value, label] of modes) {
-			modeSelect.createEl("option", { value, text: label });
-		}
-		modeSelect.value = filter.mode;
-		modeSelect.addEventListener("change", () => {
-			filter.mode = modeSelect.value as GenerationFilterMode;
-			void plugin.saveSettings();
-			this.render();
-		});
-
-		if (filter.mode === "stale" || filter.mode === "fresh") {
-			const daysInput = row.createEl("input", {
-				type: "number",
-				value: String(filter.days),
-				cls: "eo-generation-days",
-				attr: { min: "0.5", step: "0.5", "aria-label": "天数" },
-			});
-			daysInput.addEventListener("change", () => {
-				const parsed = Number(daysInput.value);
-				filter.days = Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
-				void plugin.saveSettings();
-				this.render();
-			});
-			row.createSpan({ text: "天" });
-		}
-
-		if (filter.mode === "stale") {
-			const label = row.createEl("label", { cls: "eo-filter-excluded" });
-			const checkbox = label.createEl("input", { type: "checkbox" });
-			checkbox.checked = filter.includeNever;
-			checkbox.addEventListener("change", () => {
-				filter.includeNever = checkbox.checked;
-				void plugin.saveSettings();
-				this.render();
-			});
-			label.createSpan({ text: "包含从未生成" });
-		}
-
-		const quick = row.createDiv({ cls: "eo-filter-presets eo-generation-presets" });
-		const addQuick = (label: string, next: GenerationFilter): void => {
-			quick.createEl("button", { text: label }).addEventListener("click", () => {
-				plugin.settings.generationFilter = { ...next };
-				void plugin.saveSettings();
-				this.render();
-			});
-		};
-		addQuick("今日待开发", { mode: "stale", days: 1, includeNever: true });
-		addQuick("24h 内已生成", { mode: "fresh", days: 1, includeNever: true });
-		addQuick("不限", { mode: "off", days: 1, includeNever: true });
-		row.createSpan({
-			cls: "eo-muted",
-			text: "（由 AI 开发信息文件推导，Base 原生筛选看不到）",
-		});
+	private filterSummaryText(): string {
+		return `${describeFilterConfig(this.plugin.settings.builtinFilters)} · 最近生成：${describeGenerationFilter(
+			this.plugin.settings.generationFilter,
+		)}`;
 	}
 
-	private renderFilters(
-		box: HTMLElement,
-		records: CustomerRecord[],
-	): void {
-		const plugin = this.plugin;
-		const config = plugin.settings.builtinFilters;
-		const keys = collectPropertyKeys(records);
-
-		const collapsed = plugin.settings.builtinFiltersCollapsed;
-		const head = box.createDiv({ cls: "eo-filter-head" });
-		const toggle = head.createEl("button", {
-			cls: "eo-filter-toggle",
-			text: `${collapsed ? "▸" : "▾"} 筛选条件`,
-			attr: {
-				"aria-expanded": collapsed ? "false" : "true",
-				"aria-label": collapsed ? "展开筛选条件" : "折叠筛选条件",
-			},
-		});
-		toggle.addEventListener("click", () => {
-			plugin.settings.builtinFiltersCollapsed = !collapsed;
-			void plugin.saveSettings();
-			this.render();
-		});
-		if (collapsed) {
-			head.createSpan({
-				cls: "eo-filter-summary",
-				text: `${describeFilterConfig(config)} · 最近生成：${describeGenerationFilter(
-					plugin.settings.generationFilter,
-				)}`,
-			});
-			return;
-		}
-		const presets = head.createDiv({ cls: "eo-filter-presets" });
-		const addPreset = (label: string, condition: FilterCondition | null): void => {
-			presets
-				.createEl("button", { text: label })
-				.addEventListener("click", () => {
-					config.conditions = condition ? [condition] : [];
-					// 「清空」同时把生成时间筛选恢复为「不限」。
-					if (!condition) {
-						plugin.settings.generationFilter = {
-							mode: "off",
-							days: 1,
-							includeNever: true,
-						};
-					}
-					void plugin.saveSettings();
-					this.render();
-				});
-		};
-		addPreset("五星", { key: "tags", op: "contains", value: "五星" });
-		addPreset("开发触达", { key: "tags", op: "contains", value: "开发触达" });
-		addPreset("fit ≥ 8", { key: "fit", op: "gt", value: "7.5" });
-		addPreset("待开发", { key: "进度", op: "contains", value: "1.待开发" });
-		addPreset("清空", null);
-
-		const showExcludedLabel = head.createEl("label", {
-			cls: "eo-filter-excluded",
-		});
-		const showExcluded = showExcludedLabel.createEl("input", {
-			type: "checkbox",
-		});
-		showExcluded.checked = config.showExcluded;
-		showExcluded.addEventListener("change", () => {
-			config.showExcluded = showExcluded.checked;
-			void plugin.saveSettings();
-			this.render();
-		});
-		showExcludedLabel.createSpan({ text: "显示已排除（公海/共享等）" });
-
-		this.renderGenerationRow(box);
-
-		const conditionsEl = box.createDiv({ cls: "eo-filter-conditions" });
-		config.conditions.forEach((condition, index) => {
-			const row = conditionsEl.createDiv({ cls: "eo-filter-row" });
-			const keySelect = row.createEl("select");
-			keySelect.createEl("option", { value: "", text: "选择属性" });
-			for (const key of keys) {
-				keySelect.createEl("option", { value: key, text: key });
-			}
-			keySelect.value = condition.key;
-			keySelect.addEventListener("change", () => {
-				condition.key = keySelect.value;
-				void plugin.saveSettings();
-				this.render();
-			});
-
-			const opSelect = row.createEl("select");
-			for (const [op, label] of Object.entries(FILTER_OP_LABELS)) {
-				opSelect.createEl("option", { value: op, text: label });
-			}
-			opSelect.value = condition.op;
-			opSelect.addEventListener("change", () => {
-				const nextOp = opSelect.value as FilterOp;
-				const previousValues = conditionValues(condition);
-				condition.op = nextOp;
-				if (supportsMultipleValues(nextOp)) {
-					if (previousValues.length > 0) {
-						condition.values = previousValues;
-						condition.value = "";
-					}
-				} else if (
-					nextOp === "gt" ||
-					nextOp === "lt" ||
-					nextOp === "between"
-				) {
-					condition.value = previousValues[0] ?? condition.value;
-					condition.values = undefined;
-				}
-				void plugin.saveSettings();
-				this.render();
-			});
-
-			this.renderFilterValue(row, condition, records, index);
-
-			row
-				.createEl("button", { text: "×" })
-				.addEventListener("click", () => {
-					config.conditions.splice(index, 1);
-					void plugin.saveSettings();
-					this.render();
-				});
-		});
-
-		box.createEl("button", { text: "+ 添加条件" }).addEventListener(
-			"click",
-			() => {
-				config.conditions.push({ key: "", op: "eq", value: "" });
-				void plugin.saveSettings();
-				this.render();
-			},
-		);
-	}
-
-	private renderFilterValue(
-		row: HTMLElement,
-		condition: FilterCondition,
-		records: CustomerRecord[],
-		index: number,
-	): void {
-		if (condition.op === "empty" || condition.op === "not_empty") return;
-		if (supportsMultipleValues(condition.op)) {
-			this.renderMultiValueFilter(row, condition, records, index);
-			return;
-		}
-		this.renderSingleValueFilter(row, condition, records, index);
-	}
-
-	/** 文本类条件：同一个属性可以选多个值，任一命中即可。 */
-	private renderMultiValueFilter(
-		row: HTMLElement,
-		condition: FilterCondition,
-		records: CustomerRecord[],
-		index: number,
-	): void {
-		const values = conditionValues(condition);
-		const wrap = row.createDiv({ cls: "eo-filter-values" });
-
-		if (values.length > 0) {
-			const chips = wrap.createDiv({ cls: "eo-filter-chips" });
-			for (const value of values) {
-				const chip = chips.createSpan({ cls: "eo-filter-chip" });
-				chip.createSpan({ text: value });
-				chip
-					.createEl("button", {
-						cls: "eo-filter-chip-remove",
-						text: "×",
-						attr: { type: "button", "aria-label": `移除 ${value}` },
-					})
-					.addEventListener("click", () => {
-						this.setConditionValues(
-							condition,
-							conditionValues(condition).filter((item) => item !== value),
-						);
-					});
-			}
-		}
-
-		const suggestions = distinctValues(records, condition.key);
-		if (suggestions.length > 0) {
-			const details = wrap.createEl("details", { cls: "eo-filter-picker" });
-			details.open = this.openValuePicker === condition;
-			details.addEventListener("toggle", () => {
-				if (details.open) this.openValuePicker = condition;
-				else if (this.openValuePicker === condition) {
-					this.openValuePicker = null;
-				}
-			});
-			details.createEl("summary", {
-				text:
-					values.length > 0
-						? `选择值（已选 ${values.length}）`
-						: "选择值",
-			});
-			const list = details.createDiv({ cls: "eo-filter-picker-list" });
-			const selected = new Set(values.map((value) => value.toLowerCase()));
-			for (const suggestion of suggestions) {
-				const option = list.createEl("label", { cls: "eo-filter-option" });
-				const checkbox = option.createEl("input", { type: "checkbox" });
-				checkbox.checked = selected.has(suggestion.toLowerCase());
-				checkbox.addEventListener("change", () => {
-					const next = conditionValues(condition).filter(
-						(value) =>
-							value.toLowerCase() !== suggestion.toLowerCase(),
-					);
-					if (checkbox.checked) next.push(suggestion);
-					this.setConditionValues(condition, next);
-				});
-				option.createSpan({ text: suggestion });
-			}
-		}
-
-		const listId = `eo-values-${index}`;
-		const attr: Record<string, string> = {
-			placeholder:
-				values.length > 0
-					? "继续输入值，回车添加"
-					: "输入或选择值，可添加多个",
-		};
-		if (suggestions.length > 0) attr.list = listId;
-		const input = wrap.createEl("input", { type: "text", attr });
-		if (suggestions.length > 0) {
-			const datalist = wrap.createEl("datalist", { attr: { id: listId } });
-			for (const suggestion of suggestions) {
-				datalist.createEl("option", { value: suggestion });
-			}
-		}
-		const commit = (): void => {
-			const raw = input.value.trim();
-			if (!raw) return;
-			const current = conditionValues(condition);
-			if (current.some((value) => value.toLowerCase() === raw.toLowerCase())) {
-				input.value = "";
-				return;
-			}
-			this.setConditionValues(condition, [...current, raw]);
-		};
-		input.addEventListener("change", commit);
-		input.addEventListener("keydown", (event) => {
-			if (event.key === "Enter") {
-				event.preventDefault();
-				commit();
-			}
-		});
-	}
-
-	/** 数值/区间条件仍然只有一个值。 */
-	private renderSingleValueFilter(
-		row: HTMLElement,
-		condition: FilterCondition,
-		records: CustomerRecord[],
-		index: number,
-	): void {
-		const value = conditionValues(condition)[0] ?? condition.value;
-		const valueInput = row.createEl("input", {
-			type: "text",
-			value,
-			attr: { placeholder: "值" },
-		});
-		const suggestions = distinctValues(records, condition.key);
-		if (suggestions.length > 0) {
-			const listId = `eo-values-${index}`;
-			valueInput.setAttr("list", listId);
-			const datalist = row.createEl("datalist", { attr: { id: listId } });
-			for (const suggestion of suggestions) {
-				datalist.createEl("option", { value: suggestion });
-			}
-		}
-		valueInput.addEventListener("change", () => {
-			condition.value = valueInput.value;
-			condition.values = undefined;
-			void this.plugin.saveSettings();
-			this.render();
-		});
-
-		if (condition.op === "between") {
-			const second = row.createEl("input", {
-				type: "text",
-				value: condition.value2 ?? "",
-				attr: { placeholder: "上限" },
-			});
-			second.addEventListener("change", () => {
-				condition.value2 = second.value;
+	private async openFilterModal(records: CustomerRecord[]): Promise<void> {
+		const modal = new FilterModal(this.appRef, {
+			settings: this.plugin.settings,
+			records,
+			onChange: () => {
 				void this.plugin.saveSettings();
-				this.render();
-			});
-		}
-	}
-
-	private setConditionValues(
-		condition: FilterCondition,
-		values: string[],
-	): void {
-		condition.values = values;
-		condition.value = "";
-		void this.plugin.saveSettings();
-		this.render();
+				this.refresh();
+			},
+		});
+		modal.open();
 	}
 
 	private async openColumnsModal(records: CustomerRecord[]): Promise<void> {

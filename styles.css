@@ -43,43 +43,17 @@
 	min-width: 220px;
 }
 
-.eo-filter-box {
-	border: 1px solid var(--background-modifier-border);
-	border-radius: 8px;
-	padding: 10px 12px;
-	display: flex;
-	flex-direction: column;
-	gap: 8px;
-	background: var(--background-secondary);
-}
-
-.eo-filter-box.eo-filter-collapsed {
-	padding: 4px 10px;
-}
-
-.eo-filter-head {
+/* 工作台：筛选按钮 + 一行摘要 */
+.eo-filter-summary-row {
 	display: flex;
 	align-items: center;
-	gap: 10px;
-	flex-wrap: wrap;
-	font-weight: 600;
+	gap: 8px;
+	padding: 4px 2px 8px;
 }
 
-.eo-filter-toggle {
-	font-weight: 600;
-	font-size: 12px;
-	height: 24px;
-	padding: 0 6px;
-	min-width: 0;
-	background: transparent;
-	border: 1px solid transparent;
-	box-shadow: none;
-	color: var(--text-normal);
-	cursor: pointer;
-}
-
-.eo-filter-toggle:hover {
-	background: var(--background-modifier-hover);
+.eo-filter-summary-row .eo-filter-open.active {
+	background: var(--interactive-accent);
+	color: var(--text-on-accent);
 }
 
 .eo-filter-summary {
@@ -142,20 +116,138 @@
 	height: 26px;
 }
 
-.eo-filter-values {
+/* 筛选弹窗里的值控件：输入 + 已选一体的 combobox */
+.eo-filter-value {
 	display: flex;
-	align-items: center;
+	align-items: flex-start;
 	gap: 6px;
-	flex-wrap: wrap;
-	flex: 1;
-	min-width: 180px;
+	flex: 1 1 220px;
+	min-width: 200px;
 }
 
-.eo-filter-chips {
+.eo-filter-value2 {
+	min-width: 90px;
+	flex: 0 0 110px;
+}
+
+.eo-combo {
+	position: relative;
+	flex: 1 1 auto;
+	min-width: 180px;
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 4px;
+	padding: 2px 6px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 6px;
+	background: var(--background-primary);
+}
+
+.eo-combo:focus-within {
+	border-color: var(--interactive-accent);
+}
+
+.eo-combo-chips {
 	display: flex;
 	align-items: center;
 	gap: 4px;
 	flex-wrap: wrap;
+}
+
+.eo-combo .eo-combo-input {
+	flex: 1 1 120px;
+	min-width: 100px;
+	height: 24px;
+	border: none;
+	box-shadow: none;
+	padding: 0 2px;
+	background: transparent;
+}
+
+.eo-combo .eo-combo-input:focus {
+	box-shadow: none;
+	border: none;
+}
+
+.eo-combo-list {
+	position: absolute;
+	top: calc(100% + 2px);
+	left: 0;
+	right: 0;
+	z-index: 40;
+	max-height: 240px;
+	overflow: auto;
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	padding: 4px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 6px;
+	background: var(--background-primary);
+	box-shadow: var(--shadow-s);
+}
+
+.eo-combo-option {
+	padding: 3px 6px;
+	border-radius: 4px;
+	font-size: 12px;
+	white-space: nowrap;
+	cursor: pointer;
+}
+
+.eo-combo-option:hover,
+.eo-combo-option.is-highlighted {
+	background: var(--background-modifier-hover);
+}
+
+.eo-combo-option.is-selected {
+	font-weight: 600;
+}
+
+.eo-combo-create {
+	color: var(--text-accent);
+}
+
+.eo-combo-empty {
+	padding: 3px 6px;
+	font-size: 12px;
+	color: var(--text-muted);
+}
+
+/* 筛选弹窗 */
+.eo-filter-modal {
+	width: min(760px, 92vw);
+}
+
+.eo-filter-modal h3 {
+	margin: 16px 0 6px;
+	font-size: 13px;
+	color: var(--text-muted);
+}
+
+.eo-filter-modal .eo-filter-row {
+	align-items: flex-start;
+}
+
+.eo-filter-modal .eo-filter-remove {
+	min-width: 0;
+}
+
+.eo-filter-inline {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	font-size: 12px;
+	color: var(--text-muted);
+}
+
+.eo-filter-add {
+	margin-top: 8px;
+}
+
+.eo-filter-modal .eo-filter-presets {
+	margin-top: 8px;
 }
 
 .eo-filter-chip {
@@ -181,34 +273,6 @@
 
 .eo-filter-row .eo-filter-chip-remove:hover {
 	color: var(--text-error);
-}
-
-.eo-filter-picker summary {
-	cursor: pointer;
-	font-size: 12px;
-	color: var(--text-muted);
-	padding: 2px 0;
-}
-
-.eo-filter-picker-list {
-	display: flex;
-	flex-direction: column;
-	gap: 2px;
-	max-height: 200px;
-	overflow: auto;
-	padding: 4px 6px;
-	margin: 4px 0;
-	border: 1px solid var(--background-modifier-border);
-	border-radius: 6px;
-	background: var(--background-primary);
-}
-
-.eo-filter-option {
-	display: flex;
-	align-items: center;
-	gap: 6px;
-	font-size: 12px;
-	white-space: nowrap;
 }
 
 .eo-table-wrap {

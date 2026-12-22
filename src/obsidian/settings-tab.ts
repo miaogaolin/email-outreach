@@ -535,13 +535,6 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 			);
 
 		new Setting(containerEl)
-			.setName("示例 Base")
-			.setDesc("生成一个包含本插件视图的 .base 文件。")
-			.addButton((button) =>
-				button.setButtonText("生成").onClick(() => this.host.openBaseStarter()),
-			);
-
-		new Setting(containerEl)
 			.setName("已选客户")
 			.setDesc(`当前已选 ${this.host.getSelected().size} 家。`)
 			.addButton((button) =>

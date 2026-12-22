@@ -125,10 +125,6 @@ function renderBasesRoot(
 		type: "search",
 		attr: { placeholder: "按客户名筛选" },
 	});
-	const excludeLabel = actions.createEl("label", { cls: "eo-filter-excluded" });
-	const excludeToggle = excludeLabel.createEl("input", { type: "checkbox" });
-	excludeToggle.checked = true;
-	excludeLabel.createSpan({ text: "排除公海/共享" });
 	actions
 		.createEl("button", { text: "邮件列表" })
 		.addEventListener("click", () => plugin.openEmailList());
@@ -139,7 +135,6 @@ function renderBasesRoot(
 	// 搜索/排除开关会重复调用 drawTable；每次只重画这一块，避免表格叠加。
 	const generationBar = root.createDiv({ cls: "eo-bases-generation" });
 	const body = root.createDiv({ cls: "eo-bases-body" });
-	let showExcluded = false;
 	let drawToken = 0;
 	/** 当前表格：重画前断开列宽 ResizeObserver。 */
 	let tableHandle: CustomerTableHandle | null = null;
@@ -163,11 +158,10 @@ function renderBasesRoot(
 		let hiddenByGeneration = 0;
 		const filtered = allRows.filter(({ record }) => {
 			if (search && !record.name.toLowerCase().includes(search)) return false;
-			if (excludeToggle.checked && !showExcluded) {
-				if (isExcluded(record, rules)) {
-					excludedCount++;
-					return false;
-				}
+			// 公海/共享固定排除，没有「显示已排除」开关。
+			if (isExcluded(record, rules)) {
+				excludedCount++;
+				return false;
 			}
 			if (
 				!matchesGenerationFilter(
@@ -181,7 +175,6 @@ function renderBasesRoot(
 			}
 			return true;
 		});
-		void showExcluded;
 
 		const rows: CustomerRow[] = filtered.map(({ record }) => ({
 			key: record.path,
@@ -341,7 +334,6 @@ function renderBasesRoot(
 	};
 
 	searchInput.addEventListener("input", drawTable);
-	excludeToggle.addEventListener("change", drawTable);
 	renderGenerationControls(generationBar, plugin, drawTable);
 	drawTable();
 	// 下一次整块重画之前，先让旧表格断开 ResizeObserver。

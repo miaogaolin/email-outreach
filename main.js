@@ -55,7 +55,6 @@ const vault_adapter_1 = require("src/obsidian/vault-adapter.ts");
 const whatsapp_editor_1 = require("src/obsidian/whatsapp-editor.ts");
 const whatsapp_links_1 = require("src/obsidian/whatsapp-links.ts");
 const workbench_view_1 = require("src/obsidian/workbench-view.ts");
-const base_starter_1 = require("src/obsidian/modals/base-starter.ts");
 const confirm_1 = require("src/obsidian/modals/confirm.ts");
 const contacts_1 = require("src/obsidian/modals/contacts.ts");
 const email_detail_1 = require("src/obsidian/modals/email-detail.ts");
@@ -108,11 +107,6 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             callback: () => void this.runSelfCheck().then((report) => {
                 new self_check_1.SelfCheckModal(this.app, report).open();
             }),
-        });
-        this.addCommand({
-            id: "generate-starter-base",
-            name: "生成示例 Base 文件",
-            callback: () => this.openBaseStarter(),
         });
         this.addCommand({
             id: "reload-views",
@@ -325,9 +319,11 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         const merged = { ...settings_1.DEFAULT_SETTINGS, ...(stored !== null && stored !== void 0 ? stored : {}) };
         merged.builtinFilters = {
             conditions: [],
-            showExcluded: false,
             ...((_a = stored === null || stored === void 0 ? void 0 : stored.builtinFilters) !== null && _a !== void 0 ? _a : {}),
         };
+        // 公海/共享固定排除，旧版本保存的 showExcluded 直接丢弃。
+        delete merged.builtinFilters
+            .showExcluded;
         // 旧版本保存过 lastTasks；任务选择已经删除，这里顺手清掉。
         delete merged.lastTasks;
         if (!Array.isArray(merged.excludeTags)) {
@@ -614,47 +610,6 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             return;
         }
         new email_detail_1.EmailDetailModal(this.app, row, this).open();
-    }
-    openBaseStarter() {
-        const dir = (0, filenames_1.normalizeDir)(this.settings.customerDir);
-        const suggested = dir
-            ? `${dir.split("/").slice(0, -1).join("/")}/客户开发.base`
-            : "客户开发.base";
-        new base_starter_1.BaseStarterModal(this.app, suggested, (path) => this.buildStarterBase(path)).open();
-    }
-    async buildStarterBase(path) {
-        var _a;
-        const customerDir = (0, filenames_1.normalizeDir)(this.settings.customerDir);
-        if (!customerDir) {
-            throw new Error("请先在设置里填写客户目录");
-        }
-        const normalized = path.replace(/\\/g, "/").replace(/\.base$/i, "") + ".base";
-        const excluded = ((_a = this.settings.excludeTags) !== null && _a !== void 0 ? _a : []).filter(Boolean);
-        const excludeLine = excluded.length > 0
-            ? `    - '!file.tags.containsAny(${excluded.map((tag) => `"${tag}"`).join(", ")})'\n`
-            : "";
-        const content = "filters:\n" +
-            "  and:\n" +
-            `    - file.folder == "${customerDir}"\n` +
-            excludeLine +
-            "views:\n" +
-            `  - type: ${bases_view_1.BASES_VIEW_TYPE}\n` +
-            "    name: Email Outreach 客户工作台\n" +
-            "    order:\n" +
-            "      - file.name\n" +
-            "      - 客户类型\n" +
-            "      - 地区\n" +
-            "      - fit\n" +
-            "      - indent\n" +
-            "      - potential\n" +
-            "      - risk\n" +
-            "      - 跟进次数\n" +
-            "      - 最近联系时间\n" +
-            "    sort:\n" +
-            "      - property: fit\n" +
-            "        direction: DESC\n";
-        await this.adapter.write(normalized, content);
-        new obsidian_1.Notice(`已生成 ${normalized}`);
     }
     // -------------------------------------------------------------------- run
     async runTasks(records) {
@@ -5681,6 +5636,8 @@ exports.isExcluded = isExcluded;
 exports.matchCondition = matchCondition;
 exports.describeFilterCondition = describeFilterCondition;
 exports.describeFilterConfig = describeFilterConfig;
+exports.countActiveConditions = countActiveConditions;
+exports.pickFilterSuggestions = pickFilterSuggestions;
 exports.matchesFilters = matchesFilters;
 exports.applyFilters = applyFilters;
 exports.inferPropertyType = inferPropertyType;
@@ -5911,9 +5868,30 @@ function describeFilterConfig(config) {
     const parts = config.conditions
         .filter((condition) => { var _a; return (_a = condition.key) === null || _a === void 0 ? void 0 : _a.trim(); })
         .map(describeFilterCondition);
-    if (config.showExcluded)
-        parts.push("显示已排除");
     return parts.length > 0 ? parts.join("；") : "无属性条件";
+}
+/** 生效的属性条件条数（没有选属性的空行不算）。 */
+function countActiveConditions(config) {
+    return config.conditions.filter((condition) => { var _a; return (_a = condition.key) === null || _a === void 0 ? void 0 : _a.trim(); }).length;
+}
+/**
+ * 值选择控件的候选计算：按输入内容过滤已有值、排除已经选中的值，
+ * 并在输入内容不等于任何已有值（且尚未选中）时给出可新建的值。
+ */
+function pickFilterSuggestions(suggestions, query, selected = []) {
+    const trimmed = query.trim();
+    const needle = trimmed.toLowerCase();
+    const selectedKeys = new Set(selected.map((value) => value.trim().toLowerCase()));
+    const matches = suggestions.filter((suggestion) => {
+        const key = suggestion.trim().toLowerCase();
+        if (!key || selectedKeys.has(key))
+            return false;
+        return needle === "" || key.includes(needle);
+    });
+    const createValue = trimmed !== "" && !selectedKeys.has(needle) && !matches.some((item) => item.toLowerCase() === needle)
+        ? trimmed
+        : null;
+    return { matches, createValue };
 }
 function matchesFilters(record, config) {
     return config.conditions.every((condition) => {
@@ -5930,7 +5908,8 @@ function applyFilters(records, config, rules, runtime) {
     for (const record of records) {
         if (!matchesFilters(record, config))
             continue;
-        if (!config.showExcluded && isExcluded(record, rules)) {
+        // 公海/共享固定排除，没有「显示已排除」开关。
+        if (isExcluded(record, rules)) {
             excluded.push(record);
             continue;
         }
@@ -11159,10 +11138,6 @@ function renderBasesRoot(root, view, plugin) {
         type: "search",
         attr: { placeholder: "按客户名筛选" },
     });
-    const excludeLabel = actions.createEl("label", { cls: "eo-filter-excluded" });
-    const excludeToggle = excludeLabel.createEl("input", { type: "checkbox" });
-    excludeToggle.checked = true;
-    excludeLabel.createSpan({ text: "排除公海/共享" });
     actions
         .createEl("button", { text: "邮件列表" })
         .addEventListener("click", () => plugin.openEmailList());
@@ -11172,7 +11147,6 @@ function renderBasesRoot(root, view, plugin) {
     // 搜索/排除开关会重复调用 drawTable；每次只重画这一块，避免表格叠加。
     const generationBar = root.createDiv({ cls: "eo-bases-generation" });
     const body = root.createDiv({ cls: "eo-bases-body" });
-    let showExcluded = false;
     let drawToken = 0;
     /** 当前表格：重画前断开列宽 ResizeObserver。 */
     let tableHandle = null;
@@ -11198,11 +11172,10 @@ function renderBasesRoot(root, view, plugin) {
         const filtered = allRows.filter(({ record }) => {
             if (search && !record.name.toLowerCase().includes(search))
                 return false;
-            if (excludeToggle.checked && !showExcluded) {
-                if ((0, filters_1.isExcluded)(record, rules)) {
-                    excludedCount++;
-                    return false;
-                }
+            // 公海/共享固定排除，没有「显示已排除」开关。
+            if ((0, filters_1.isExcluded)(record, rules)) {
+                excludedCount++;
+                return false;
             }
             if (!(0, generation_1.matchesGenerationFilter)(generation.byCustomer.get(record.path), plugin.settings.generationFilter, now)) {
                 hiddenByGeneration++;
@@ -11210,7 +11183,6 @@ function renderBasesRoot(root, view, plugin) {
             }
             return true;
         });
-        void showExcluded;
         const rows = filtered.map(({ record }) => ({
             key: record.path,
             name: record.name,
@@ -11348,7 +11320,6 @@ function renderBasesRoot(root, view, plugin) {
         void excludedCount;
     };
     searchInput.addEventListener("input", drawTable);
-    excludeToggle.addEventListener("change", drawTable);
     renderGenerationControls(generationBar, plugin, drawTable);
     drawTable();
     // 下一次整块重画之前，先让旧表格断开 ResizeObserver。
@@ -14023,61 +13994,6 @@ class MailSender {
 exports.MailSender = MailSender;
 
 };
-__modules["src/obsidian/modals/base-starter.ts"] = function(module, exports, require) {
-"use strict";
-Object.defineProperty(exports, "__esModule", { value: true });
-exports.BaseStarterModal = void 0;
-const obsidian_1 = require("obsidian");
-class BaseStarterModal extends obsidian_1.Modal {
-    constructor(app, defaultPath, onCreate) {
-        super(app);
-        this.defaultPath = defaultPath;
-        this.onCreate = onCreate;
-    }
-    onOpen() {
-        const { contentEl } = this;
-        contentEl.addClass("eo-modal");
-        contentEl.createEl("h2", { text: "生成示例 Base 文件" });
-        contentEl.createEl("p", {
-            cls: "eo-muted",
-            text: "示例 Base 会包含客户目录过滤、默认排除标签，以及一个「Email Outreach 客户工作台」视图。你也可以在现有 Base 里手动新增这种视图。",
-        });
-        const group = contentEl.createDiv({ cls: "eo-detail-field" });
-        group.createEl("label", { text: "Base 文件路径" });
-        const input = group.createEl("input", {
-            type: "text",
-            value: this.defaultPath,
-        });
-        const buttons = contentEl.createDiv({ cls: "eo-modal-buttons" });
-        buttons
-            .createEl("button", { text: "取消" })
-            .addEventListener("click", () => this.close());
-        buttons
-            .createEl("button", { cls: "mod-cta", text: "生成" })
-            .addEventListener("click", () => {
-            void (async () => {
-                const path = input.value.trim();
-                if (!path) {
-                    new obsidian_1.Notice("请填写路径");
-                    return;
-                }
-                try {
-                    await this.onCreate(path);
-                    this.close();
-                }
-                catch (error) {
-                    new obsidian_1.Notice(error instanceof Error ? error.message : String(error));
-                }
-            })();
-        });
-    }
-    onClose() {
-        this.contentEl.empty();
-    }
-}
-exports.BaseStarterModal = BaseStarterModal;
-
-};
 __modules["src/obsidian/modals/columns.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -15300,6 +15216,482 @@ class EmailDetailModal extends obsidian_1.Modal {
     }
 }
 exports.EmailDetailModal = EmailDetailModal;
+
+};
+__modules["src/obsidian/modals/filter.ts"] = function(module, exports, require) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.FilterModal = void 0;
+const obsidian_1 = require("obsidian");
+const filters_1 = require("src/core/filters.ts");
+/**
+ * 客户筛选弹窗：属性条件 + 最近生成。
+ *
+ * 交互对齐 Obsidian Bases 的筛选弹窗——改动即时生效、弹窗不关闭；
+ * 值选择是「输入 + 已选」一体的控件，候选随输入过滤，输入没命中时可直接新建。
+ */
+class FilterModal extends obsidian_1.Modal {
+    constructor(app, options) {
+        super(app);
+        this.keys = [];
+        this.settings = options.settings;
+        this.records = options.records;
+        this.onChange = options.onChange;
+    }
+    onOpen() {
+        const { contentEl } = this;
+        contentEl.addClass("eo-modal", "eo-filter-modal");
+        this.keys = (0, filters_1.collectPropertyKeys)(this.records);
+        contentEl.createEl("h2", { text: "筛选客户" });
+        contentEl.createEl("p", {
+            cls: "eo-muted",
+            text: "改动立即生效；公海/共享默认排除，不受筛选条件影响。",
+        });
+        contentEl.createEl("h3", { text: "属性条件" });
+        this.renderConditions(contentEl);
+        contentEl.createEl("h3", { text: "最近生成" });
+        this.renderGeneration(contentEl);
+        const footer = contentEl.createDiv({ cls: "eo-modal-buttons" });
+        footer
+            .createEl("button", { text: "清空全部条件" })
+            .addEventListener("click", () => {
+            this.clearAll();
+        });
+        footer
+            .createEl("button", { cls: "mod-cta", text: "完成" })
+            .addEventListener("click", () => this.close());
+    }
+    onClose() {
+        this.contentEl.empty();
+    }
+    notify() {
+        this.onChange();
+    }
+    // ------------------------------------------------------------- conditions
+    renderConditions(container) {
+        const list = container.createDiv({ cls: "eo-filter-conditions" });
+        const conditions = this.settings.builtinFilters.conditions;
+        conditions.forEach((condition, index) => {
+            this.renderConditionRow(list, condition, index);
+        });
+        if (conditions.length === 0) {
+            list.createDiv({
+                cls: "eo-empty",
+                text: "还没有属性条件：点下面「+ 添加条件」开始筛选。",
+            });
+        }
+        container
+            .createEl("button", { cls: "eo-filter-add", text: "+ 添加条件" })
+            .addEventListener("click", () => {
+            this.settings.builtinFilters.conditions.push({
+                key: "",
+                op: "eq",
+                value: "",
+            });
+            this.notify();
+            this.redraw();
+        });
+    }
+    /** 结构变化（增删行、换属性/操作符）后整块重画弹窗主体。 */
+    redraw() {
+        const body = this.contentEl;
+        body.empty();
+        this.onOpen();
+    }
+    renderConditionRow(list, condition, index) {
+        const row = list.createDiv({ cls: "eo-filter-row" });
+        const keySelect = row.createEl("select", {
+            attr: { "aria-label": "属性" },
+        });
+        keySelect.createEl("option", { value: "", text: "选择属性" });
+        for (const key of this.keys) {
+            keySelect.createEl("option", { value: key, text: key });
+        }
+        if (condition.key && !this.keys.includes(condition.key)) {
+            keySelect.createEl("option", { value: condition.key, text: condition.key });
+        }
+        keySelect.value = condition.key;
+        keySelect.addEventListener("change", () => {
+            condition.key = keySelect.value;
+            // 换了属性，旧条件值不再有意义。
+            condition.value = "";
+            condition.values = undefined;
+            condition.value2 = undefined;
+            this.notify();
+            this.redraw();
+        });
+        const opSelect = row.createEl("select", {
+            attr: { "aria-label": "条件" },
+        });
+        for (const [op, label] of Object.entries(filters_1.FILTER_OP_LABELS)) {
+            opSelect.createEl("option", { value: op, text: label });
+        }
+        opSelect.value = condition.op;
+        opSelect.addEventListener("change", () => {
+            var _a;
+            const nextOp = opSelect.value;
+            const previousValues = (0, filters_1.conditionValues)(condition);
+            condition.op = nextOp;
+            if ((0, filters_1.supportsMultipleValues)(nextOp)) {
+                if (previousValues.length > 0) {
+                    condition.values = previousValues;
+                    condition.value = "";
+                }
+            }
+            else if (nextOp === "gt" || nextOp === "lt" || nextOp === "between") {
+                condition.value = (_a = previousValues[0]) !== null && _a !== void 0 ? _a : condition.value;
+                condition.values = undefined;
+            }
+            this.notify();
+            this.redraw();
+        });
+        this.renderValue(row, condition);
+        row
+            .createEl("button", {
+            cls: "eo-filter-remove",
+            text: "×",
+            attr: { type: "button", "aria-label": "删除这条条件" },
+        })
+            .addEventListener("click", () => {
+            this.settings.builtinFilters.conditions.splice(index, 1);
+            this.notify();
+            this.redraw();
+        });
+    }
+    renderValue(row, condition) {
+        var _a;
+        if (condition.op === "empty" || condition.op === "not_empty")
+            return;
+        const suggestions = condition.key
+            ? (0, filters_1.distinctValues)(this.records, condition.key)
+            : [];
+        const multi = (0, filters_1.supportsMultipleValues)(condition.op);
+        const cell = row.createDiv({ cls: "eo-filter-value" });
+        this.buildCombo(cell, {
+            multi,
+            suggestions,
+            values: (0, filters_1.conditionValues)(condition),
+            placeholder: multi
+                ? "输入或选择值，回车添加"
+                : condition.op === "between"
+                    ? "下限"
+                    : "输入或选择值",
+            onChange: (values) => {
+                var _a;
+                if (multi) {
+                    condition.values = values;
+                    condition.value = "";
+                }
+                else {
+                    condition.value = (_a = values[0]) !== null && _a !== void 0 ? _a : "";
+                    condition.values = undefined;
+                }
+                this.notify();
+            },
+        });
+        if (condition.op === "between") {
+            const second = cell.createEl("input", {
+                type: "text",
+                value: (_a = condition.value2) !== null && _a !== void 0 ? _a : "",
+                cls: "eo-combo-input eo-filter-value2",
+                attr: { placeholder: "上限" },
+            });
+            const commit = () => {
+                condition.value2 = second.value.trim();
+                this.notify();
+            };
+            second.addEventListener("change", commit);
+            second.addEventListener("keydown", (event) => {
+                if (event.key === "Enter") {
+                    event.preventDefault();
+                    commit();
+                }
+            });
+        }
+    }
+    /**
+     * 「输入 + 已选」一体的值控件：已选值（多选时）以 chip 贴在输入框前面，
+     * 候选列表在下方展开，随输入过滤，输入没命中时可直接新建。
+     */
+    buildCombo(cell, options) {
+        var _a;
+        const { multi, suggestions, placeholder, onChange } = options;
+        let selected = [...options.values];
+        let highlight = -1;
+        let dirty = false;
+        const combo = cell.createDiv({ cls: "eo-combo" });
+        if (multi) {
+            combo.addClass("eo-combo-multi");
+        }
+        const chips = combo.createDiv({ cls: "eo-combo-chips" });
+        const input = combo.createEl("input", {
+            type: "text",
+            cls: "eo-combo-input",
+            value: multi ? "" : ((_a = selected[0]) !== null && _a !== void 0 ? _a : ""),
+            attr: { placeholder },
+        });
+        const list = combo.createDiv({ cls: "eo-combo-list" });
+        list.hide();
+        const setSelected = (next) => {
+            selected = next;
+            onChange(next);
+            renderChips();
+            renderList();
+        };
+        const renderChips = () => {
+            chips.empty();
+            if (!multi || selected.length === 0) {
+                chips.hide();
+                return;
+            }
+            chips.show();
+            for (const value of selected) {
+                const chip = chips.createSpan({ cls: "eo-filter-chip" });
+                chip.createSpan({ text: value });
+                chip
+                    .createEl("button", {
+                    cls: "eo-filter-chip-remove",
+                    text: "×",
+                    attr: { type: "button", "aria-label": `移除 ${value}` },
+                })
+                    .addEventListener("click", () => {
+                    setSelected(selected.filter((item) => item !== value));
+                    input.focus();
+                });
+            }
+        };
+        const items = () => {
+            const query = dirty ? input.value : "";
+            const { matches, createValue } = (0, filters_1.pickFilterSuggestions)(suggestions, query, multi ? selected : []);
+            // 已选值仍然列出来（带选中标记），点一下就取消。
+            const needle = query.trim().toLowerCase();
+            const picked = multi
+                ? selected.filter((value) => needle === "" || value.toLowerCase().includes(needle))
+                : [];
+            const result = [
+                ...picked.map((value) => ({ label: value, value, create: false })),
+                ...matches.map((value) => ({ label: value, value, create: false })),
+            ];
+            if (createValue) {
+                result.push({
+                    label: `使用「${createValue}」`,
+                    value: createValue,
+                    create: true,
+                });
+            }
+            return result;
+        };
+        const renderList = () => {
+            if (!open)
+                return;
+            list.empty();
+            const rows = items();
+            if (rows.length === 0) {
+                list.createDiv({ cls: "eo-combo-empty", text: "没有匹配的值" });
+                return;
+            }
+            if (highlight >= rows.length)
+                highlight = rows.length - 1;
+            rows.forEach((item, index) => {
+                const option = list.createDiv({
+                    cls: [
+                        "eo-combo-option",
+                        item.create ? "eo-combo-create" : "",
+                        index === highlight ? "is-highlighted" : "",
+                        selected.includes(item.value) ? "is-selected" : "",
+                    ]
+                        .filter(Boolean)
+                        .join(" "),
+                });
+                option.createSpan({ text: item.label });
+                // mousedown 阻止默认行为：点候选不会让输入框失焦，也不会先收起列表。
+                option.addEventListener("mousedown", (event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                });
+                option.addEventListener("click", () => activate(item));
+            });
+        };
+        let open = false;
+        const openList = () => {
+            open = true;
+            highlight = -1;
+            list.show();
+            renderList();
+        };
+        const closeList = () => {
+            if (!open)
+                return;
+            open = false;
+            highlight = -1;
+            list.hide();
+        };
+        const activate = (item) => {
+            if (multi) {
+                if (item.create) {
+                    setSelected([...selected, item.value]);
+                }
+                else {
+                    setSelected(selected.includes(item.value)
+                        ? selected.filter((value) => value !== item.value)
+                        : [...selected, item.value]);
+                }
+                input.value = "";
+                dirty = false;
+                openList();
+                input.focus();
+                return;
+            }
+            input.value = item.value;
+            dirty = false;
+            setSelected([item.value]);
+            closeList();
+        };
+        const commitTyped = () => {
+            const rows = items();
+            if (highlight >= 0 && highlight < rows.length) {
+                activate(rows[highlight]);
+                return;
+            }
+            const text = input.value.trim();
+            if (!text)
+                return;
+            activate({ label: text, value: text, create: true });
+        };
+        input.addEventListener("focus", () => {
+            dirty = false;
+            openList();
+        });
+        // 点控件空白处也能开候选（不用精确点到输入框）。
+        combo.addEventListener("click", (event) => {
+            const target = event.target;
+            if (target === combo || target === chips)
+                input.focus();
+        });
+        input.addEventListener("input", () => {
+            dirty = true;
+            highlight = -1;
+            openList();
+        });
+        input.addEventListener("keydown", (event) => {
+            const rows = items();
+            if (event.key === "ArrowDown") {
+                event.preventDefault();
+                if (!open)
+                    openList();
+                highlight = rows.length === 0 ? -1 : Math.min(highlight + 1, rows.length - 1);
+                renderList();
+                return;
+            }
+            if (event.key === "ArrowUp") {
+                event.preventDefault();
+                highlight = Math.max(highlight - 1, -1);
+                renderList();
+                return;
+            }
+            if (event.key === "Enter") {
+                event.preventDefault();
+                commitTyped();
+                return;
+            }
+            if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                closeList();
+                return;
+            }
+            if (event.key === "Backspace" && multi && input.value === "" && selected.length > 0) {
+                setSelected(selected.slice(0, -1));
+            }
+        });
+        input.addEventListener("blur", () => {
+            var _a;
+            // 失焦即提交已输入的内容（多选/数值类都允许直接打字）。
+            const text = input.value.trim();
+            if (multi) {
+                if (text && !selected.includes(text)) {
+                    setSelected([...selected, text]);
+                    input.value = "";
+                }
+            }
+            else if (text !== ((_a = selected[0]) !== null && _a !== void 0 ? _a : "")) {
+                selected = text ? [text] : [];
+                onChange(selected);
+            }
+            closeList();
+        });
+        renderChips();
+    }
+    // ------------------------------------------------------------- generation
+    renderGeneration(container) {
+        const filter = this.settings.generationFilter;
+        const row = container.createDiv({ cls: "eo-filter-row eo-filter-generation" });
+        const modeSelect = row.createEl("select", {
+            attr: { "aria-label": "最近生成筛选" },
+        });
+        const modes = [
+            ["off", "不限"],
+            ["stale", "≥ N 天未生成"],
+            ["fresh", "N 天内生成过"],
+            ["never", "从未生成"],
+        ];
+        for (const [value, label] of modes) {
+            modeSelect.createEl("option", { value, text: label });
+        }
+        modeSelect.value = filter.mode;
+        modeSelect.addEventListener("change", () => {
+            filter.mode = modeSelect.value;
+            this.notify();
+            this.redraw();
+        });
+        if (filter.mode === "stale" || filter.mode === "fresh") {
+            const daysInput = row.createEl("input", {
+                type: "number",
+                value: String(filter.days),
+                cls: "eo-generation-days",
+                attr: { min: "0.5", step: "0.5", "aria-label": "天数" },
+            });
+            daysInput.addEventListener("change", () => {
+                const parsed = Number(daysInput.value);
+                filter.days = Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+                this.notify();
+            });
+            row.createSpan({ text: "天" });
+        }
+        if (filter.mode === "stale") {
+            const label = row.createEl("label", { cls: "eo-filter-inline" });
+            const checkbox = label.createEl("input", { type: "checkbox" });
+            checkbox.checked = filter.includeNever;
+            checkbox.addEventListener("change", () => {
+                filter.includeNever = checkbox.checked;
+                this.notify();
+            });
+            label.createSpan({ text: "包含从未生成" });
+        }
+        const quick = container.createDiv({ cls: "eo-filter-presets" });
+        const addQuick = (label, next) => {
+            quick.createEl("button", { text: label }).addEventListener("click", () => {
+                this.settings.generationFilter = { ...next };
+                this.notify();
+                this.redraw();
+            });
+        };
+        addQuick("今日待开发", { mode: "stale", days: 1, includeNever: true });
+        addQuick("24h 内已生成", { mode: "fresh", days: 1, includeNever: true });
+        addQuick("不限", { mode: "off", days: 1, includeNever: true });
+        container.createDiv({
+            cls: "eo-muted",
+            text: "生成时间由 AI 开发信息文件推导，Base 原生筛选看不到。",
+        });
+    }
+    clearAll() {
+        this.settings.builtinFilters.conditions = [];
+        this.settings.generationFilter = { mode: "off", days: 1, includeNever: true };
+        this.notify();
+        this.redraw();
+    }
+}
+exports.FilterModal = FilterModal;
 
 };
 __modules["src/obsidian/modals/language.ts"] = function(module, exports, require) {
@@ -16838,10 +17230,6 @@ class EmailOutreachSettingTab extends obsidian_1.PluginSettingTab {
             console.log("[email-outreach] 自检报告\n" + report);
         }));
         new obsidian_1.Setting(containerEl)
-            .setName("示例 Base")
-            .setDesc("生成一个包含本插件视图的 .base 文件。")
-            .addButton((button) => button.setButtonText("生成").onClick(() => this.host.openBaseStarter()));
-        new obsidian_1.Setting(containerEl)
             .setName("已选客户")
             .setDesc(`当前已选 ${this.host.getSelected().size} 家。`)
             .addButton((button) => button.setButtonText("清空已选").onClick(() => {
@@ -17506,8 +17894,7 @@ exports.DEFAULT_SETTINGS = {
     writeCustomerLink: true,
     workbenchMode: "bases",
     builtinColumns: null,
-    builtinFilters: { conditions: [], showExcluded: false },
-    builtinFiltersCollapsed: false,
+    builtinFilters: { conditions: [] },
     builtinSort: null,
     columnWidths: { customers: {}, emails: {} },
     truncateBodyChars: 6000,
@@ -18679,6 +19066,7 @@ const run_bar_1 = require("src/obsidian/run-bar.ts");
 const contact_counts_1 = require("src/obsidian/contact-counts.ts");
 const run_status_1 = require("src/core/run-status.ts");
 const columns_1 = require("src/obsidian/modals/columns.ts");
+const filter_1 = require("src/obsidian/modals/filter.ts");
 const dev_status_cell_1 = require("src/obsidian/dev-status-cell.ts");
 const scroll_preserve_1 = require("src/obsidian/scroll-preserve.ts");
 const DEFAULT_COLUMNS = [
@@ -18716,8 +19104,6 @@ function compareValues(a, b) {
 class WorkbenchView extends obsidian_1.ItemView {
     constructor(leaf, plugin) {
         super(leaf);
-        /** 重新渲染筛选框后保持值选择器展开。 */
-        this.openValuePicker = null;
         /** 每次重绘递增；异步补联系人数量时用它丢弃过期结果。 */
         this.renderToken = 0;
         /** 当前表格的控制器：重绘前断开列宽 ResizeObserver。 */
@@ -18780,12 +19166,22 @@ class WorkbenchView extends obsidian_1.ItemView {
             void this.openColumnsModal(records);
         });
         addButton("邮件列表", () => plugin.openEmailList());
-        addButton("生成示例 Base", () => plugin.openBaseStarter());
-        const collapsed = plugin.settings.builtinFiltersCollapsed;
-        const filterBox = container.createDiv({
-            cls: collapsed ? "eo-filter-box eo-filter-collapsed" : "eo-filter-box",
+        // 筛选不再铺在工作台上：一个按钮 + 一行摘要，点开弹窗。
+        const filterRow = container.createDiv({ cls: "eo-filter-summary-row" });
+        const activeConditions = (0, filters_1.countActiveConditions)(plugin.settings.builtinFilters);
+        filterRow
+            .createEl("button", {
+            cls: activeConditions > 0 ? "eo-filter-open active" : "eo-filter-open",
+            text: activeConditions > 0 ? `筛选 (${activeConditions})` : "筛选",
+            attr: { "aria-label": "打开筛选弹窗" },
+        })
+            .addEventListener("click", () => {
+            void this.openFilterModal(records);
         });
-        this.renderFilters(filterBox, records);
+        filterRow.createSpan({
+            cls: "eo-muted eo-filter-summary",
+            text: this.filterSummaryText(),
+        });
         // 最近生成时间来自 AI 开发信息文件。一次渲染只建一次索引，
         // 并且必须用全量客户，否则 basename 唯一性判断会失真。
         const generation = plugin.getGenerationReport();
@@ -18880,7 +19276,7 @@ class WorkbenchView extends obsidian_1.ItemView {
         if (generation.unmatchedFiles.length > 0) {
             infoParts.push(`有 ${generation.unmatchedFiles.length} 个 AI 文件无法对应客户`);
         }
-        infoParts.push(`筛选：${(0, generation_1.describeGenerationFilter)(plugin.settings.generationFilter)}`);
+        infoParts.push(`筛选：${this.filterSummaryText()}`);
         infoParts.push(`排序：${this.sortState
             ? `${this.sortState.key === dev_status_cell_1.DEV_STATUS_COLUMN_ID ? "开发状态" : this.sortState.key} ${this.sortState.dir === 1 ? "升序" : "降序"}`
             : "默认"}`);
@@ -18997,325 +19393,19 @@ class WorkbenchView extends obsidian_1.ItemView {
         }
         return columns;
     }
-    /** 「最近生成」筛选：与属性条件相互独立（AND），两个视图共用同一份设置。 */
-    renderGenerationRow(box) {
-        const plugin = this.plugin;
-        const filter = plugin.settings.generationFilter;
-        const row = box.createDiv({ cls: "eo-filter-row eo-filter-generation" });
-        row.createSpan({ cls: "eo-filter-label", text: "最近生成" });
-        const modeSelect = row.createEl("select", {
-            attr: { "aria-label": "最近生成筛选" },
-        });
-        const modes = [
-            ["off", "不限"],
-            ["stale", "≥ N 天未生成"],
-            ["fresh", "N 天内生成过"],
-            ["never", "从未生成"],
-        ];
-        for (const [value, label] of modes) {
-            modeSelect.createEl("option", { value, text: label });
-        }
-        modeSelect.value = filter.mode;
-        modeSelect.addEventListener("change", () => {
-            filter.mode = modeSelect.value;
-            void plugin.saveSettings();
-            this.render();
-        });
-        if (filter.mode === "stale" || filter.mode === "fresh") {
-            const daysInput = row.createEl("input", {
-                type: "number",
-                value: String(filter.days),
-                cls: "eo-generation-days",
-                attr: { min: "0.5", step: "0.5", "aria-label": "天数" },
-            });
-            daysInput.addEventListener("change", () => {
-                const parsed = Number(daysInput.value);
-                filter.days = Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
-                void plugin.saveSettings();
-                this.render();
-            });
-            row.createSpan({ text: "天" });
-        }
-        if (filter.mode === "stale") {
-            const label = row.createEl("label", { cls: "eo-filter-excluded" });
-            const checkbox = label.createEl("input", { type: "checkbox" });
-            checkbox.checked = filter.includeNever;
-            checkbox.addEventListener("change", () => {
-                filter.includeNever = checkbox.checked;
-                void plugin.saveSettings();
-                this.render();
-            });
-            label.createSpan({ text: "包含从未生成" });
-        }
-        const quick = row.createDiv({ cls: "eo-filter-presets eo-generation-presets" });
-        const addQuick = (label, next) => {
-            quick.createEl("button", { text: label }).addEventListener("click", () => {
-                plugin.settings.generationFilter = { ...next };
-                void plugin.saveSettings();
-                this.render();
-            });
-        };
-        addQuick("今日待开发", { mode: "stale", days: 1, includeNever: true });
-        addQuick("24h 内已生成", { mode: "fresh", days: 1, includeNever: true });
-        addQuick("不限", { mode: "off", days: 1, includeNever: true });
-        row.createSpan({
-            cls: "eo-muted",
-            text: "（由 AI 开发信息文件推导，Base 原生筛选看不到）",
-        });
+    filterSummaryText() {
+        return `${(0, filters_1.describeFilterConfig)(this.plugin.settings.builtinFilters)} · 最近生成：${(0, generation_1.describeGenerationFilter)(this.plugin.settings.generationFilter)}`;
     }
-    renderFilters(box, records) {
-        const plugin = this.plugin;
-        const config = plugin.settings.builtinFilters;
-        const keys = (0, filters_1.collectPropertyKeys)(records);
-        const collapsed = plugin.settings.builtinFiltersCollapsed;
-        const head = box.createDiv({ cls: "eo-filter-head" });
-        const toggle = head.createEl("button", {
-            cls: "eo-filter-toggle",
-            text: `${collapsed ? "▸" : "▾"} 筛选条件`,
-            attr: {
-                "aria-expanded": collapsed ? "false" : "true",
-                "aria-label": collapsed ? "展开筛选条件" : "折叠筛选条件",
+    async openFilterModal(records) {
+        const modal = new filter_1.FilterModal(this.appRef, {
+            settings: this.plugin.settings,
+            records,
+            onChange: () => {
+                void this.plugin.saveSettings();
+                this.refresh();
             },
         });
-        toggle.addEventListener("click", () => {
-            plugin.settings.builtinFiltersCollapsed = !collapsed;
-            void plugin.saveSettings();
-            this.render();
-        });
-        if (collapsed) {
-            head.createSpan({
-                cls: "eo-filter-summary",
-                text: `${(0, filters_1.describeFilterConfig)(config)} · 最近生成：${(0, generation_1.describeGenerationFilter)(plugin.settings.generationFilter)}`,
-            });
-            return;
-        }
-        const presets = head.createDiv({ cls: "eo-filter-presets" });
-        const addPreset = (label, condition) => {
-            presets
-                .createEl("button", { text: label })
-                .addEventListener("click", () => {
-                config.conditions = condition ? [condition] : [];
-                // 「清空」同时把生成时间筛选恢复为「不限」。
-                if (!condition) {
-                    plugin.settings.generationFilter = {
-                        mode: "off",
-                        days: 1,
-                        includeNever: true,
-                    };
-                }
-                void plugin.saveSettings();
-                this.render();
-            });
-        };
-        addPreset("五星", { key: "tags", op: "contains", value: "五星" });
-        addPreset("开发触达", { key: "tags", op: "contains", value: "开发触达" });
-        addPreset("fit ≥ 8", { key: "fit", op: "gt", value: "7.5" });
-        addPreset("待开发", { key: "进度", op: "contains", value: "1.待开发" });
-        addPreset("清空", null);
-        const showExcludedLabel = head.createEl("label", {
-            cls: "eo-filter-excluded",
-        });
-        const showExcluded = showExcludedLabel.createEl("input", {
-            type: "checkbox",
-        });
-        showExcluded.checked = config.showExcluded;
-        showExcluded.addEventListener("change", () => {
-            config.showExcluded = showExcluded.checked;
-            void plugin.saveSettings();
-            this.render();
-        });
-        showExcludedLabel.createSpan({ text: "显示已排除（公海/共享等）" });
-        this.renderGenerationRow(box);
-        const conditionsEl = box.createDiv({ cls: "eo-filter-conditions" });
-        config.conditions.forEach((condition, index) => {
-            const row = conditionsEl.createDiv({ cls: "eo-filter-row" });
-            const keySelect = row.createEl("select");
-            keySelect.createEl("option", { value: "", text: "选择属性" });
-            for (const key of keys) {
-                keySelect.createEl("option", { value: key, text: key });
-            }
-            keySelect.value = condition.key;
-            keySelect.addEventListener("change", () => {
-                condition.key = keySelect.value;
-                void plugin.saveSettings();
-                this.render();
-            });
-            const opSelect = row.createEl("select");
-            for (const [op, label] of Object.entries(filters_1.FILTER_OP_LABELS)) {
-                opSelect.createEl("option", { value: op, text: label });
-            }
-            opSelect.value = condition.op;
-            opSelect.addEventListener("change", () => {
-                var _a;
-                const nextOp = opSelect.value;
-                const previousValues = (0, filters_1.conditionValues)(condition);
-                condition.op = nextOp;
-                if ((0, filters_1.supportsMultipleValues)(nextOp)) {
-                    if (previousValues.length > 0) {
-                        condition.values = previousValues;
-                        condition.value = "";
-                    }
-                }
-                else if (nextOp === "gt" ||
-                    nextOp === "lt" ||
-                    nextOp === "between") {
-                    condition.value = (_a = previousValues[0]) !== null && _a !== void 0 ? _a : condition.value;
-                    condition.values = undefined;
-                }
-                void plugin.saveSettings();
-                this.render();
-            });
-            this.renderFilterValue(row, condition, records, index);
-            row
-                .createEl("button", { text: "×" })
-                .addEventListener("click", () => {
-                config.conditions.splice(index, 1);
-                void plugin.saveSettings();
-                this.render();
-            });
-        });
-        box.createEl("button", { text: "+ 添加条件" }).addEventListener("click", () => {
-            config.conditions.push({ key: "", op: "eq", value: "" });
-            void plugin.saveSettings();
-            this.render();
-        });
-    }
-    renderFilterValue(row, condition, records, index) {
-        if (condition.op === "empty" || condition.op === "not_empty")
-            return;
-        if ((0, filters_1.supportsMultipleValues)(condition.op)) {
-            this.renderMultiValueFilter(row, condition, records, index);
-            return;
-        }
-        this.renderSingleValueFilter(row, condition, records, index);
-    }
-    /** 文本类条件：同一个属性可以选多个值，任一命中即可。 */
-    renderMultiValueFilter(row, condition, records, index) {
-        const values = (0, filters_1.conditionValues)(condition);
-        const wrap = row.createDiv({ cls: "eo-filter-values" });
-        if (values.length > 0) {
-            const chips = wrap.createDiv({ cls: "eo-filter-chips" });
-            for (const value of values) {
-                const chip = chips.createSpan({ cls: "eo-filter-chip" });
-                chip.createSpan({ text: value });
-                chip
-                    .createEl("button", {
-                    cls: "eo-filter-chip-remove",
-                    text: "×",
-                    attr: { type: "button", "aria-label": `移除 ${value}` },
-                })
-                    .addEventListener("click", () => {
-                    this.setConditionValues(condition, (0, filters_1.conditionValues)(condition).filter((item) => item !== value));
-                });
-            }
-        }
-        const suggestions = (0, filters_1.distinctValues)(records, condition.key);
-        if (suggestions.length > 0) {
-            const details = wrap.createEl("details", { cls: "eo-filter-picker" });
-            details.open = this.openValuePicker === condition;
-            details.addEventListener("toggle", () => {
-                if (details.open)
-                    this.openValuePicker = condition;
-                else if (this.openValuePicker === condition) {
-                    this.openValuePicker = null;
-                }
-            });
-            details.createEl("summary", {
-                text: values.length > 0
-                    ? `选择值（已选 ${values.length}）`
-                    : "选择值",
-            });
-            const list = details.createDiv({ cls: "eo-filter-picker-list" });
-            const selected = new Set(values.map((value) => value.toLowerCase()));
-            for (const suggestion of suggestions) {
-                const option = list.createEl("label", { cls: "eo-filter-option" });
-                const checkbox = option.createEl("input", { type: "checkbox" });
-                checkbox.checked = selected.has(suggestion.toLowerCase());
-                checkbox.addEventListener("change", () => {
-                    const next = (0, filters_1.conditionValues)(condition).filter((value) => value.toLowerCase() !== suggestion.toLowerCase());
-                    if (checkbox.checked)
-                        next.push(suggestion);
-                    this.setConditionValues(condition, next);
-                });
-                option.createSpan({ text: suggestion });
-            }
-        }
-        const listId = `eo-values-${index}`;
-        const attr = {
-            placeholder: values.length > 0
-                ? "继续输入值，回车添加"
-                : "输入或选择值，可添加多个",
-        };
-        if (suggestions.length > 0)
-            attr.list = listId;
-        const input = wrap.createEl("input", { type: "text", attr });
-        if (suggestions.length > 0) {
-            const datalist = wrap.createEl("datalist", { attr: { id: listId } });
-            for (const suggestion of suggestions) {
-                datalist.createEl("option", { value: suggestion });
-            }
-        }
-        const commit = () => {
-            const raw = input.value.trim();
-            if (!raw)
-                return;
-            const current = (0, filters_1.conditionValues)(condition);
-            if (current.some((value) => value.toLowerCase() === raw.toLowerCase())) {
-                input.value = "";
-                return;
-            }
-            this.setConditionValues(condition, [...current, raw]);
-        };
-        input.addEventListener("change", commit);
-        input.addEventListener("keydown", (event) => {
-            if (event.key === "Enter") {
-                event.preventDefault();
-                commit();
-            }
-        });
-    }
-    /** 数值/区间条件仍然只有一个值。 */
-    renderSingleValueFilter(row, condition, records, index) {
-        var _a, _b;
-        const value = (_a = (0, filters_1.conditionValues)(condition)[0]) !== null && _a !== void 0 ? _a : condition.value;
-        const valueInput = row.createEl("input", {
-            type: "text",
-            value,
-            attr: { placeholder: "值" },
-        });
-        const suggestions = (0, filters_1.distinctValues)(records, condition.key);
-        if (suggestions.length > 0) {
-            const listId = `eo-values-${index}`;
-            valueInput.setAttr("list", listId);
-            const datalist = row.createEl("datalist", { attr: { id: listId } });
-            for (const suggestion of suggestions) {
-                datalist.createEl("option", { value: suggestion });
-            }
-        }
-        valueInput.addEventListener("change", () => {
-            condition.value = valueInput.value;
-            condition.values = undefined;
-            void this.plugin.saveSettings();
-            this.render();
-        });
-        if (condition.op === "between") {
-            const second = row.createEl("input", {
-                type: "text",
-                value: (_b = condition.value2) !== null && _b !== void 0 ? _b : "",
-                attr: { placeholder: "上限" },
-            });
-            second.addEventListener("change", () => {
-                condition.value2 = second.value;
-                void this.plugin.saveSettings();
-                this.render();
-            });
-        }
-    }
-    setConditionValues(condition, values) {
-        condition.values = values;
-        condition.value = "";
-        void this.plugin.saveSettings();
-        this.render();
+        modal.open();
     }
     async openColumnsModal(records) {
         var _a;

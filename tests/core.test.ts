@@ -2,9 +2,11 @@ import {
 	applyFilters,
 	collectPropertyKeys,
 	conditionValues,
+	countActiveConditions,
 	describeFilterCondition,
 	describeFilterConfig,
 	distinctValues,
+	pickFilterSuggestions,
 	inferPropertyType,
 	isExcluded,
 	supportsMultipleValues,
@@ -67,7 +69,7 @@ const records: CustomerRecord[] = [
 ];
 
 suite("filters");
-test("筛选摘要：多值、空值、区间与显示已排除", () => {
+test("筛选摘要：多值、空值、区间", () => {
 	assertEqual(
 		describeFilterCondition({ key: "tags", op: "contains", values: ["五星", "开发触达"], value: "" }),
 		"tags 包含 五星 / 开发触达",
@@ -83,39 +85,46 @@ test("筛选摘要：多值、空值、区间与显示已排除", () => {
 		"fit 区间 3 ~ 8",
 		"区间用波浪号",
 	);
-	assertEqual(describeFilterConfig({ conditions: [], showExcluded: false }), "无属性条件", "空配置");
+	assertEqual(describeFilterConfig({ conditions: [] }), "无属性条件", "空配置");
 	assertEqual(
 		describeFilterConfig({
 			conditions: [
 				{ key: "", op: "eq", value: "x" },
 				{ key: "地区", op: "eq", values: ["美国", "德国"], value: "" },
 			],
-			showExcluded: true,
 		}),
-		"地区 等于 美国 / 德国；显示已排除",
-		"忽略未选属性的条件并追加已排除",
+		"地区 等于 美国 / 德国",
+		"忽略未选属性的条件",
+	);
+	assertEqual(
+		countActiveConditions({
+			conditions: [
+				{ key: "", op: "eq", value: "x" },
+				{ key: "地区", op: "eq", values: ["美国"], value: "" },
+			],
+		}),
+		1,
+		"生效条件条数不计未选属性的空行",
 	);
 });
 test("default exclusion hides 公海/共享", () => {
 	const rules = { tags: ["公海", "共享"], progressPrefixes: [] };
 	assert(isExcluded(records[2]!, rules), "公海应被排除");
 	assert(isExcluded(records[3]!, rules), "共享应被排除");
-	const { included, excluded } = applyFilters(
-		records,
-		{ conditions: [], showExcluded: false },
-		rules,
-	);
+	const { included, excluded } = applyFilters(records, { conditions: [] }, rules);
 	assertEqual(included.length, 2, "保留两个");
 	assertEqual(excluded.length, 2, "排除两个");
 });
 
-test("showExcluded overrides the exclusion", () => {
-	const { included } = applyFilters(
+test("公海/共享固定排除，没有开关", () => {
+	// 属性条件命中公海客户也不显示：排除规则先于结果生效。
+	const { included, excluded } = applyFilters(
 		records,
-		{ conditions: [], showExcluded: true },
+		{ conditions: [{ key: "tags", op: "contains", value: "公海" }] },
 		{ tags: ["公海", "共享"], progressPrefixes: [] },
 	);
-	assertEqual(included.length, 4, "显示全部");
+	assertEqual(included.length, 0, "公海客户不会进入结果");
+	assertEqual(excluded.length, 1, "命中条件的公海客户仍计入已排除");
 });
 
 test("numeric and text conditions combine with AND", () => {
@@ -127,7 +136,6 @@ test("numeric and text conditions combine with AND", () => {
 				{ key: "fit", op: "gt", value: "9" },
 				{ key: "risk", op: "between", value: "1", value2: "4" },
 			],
-			showExcluded: true,
 		},
 		{ tags: [], progressPrefixes: [] },
 	);
@@ -142,7 +150,6 @@ test("multiple values on one property match with OR", () => {
 			conditions: [
 				{ key: "地区", op: "eq", value: "", values: ["美国", "俄罗斯"] },
 			],
-			showExcluded: true,
 		},
 		rules,
 	);
@@ -158,7 +165,6 @@ test("multiple values on one property match with OR", () => {
 			conditions: [
 				{ key: "tags", op: "contains", value: "", values: ["公海", "五星"] },
 			],
-			showExcluded: true,
 		},
 		rules,
 	);
@@ -170,7 +176,6 @@ test("multiple values on one property match with OR", () => {
 			conditions: [
 				{ key: "地区", op: "neq", value: "", values: ["美国", "德国"] },
 			],
-			showExcluded: true,
 		},
 		rules,
 	);
@@ -186,7 +191,6 @@ test("multiple-value conditions still accept legacy single values", () => {
 		records,
 		{
 			conditions: [{ key: "地区", op: "eq", value: "美国" }],
-			showExcluded: true,
 		},
 		{ tags: [], progressPrefixes: [] },
 	);
@@ -209,6 +213,29 @@ test("multiple-value conditions still accept legacy single values", () => {
 	);
 	assert(supportsMultipleValues("contains"), "包含支持多值");
 	assert(!supportsMultipleValues("gt"), "数值比较不支持多值");
+});
+
+test("值选择候选：过滤、排除已选、可新建值", () => {
+	const suggestions = ["美国", "俄罗斯", "德国"];
+	const all = pickFilterSuggestions(suggestions, "", []);
+	assertEqual(all.matches, suggestions, "空输入列出全部候选");
+	assertEqual(all.createValue, null, "空输入不给新建值");
+
+	const filtered = pickFilterSuggestions(suggestions, "美", []);
+	assertEqual(filtered.matches, ["美国"], "按输入模糊过滤");
+	assertEqual(filtered.createValue, "美", "输入不等于任何候选时可新建");
+
+	const picked = pickFilterSuggestions(suggestions, "", ["美国"]);
+	assertEqual(picked.matches, ["俄罗斯", "德国"], "已选值不再当候选");
+	assertEqual(picked.createValue, null, "空输入仍不给新建值");
+
+	const existing = pickFilterSuggestions(suggestions, "德国", []);
+	assertEqual(existing.matches, ["德国"], "输入命中已有值");
+	assertEqual(existing.createValue, null, "已命中的值不重复新建");
+
+	const already = pickFilterSuggestions(suggestions, "美国", ["美国"]);
+	assertEqual(already.matches, [], "已选值不在候选里");
+	assertEqual(already.createValue, null, "已选值也不能重复新建");
 });
 
 suite("filters with generation");
@@ -243,7 +270,7 @@ test("生成时间筛选与属性条件叠加，并统计隐藏数", () => {
 
 	const result = applyFilters(
 		records,
-		{ conditions: [], showExcluded: false },
+		{ conditions: [] },
 		{ tags: ["公海", "共享"], progressPrefixes: [] },
 		{
 			generation: {
@@ -262,12 +289,13 @@ test("生成时间筛选与属性条件叠加，并统计隐藏数", () => {
 	assertEqual(result.excluded.length, 2, "公海/共享仍单独计数");
 });
 
-test("showExcluded 时生成时间同样生效", () => {
+test("生成时间只作用于没被排除的客户", () => {
 	const byPath = new Map<string, CustomerGeneration | undefined>();
+	// 刚生成的客户带公海标签：即使生成时间命中也不会显示。
 	byPath.set(records[2]!.path, generationOf(records[2]!.path, 3600000));
 	const result = applyFilters(
 		records,
-		{ conditions: [], showExcluded: true },
+		{ conditions: [] },
 		{ tags: ["公海", "共享"], progressPrefixes: [] },
 		{
 			generation: {
@@ -277,12 +305,9 @@ test("showExcluded 时生成时间同样生效", () => {
 			},
 		},
 	);
-	assertEqual(
-		result.included.map((item) => item.name),
-		["lablte.ru"],
-		"显示已排除时也能按生成时间筛",
-	);
-	assertEqual(result.hiddenByGeneration, 3, "其余客户被隐藏");
+	assertEqual(result.included.length, 0, "公海客户被排除后不参与生成时间筛选");
+	assertEqual(result.excluded.length, 2, "公海/共享计入已排除");
+	assertEqual(result.hiddenByGeneration, 2, "剩下两个没生成过的被生成时间隐藏");
 });
 
 suite("filters");
