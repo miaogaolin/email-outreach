@@ -6,6 +6,7 @@ import {
 import {
 	advanceBounceCursor,
 	bounceAccountKey,
+	bounceScanCursor,
 	clampBounceLookbackDays,
 	emptyBounceCheckState,
 	firstLookbackDate,
@@ -257,6 +258,66 @@ test("纯文本兜底仍然不标记临时错误与发件侧拒收", () => {
 	assertEqual(parseBounceReport(spacing).length, 0, "发件侧拒收不标记");
 });
 
+test("纯文本退信：base64 + gb2312 编码的中文退信（网易企业邮常见）", () => {
+	const ndr = [
+		"From: postmaster@ppemax.com",
+		"To: sales8@ppemax.com",
+		"Subject: =?gbk?B?z7XNs83L0MU=?=",
+		"MIME-Version: 1.0",
+		"Content-Type: text/plain; charset=\"gb2312\"",
+		"Content-Transfer-Encoding: base64",
+		"",
+		"xPq6w6OhDQoNCsT6t6LLzbXE08q8/s7et6jLzbTvo6zUrdLyyOfPwqO6DQrK1bz+yMujumhvbGl2",
+		"aWVyaUBhdmVjc2VjdXJpdGUuY29tLmFyDQrNy9DF1K3S8qO6sunRr7K7tb3K1bz+0/K1xE1YvMfC",
+		"vA0K",
+		"",
+	].join("\r\n");
+	assertEqual(isBounceMessage(ndr), true, "编码过的 Subject 也能认出是退信");
+	const entries = parseBounceReport(ndr);
+	assertEqual(entries.length, 1, "认出一条");
+	assertEqual(entries[0]!.address, "holivieri@avecsecurite.com.ar", "地址");
+	assertEqual(entries[0]!.status, "失效", "MX 查询失败归失效");
+});
+
+test("纯文本退信：quoted-printable 与 HTML 部分也能认", () => {
+	const qp = [
+		"From: postmaster@ppemax.com",
+		"Subject: 系统退信",
+		"Content-Type: text/plain; charset=utf-8",
+		"Content-Transfer-Encoding: quoted-printable",
+		"",
+		"=E6=94=B6=E4=BB=B6=E4=BA=BA=EF=BC=9Aholivieri@avecsecurite.com.ar",
+		"=E9=80=80=E4=BF=A1=E5=8E=9F=E5=9B=A0=EF=BC=9A=E6=9F=A5=E8=AF=A2=E4=B8=8D=",
+		"=E5=88=B0=E6=94=B6=E4=BB=B6=E5=9F=9F=E7=9A=84MX=E8=AE=B0=E5=BD=95",
+		"",
+	].join("\r\n");
+	const qpEntries = parseBounceReport(qp);
+	assertEqual(qpEntries.length, 1, "quoted-printable 认出一条");
+	assertEqual(qpEntries[0]!.address, "holivieri@avecsecurite.com.ar", "qp 地址");
+	assertEqual(qpEntries[0]!.status, "失效", "qp 状态");
+
+	const html = [
+		"From: postmaster@ppemax.com",
+		"Subject: 系统退信",
+		'Content-Type: multipart/alternative; boundary="B2"',
+		"",
+		"--B2",
+		'Content-Type: text/html; charset="utf-8"',
+		"Content-Transfer-Encoding: base64",
+		"",
+		"PGh0bWw+PGJvZHk+PHA+5oKo5aW977yaPC9wPjxwPuaUtuS7tuS6uu+8mmhvbGl2aWVyaUBhdmVj",
+		"c2VjdXJpdGUuY29tLmFyPC9wPjxwPumAgOS/oeWOn+WboO+8muafpeivouS4jeWIsOaUtuS7tuWf",
+		"n+eahE1Y6K6w5b2VPC9wPjwvYm9keT48L2h0bWw+",
+		"",
+		"--B2--",
+		"",
+	].join("\r\n");
+	const htmlEntries = parseBounceReport(html);
+	assertEqual(htmlEntries.length, 1, "HTML 部分认出一条");
+	assertEqual(htmlEntries[0]!.address, "holivieri@avecsecurite.com.ar", "html 地址");
+	assertEqual(htmlEntries[0]!.status, "失效", "html 状态");
+});
+
 test("同一地址只保留第一条判定", () => {
 	const ndr = [
 		"From: MAILER-DAEMON@example.com",
@@ -289,6 +350,17 @@ test("进度文件解析容错与推进", () => {
 	assertEqual(key, "zoe@163.com@imap.163.com", "账号键");
 	assertEqual(nextUidCursor(state, key), 43, "从 lastUid+1 起查");
 	assertEqual(nextUidCursor(state, "other@x"), null, "没记录返回 null（首次用 SINCE）");
+	// 手动检查按回溯窗口重扫，不看 lastUid 进度；自动检查接着进度往下。
+	assertEqual(
+		bounceScanCursor(state, key, true),
+		null,
+		"手动检查忽略进度（能重认之前漏判的退信）",
+	);
+	assertEqual(
+		bounceScanCursor(state, key, false),
+		43,
+		"自动检查接着进度",
+	);
 
 	const advanced = advanceBounceCursor(state, key, 50);
 	assertEqual(advanced.accounts[key]?.lastUid, 50, "推进到 50");

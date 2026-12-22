@@ -133,7 +133,7 @@ import {
 	BOUNCE_MAX_MESSAGES_PER_RUN,
 	clampBounceLookbackDays,
 	firstLookbackDate,
-	nextUidCursor,
+	bounceScanCursor,
 	recentlySentRecipients,
 	touchBounceCheck,
 	type SentRecordLike,
@@ -1121,7 +1121,8 @@ export default class EmailOutreachPlugin
 		const candidates = this.bounceCandidates(cutoff);
 		const key = bounceAccountKey(config.username, config.host);
 		const state = await this.state.loadBounceCheckState();
-		const sinceUid = nextUidCursor(state, key);
+		// 手动检查按回溯窗口重扫（忽略 lastUid 进度），否则规则修好后之前读过但没认出来的退信永远不会再看。
+		const sinceUid = bounceScanCursor(state, key, options.manual === true);
 		let result;
 		try {
 			result = await fetchInboxMessages(

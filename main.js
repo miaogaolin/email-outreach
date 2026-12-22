@@ -892,7 +892,8 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         const candidates = this.bounceCandidates(cutoff);
         const key = (0, bounce_state_1.bounceAccountKey)(config.username, config.host);
         const state = await this.state.loadBounceCheckState();
-        const sinceUid = (0, bounce_state_1.nextUidCursor)(state, key);
+        // 手动检查按回溯窗口重扫（忽略 lastUid 进度），否则规则修好后之前读过但没认出来的退信永远不会再看。
+        const sinceUid = (0, bounce_state_1.bounceScanCursor)(state, key, options.manual === true);
         let result;
         try {
             result = await (0, imap_1.fetchInboxMessages)(await (0, imap_transport_1.createImapTransport)(config), config, {
@@ -4598,6 +4599,7 @@ exports.isBounceMessage = isBounceMessage;
 exports.dsnStatusToStatus = dsnStatusToStatus;
 exports.parseBounceReport = parseBounceReport;
 const bounce_rules_1 = require("src/core/bounce-rules.ts");
+const mime_text_1 = require("src/core/mime-text.ts");
 /** 邮件看起来是不是退信（收件人不可达通知）。 */
 function isBounceMessage(raw) {
     var _a;
@@ -4608,11 +4610,17 @@ function isBounceMessage(raw) {
         return true;
     }
     const head = (_a = text.split(/\r?\n\r?\n/)[0]) !== null && _a !== void 0 ? _a : "";
-    if (/^\s*from:.*(mailer-daemon|mail-daemon|postmaster|noreply-dsn|bounce)/im.test(head)) {
+    // 信头（尤其是 RFC2047 编码的 Subject，如 `=?gbk?B?…?=` 的「系统退信」）
+    // 解开后再判断，否则中文退信会被当成普通邮件。
+    const decodedHead = (0, mime_text_1.decodedHeaderText)(text);
+    if (/^\s*from:.*(mailer-daemon|mail-daemon|postmaster|noreply-dsn|bounce)/im.test(decodedHead)) {
         return true;
     }
-    if (/^\s*auto-submitted:\s*auto-replied/im.test(head))
+    if (/^\s*auto-submitted:\s*auto-replied/im.test(decodedHead))
         return true;
+    if (/^\s*subject:.*(undeliver|delivery status notification|mail delivery failed|failure notice|returned mail|退信|投递失败|系统退信)/im.test(decodedHead)) {
+        return true;
+    }
     return /^\s*subject:.*(undeliver|delivery status notification|mail delivery failed|failure notice|returned mail|退信|投递失败|系统退信)/im.test(head);
 }
 /** DSN 的 `Status:` 字段 → 失效状态；4.x 或看不懂返回 null。 */
@@ -4856,7 +4864,13 @@ function parseBounceReport(raw) {
     }
     if (out.length > 0 || records.length > 0)
         return out;
-    for (const entry of fallbackFromText(raw)) {
+    // 纯文本退信正文可能是 base64 / quoted-printable、gbk / utf-8、甚至只有 HTML：
+    // 先取出解码后的文本再扫描，原始内容也保留（兼容未编码的简单退信）。
+    const decodedParts = (0, mime_text_1.extractMimeText)(raw);
+    const scanText = decodedParts.length > 0
+        ? `${raw}\n${decodedParts.join("\n")}`
+        : raw;
+    for (const entry of fallbackFromText(scanText)) {
         push(entry.address, entry.status);
     }
     return out;
@@ -5061,6 +5075,7 @@ exports.bounceAccountKey = bounceAccountKey;
 exports.parseBounceCheckState = parseBounceCheckState;
 exports.serializeBounceCheckState = serializeBounceCheckState;
 exports.nextUidCursor = nextUidCursor;
+exports.bounceScanCursor = bounceScanCursor;
 exports.clampBounceLookbackDays = clampBounceLookbackDays;
 exports.firstLookbackDate = firstLookbackDate;
 exports.recentlySentRecipients = recentlySentRecipients;
@@ -5117,6 +5132,16 @@ function nextUidCursor(state, key) {
     var _a, _b;
     const lastUid = (_b = (_a = state.accounts[key]) === null || _a === void 0 ? void 0 : _a.lastUid) !== null && _b !== void 0 ? _b : 0;
     return lastUid > 0 ? lastUid + 1 : null;
+}
+/**
+ * 本轮实际用的游标：自动检查只看新邮件（接着 `lastUid` 往下）；
+ * 手动「立即检查退信」忽略进度、按回溯窗口重扫一遍，
+ * 这样解析规则修好后能重新认回之前漏判的退信（已标失效的地址仍会被跳过）。
+ */
+function bounceScanCursor(state, key, manual) {
+    if (manual)
+        return null;
+    return nextUidCursor(state, key);
 }
 /** 把「最近多少天」夹到 1–90；非法值回落到默认 7 天。 */
 function clampBounceLookbackDays(value) {
@@ -9295,6 +9320,234 @@ function stripImageEmbeds(markdown) {
             .replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_match, target, alias) => { var _a; return ((_a = alias !== null && alias !== void 0 ? alias : target) !== null && _a !== void 0 ? _a : "").trim(); }));
     }
     return kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+};
+__modules["src/core/mime-text.ts"] = function(module, exports, require) {
+"use strict";
+/**
+ * 极简 MIME 文本解码（只服务于退信识别，不是通用解析器）。
+ *
+ * 退信正文在真实邮箱里经常是 `base64` / `quoted-printable` 编码、`gb2312/gbk`
+ * 字符集，甚至只有 HTML 部分；只按原始文本扫描会什么都抓不到。这里只做三件事：
+ * - 按 `Content-Type` 拆出 `text/*` 部分（支持嵌套 multipart）；
+ * - 按 `Content-Transfer-Encoding` 解 base64 / quoted-printable；
+ * - 按 `charset` 解码字节（优先 `TextDecoder`，不可用时回落 UTF-8），
+ *   并支持 header 里的 RFC2047 encoded-word（`=?gbk?B?…?=`）。
+ *
+ * 纯 TS，不 import "obsidian"，也不依赖 Node 的 Buffer。
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.decodeBytesWithCharset = decodeBytesWithCharset;
+exports.decodeQuotedPrintableToBytes = decodeQuotedPrintableToBytes;
+exports.decodeEncodedWords = decodeEncodedWords;
+exports.stripHtmlTags = stripHtmlTags;
+exports.extractMimeText = extractMimeText;
+exports.decodedHeaderText = decodedHeaderText;
+const base64_1 = require("src/core/base64.ts");
+function latin1Bytes(text) {
+    const bytes = new Uint8Array(text.length);
+    for (let i = 0; i < text.length; i++) {
+        bytes[i] = text.charCodeAt(i) & 0xff;
+    }
+    return bytes;
+}
+function normalizeCharset(value) {
+    const label = (value !== null && value !== void 0 ? value : "")
+        .trim()
+        .toLowerCase()
+        .replace(/^["']|["']$/g, "");
+    if (!label)
+        return "utf-8";
+    if (label === "utf8")
+        return "utf-8";
+    if (label === "gb2312" || label === "gbk" || label === "x-gbk") {
+        return "gbk";
+    }
+    return label;
+}
+/** 字节 + charset → 字符串；不认识的字符集回落 UTF-8，不抛错。 */
+function decodeBytesWithCharset(bytes, charset) {
+    const label = normalizeCharset(charset);
+    try {
+        if (typeof TextDecoder !== "undefined") {
+            return new TextDecoder(label, { fatal: false }).decode(bytes);
+        }
+    }
+    catch (_a) {
+        // TextDecoder 不支持该 label（或极小运行时没有 ICU）：退回 UTF-8。
+    }
+    return (0, base64_1.utf8Decode)(bytes);
+}
+/** quoted-printable → 字节；处理 `=HH` 与软换行 `=` + 换行。 */
+function decodeQuotedPrintableToBytes(text) {
+    const cleaned = (text !== null && text !== void 0 ? text : "").replace(/=[ \t]*\r?\n/g, "");
+    const bytes = [];
+    for (let i = 0; i < cleaned.length; i++) {
+        const char = cleaned[i];
+        if (char === "=" && i + 2 < cleaned.length) {
+            const hex = cleaned.slice(i + 1, i + 3);
+            if (/^[0-9A-Fa-f]{2}$/.test(hex)) {
+                bytes.push(Number.parseInt(hex, 16));
+                i += 2;
+                continue;
+            }
+        }
+        bytes.push(char.charCodeAt(0) & 0xff);
+    }
+    return new Uint8Array(bytes);
+}
+/** 解 header 里的 RFC2047 encoded-word（`=?charset?B/Q?data?=`）。 */
+function decodeEncodedWords(value) {
+    const text = value !== null && value !== void 0 ? value : "";
+    if (!text.includes("=?"))
+        return text;
+    return text
+        .replace(/=\?([^?]+)\?([bBqQ])\?([\s\S]*?)\?=/g, (_match, charset, encoding, data) => {
+        try {
+            const bytes = encoding.toLowerCase() === "b"
+                ? (0, base64_1.base64Decode)(data)
+                : decodeQuotedPrintableToBytes(data.replace(/_/g, " "));
+            return decodeBytesWithCharset(bytes, charset);
+        }
+        catch (_a) {
+            return _match;
+        }
+    })
+        // 相邻 encoded-word 之间的折行/空白按 RFC 2047 应忽略。
+        .replace(/(\?=)\s+(=\?)/g, "$1$2");
+}
+/** 去 HTML 标签、解常见实体，保留换行（退信正文里常见整封 HTML）。 */
+function stripHtmlTags(html) {
+    return (html !== null && html !== void 0 ? html : "")
+        .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
+        .replace(/<br\s*\/?>/gi, "\n")
+        .replace(/<\/(p|div|tr|li|h[1-6]|table|blockquote)>/gi, "\n")
+        .replace(/<[^>]+>/g, " ")
+        .replace(/&nbsp;/gi, " ")
+        .replace(/&lt;/gi, "<")
+        .replace(/&gt;/gi, ">")
+        .replace(/&quot;/gi, '"')
+        .replace(/&#(\d+);/g, (_m, code) => String.fromCodePoint(Number.parseInt(code, 10) || 32))
+        .replace(/&#x([0-9a-f]+);/gi, (_m, code) => String.fromCodePoint(Number.parseInt(code, 16) || 32))
+        .replace(/&amp;/gi, "&");
+}
+function splitHeaderBody(raw) {
+    const text = raw !== null && raw !== void 0 ? raw : "";
+    const match = /\r?\n\r?\n/.exec(text);
+    if (!match || match.index === undefined) {
+        // 没有空行：第一行像 header 就全当 header，否则整段当正文。
+        return /^[!-9;-~]+:/.test(text.trimStart())
+            ? { headerBlock: text, body: "" }
+            : { headerBlock: "", body: text };
+    }
+    return {
+        headerBlock: text.slice(0, match.index),
+        body: text.slice(match.index + match[0].length),
+    };
+}
+function parseHeaders(block) {
+    var _a, _b, _c;
+    const map = new Map();
+    let last = "";
+    for (const line of (block !== null && block !== void 0 ? block : "").replace(/\r\n?/g, "\n").split("\n")) {
+        if (!line)
+            continue;
+        if (/^[ \t]/.test(line) && last) {
+            map.set(last, `${(_a = map.get(last)) !== null && _a !== void 0 ? _a : ""} ${line.trim()}`.trim());
+            continue;
+        }
+        const match = /^([!-9;-~]+)\s*:\s*(.*)$/.exec(line);
+        if (!match)
+            continue;
+        last = ((_b = match[1]) !== null && _b !== void 0 ? _b : "").toLowerCase();
+        map.set(last, ((_c = match[2]) !== null && _c !== void 0 ? _c : "").trim());
+    }
+    return map;
+}
+function parseContentType(value) {
+    var _a, _b, _c;
+    const raw = (value !== null && value !== void 0 ? value : "").trim() || "text/plain";
+    const parts = raw.split(";");
+    const type = ((_a = parts[0]) !== null && _a !== void 0 ? _a : "text/plain").trim().toLowerCase() || "text/plain";
+    let charset;
+    let boundary;
+    for (const part of parts.slice(1)) {
+        const match = /^\s*([\w-]+)\s*=\s*(.*)$/.exec(part);
+        if (!match)
+            continue;
+        const key = ((_b = match[1]) !== null && _b !== void 0 ? _b : "").toLowerCase();
+        const val = ((_c = match[2]) !== null && _c !== void 0 ? _c : "").trim().replace(/^"|"$/g, "");
+        if (key === "charset")
+            charset = val;
+        if (key === "boundary")
+            boundary = val;
+    }
+    return { type, charset, boundary };
+}
+function splitMultipart(body, boundary) {
+    const lines = (body !== null && body !== void 0 ? body : "").replace(/\r\n?/g, "\n").split("\n");
+    const parts = [];
+    let current = null;
+    const separator = `--${boundary}`;
+    for (const line of lines) {
+        const trimmed = line.trimEnd();
+        if (trimmed === separator || trimmed === `${separator}--`) {
+            if (current)
+                parts.push(current.join("\n"));
+            current = trimmed === `${separator}--` ? null : [];
+            continue;
+        }
+        if (current)
+            current.push(line);
+    }
+    if (current)
+        parts.push(current.join("\n"));
+    return parts;
+}
+function decodeTransferEncoding(body, encoding) {
+    const normalized = (encoding !== null && encoding !== void 0 ? encoding : "").trim().toLowerCase();
+    if (normalized === "base64")
+        return (0, base64_1.base64Decode)(body);
+    if (normalized === "quoted-printable") {
+        return decodeQuotedPrintableToBytes(body);
+    }
+    return latin1Bytes(body);
+}
+function collectText(headers, body, out, depth) {
+    var _a;
+    if (depth > 4)
+        return;
+    const contentType = parseContentType(headers.get("content-type"));
+    if (contentType.type.startsWith("multipart/") && contentType.boundary) {
+        for (const chunk of splitMultipart(body, contentType.boundary)) {
+            const { headerBlock, body: partBody } = splitHeaderBody(chunk);
+            collectText(parseHeaders(headerBlock), partBody, out, depth + 1);
+        }
+        return;
+    }
+    if (!contentType.type.startsWith("text/"))
+        return;
+    const bytes = decodeTransferEncoding(body, (_a = headers.get("content-transfer-encoding")) !== null && _a !== void 0 ? _a : "");
+    const text = decodeBytesWithCharset(bytes, contentType.charset);
+    out.push(contentType.type === "text/html" ? stripHtmlTags(text) : text);
+}
+/** 取出邮件里所有 `text/*` 部分并解码成可读文本（按出现顺序）。 */
+function extractMimeText(raw) {
+    const out = [];
+    const { headerBlock, body } = splitHeaderBody(raw);
+    collectText(parseHeaders(headerBlock), body, out, 0);
+    return out;
+}
+/** 解码后的完整信头（每行 `name: value`，encoded-word 已解开）。 */
+function decodedHeaderText(raw) {
+    const { headerBlock } = splitHeaderBody(raw);
+    const headers = parseHeaders(headerBlock);
+    const lines = [];
+    for (const [key, value] of headers) {
+        lines.push(`${key}: ${decodeEncodedWords(value)}`);
+    }
+    return `${lines.join("\n")}\n`;
 }
 
 };

@@ -70,6 +70,20 @@ export function nextUidCursor(
 	return lastUid > 0 ? lastUid + 1 : null;
 }
 
+/**
+ * 本轮实际用的游标：自动检查只看新邮件（接着 `lastUid` 往下）；
+ * 手动「立即检查退信」忽略进度、按回溯窗口重扫一遍，
+ * 这样解析规则修好后能重新认回之前漏判的退信（已标失效的地址仍会被跳过）。
+ */
+export function bounceScanCursor(
+	state: BounceCheckState,
+	key: string,
+	manual: boolean,
+): number | null {
+	if (manual) return null;
+	return nextUidCursor(state, key);
+}
+
 /** 把「最近多少天」夹到 1–90；非法值回落到默认 7 天。 */
 export function clampBounceLookbackDays(value: unknown): number {
 	const days = Number(value);

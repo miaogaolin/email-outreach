@@ -11,6 +11,7 @@
  */
 
 import { classifyBounceReply, isSenderSideRejection, type BounceStatus } from "./bounce-rules";
+import { decodedHeaderText, extractMimeText } from "./mime-text";
 
 export interface BounceReportEntry {
 	/** 小写收件地址。 */
@@ -29,10 +30,24 @@ export function isBounceMessage(raw: string): boolean {
 		return true;
 	}
 	const head = text.split(/\r?\n\r?\n/)[0] ?? "";
-	if (/^\s*from:.*(mailer-daemon|mail-daemon|postmaster|noreply-dsn|bounce)/im.test(head)) {
+	// 信头（尤其是 RFC2047 编码的 Subject，如 `=?gbk?B?…?=` 的「系统退信」）
+	// 解开后再判断，否则中文退信会被当成普通邮件。
+	const decodedHead = decodedHeaderText(text);
+	if (
+		/^\s*from:.*(mailer-daemon|mail-daemon|postmaster|noreply-dsn|bounce)/im.test(
+			decodedHead,
+		)
+	) {
 		return true;
 	}
-	if (/^\s*auto-submitted:\s*auto-replied/im.test(head)) return true;
+	if (/^\s*auto-submitted:\s*auto-replied/im.test(decodedHead)) return true;
+	if (
+		/^\s*subject:.*(undeliver|delivery status notification|mail delivery failed|failure notice|returned mail|退信|投递失败|系统退信)/im.test(
+			decodedHead,
+		)
+	) {
+		return true;
+	}
 	return /^\s*subject:.*(undeliver|delivery status notification|mail delivery failed|failure notice|returned mail|退信|投递失败|系统退信)/im.test(
 		head,
 	);
@@ -278,7 +293,14 @@ export function parseBounceReport(raw: string): BounceReportEntry[] {
 		if (status) push(record.address, status);
 	}
 	if (out.length > 0 || records.length > 0) return out;
-	for (const entry of fallbackFromText(raw)) {
+	// 纯文本退信正文可能是 base64 / quoted-printable、gbk / utf-8、甚至只有 HTML：
+	// 先取出解码后的文本再扫描，原始内容也保留（兼容未编码的简单退信）。
+	const decodedParts = extractMimeText(raw);
+	const scanText =
+		decodedParts.length > 0
+			? `${raw}\n${decodedParts.join("\n")}`
+			: raw;
+	for (const entry of fallbackFromText(scanText)) {
 		push(entry.address, entry.status);
 	}
 	return out;
