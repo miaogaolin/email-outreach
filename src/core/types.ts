@@ -1,4 +1,4 @@
-import type { EmailStatusMark } from "./email-status";
+import type { ContactStatusMark, ContactStatusValue } from "./contact-status";
 
 export type EmailStatus = "Generated" | "Accepted" | "Rejected";
 
@@ -29,6 +29,10 @@ export interface ContactChannel {
 	tag: string;
 	/** 同一行去掉该标签后的说明，例如 `+1 724-967-7306`。 */
 	content: string;
+	/** 这一行 `#联系状态/…` 的原文标签；没有标记为 null。 */
+	statusTag?: string | null;
+	/** 这一行的状态；没标记为 null。未知二级值归 `失效`。 */
+	status?: ContactStatusValue | null;
 }
 
 export interface Contact {
@@ -41,8 +45,8 @@ export interface Contact {
 	/** Role/title if it could be separated from the name. */
 	role: string | null;
 	emails: string[];
-	/** 带 `#邮箱状态/…` 标签的邮箱（同一行标记，逐行判定）。 */
-	emailStatuses: EmailStatusMark[];
+	/** 所有联系方式行的 `#联系状态/…` 标签（逐行判定，行内多个值共用该行的标签）。 */
+	statuses: ContactStatusMark[];
 	phones: string[];
 	links: string[];
 	notes: string[];

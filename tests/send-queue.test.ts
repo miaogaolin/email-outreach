@@ -1,5 +1,6 @@
 import { createEmailRecord, setEmailSent, setEmailStatus } from "../src/core/ai-file";
 import {
+	countDormantSends,
 	countLegacyAcceptedSends,
 	countPendingSends,
 	countUnsendableAccepted,
@@ -158,6 +159,31 @@ test("收件邮箱失效的邮件不进入到期队列，也不算下一封到�
 	);
 	assertEqual(
 		selectDueEmails([invalid], { now: AFTER_DUE }).length,
+		1,
+		"不传回调时行为不变",
+	);
+});
+
+test("客户已过开发阶段时不再自动发送，但单封手动发送仍可用", () => {
+	const dormant = row("001");
+	const active = row("002");
+	const isCustomerDormant = (candidate: EmailRow): boolean =>
+		candidate.key === dormant.key;
+	assertEqual(
+		selectDueEmails([dormant, active], { now: AFTER_DUE, isCustomerDormant }).length,
+		1,
+		"只发仍在开发阶段的客户",
+	);
+	assertEqual(
+		nextDueAt([dormant], undefined, undefined, isCustomerDormant),
+		null,
+		"下一封到期不算休眠客户",
+	);
+	assertEqual(countDormantSends([dormant, active], isCustomerDormant), 1, "休眠计数");
+	assertEqual(isSendable(dormant), true, "单封手动发送仍可用");
+	assertEqual(isDue(dormant, AFTER_DUE), true, "到期判断不变");
+	assertEqual(
+		selectDueEmails([dormant], { now: AFTER_DUE }).length,
 		1,
 		"不传回调时行为不变",
 	);

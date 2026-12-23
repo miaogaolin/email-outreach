@@ -22,7 +22,7 @@ import {
 } from "../core/channel-greeting";
 import { aiFilePath, isoNow, joinPath, normalizeDir, sanitizeFileName } from "../core/filenames";
 import { guessLanguage, languageLabel } from "../core/language";
-import { summarizeInvalidStatuses } from "../core/email-status";
+import { summarizeInvalidStatuses } from "../core/contact-status";
 import {
 	EMAIL_SYSTEM_PROMPT,
 	GREETING_SYSTEM_PROMPT,
@@ -319,16 +319,15 @@ export class Pipeline {
 				)
 			: [];
 		if (emailContacts.length === 0 && channelGroups.length === 0) {
-			const allMarked =
-				contacts.length > 0 &&
-				contacts.some((contact) => contact.emailStatuses.length > 0);
+			const summary = summarizeInvalidStatuses(
+				contacts.flatMap((contact) => contact.statuses ?? []),
+			);
+			const allMarked = contacts.length > 0 && summary !== "";
 			const message = allMarked
-				? `联系人的邮箱都已标记失效（${summarizeInvalidStatuses(
-						contacts.flatMap((contact) => contact.emailStatuses),
-					)}），未调用 AI`
+				? `联系人的联系方式都已标记失效（${summary}），未调用 AI`
 				: contacts.length === 0
 					? "没有解析到联系人区段，未调用 AI"
-					: "联系人都没有可用邮箱，未调用 AI";
+					: "联系人没有可用的邮箱或渠道，未调用 AI";
 			const status: CustomerDevStatus = {
 				kind: "no_contact",
 				customerName: customer.name,

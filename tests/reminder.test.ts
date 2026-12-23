@@ -16,6 +16,7 @@ import {
 	markEmailReminderSentInContent,
 	reconcileSentEmailRemindersInContent,
 	removeEmailReminderFromContent,
+	removePendingRemindersInContent,
 	reminderMarker,
 	reminderSentMarker,
 	stripInsertedWhatsAppLinksInContent,
@@ -621,4 +622,83 @@ test("带文案的渠道任务重复验收时整块替换，不重复文案", ()
 	assert(second.includes("新文案"), "换成新文案");
 	assert(!second.includes("旧文案"), "旧文案被替换");
 	assertEqual(listEmailReminderTasks(second).length, 3, "任务数量不变");
+});
+
+test("失效渠道不生成联系提醒任务", () => {
+	const set = buildEmailReminders(
+		input({
+			channels: [
+				{ tag: "#Contact/WA", content: "+19185514828", status: "失效" },
+				{ tag: "#Contact/LinkedIn", content: "https://linkedin.com/in/ron" },
+			],
+		}),
+	);
+	assertEqual(set.contacts.length, 1, "只剩一条渠道任务");
+	assert(
+		set.contacts[0]!.block.includes("LinkedIn 联系"),
+		`应保留 LinkedIn：${set.contacts[0]!.block}`,
+	);
+	const none = buildEmailReminders(
+		input({
+			channels: [
+				{ tag: "#Contact/WA", content: "+19185514828", status: "不存在" },
+			],
+		}),
+	);
+	assertEqual(none.contacts.length, 0, "全部失效就不生成渠道任务");
+});
+
+test("removePendingRemindersInContent：删掉未完成的任务，保留已勾选与已发送", () => {
+	const content = withReminders();
+	const sections = content.split("## 发送提醒");
+	assertEqual(sections.length, 2, "有发送提醒区段");
+	// 主任务勾上并写 sent 标记（模拟已发送），渠道任务保持未完成。
+	const sent = markEmailReminderSentInContent(content, "001");
+	const parsed = parseCustomerAIFile(sent);
+	const pending = removePendingRemindersInContent(sent);
+	assert(pending.removed >= 1, `应删掉未完成的任务：${pending.removed}`);
+	assert(
+		!pending.content.includes("WhatsApp 联系"),
+		`未完成的渠道任务应被删掉：${pending.content}`,
+	);
+	assert(
+		pending.content.includes("发送邮件给 Ron Downing(采购)"),
+		"已勾选的主任务保留",
+	);
+	assert(
+		pending.content.includes(reminderSentMarker("001")),
+		"sent 标记保留",
+	);
+	assertEqual(
+		parseCustomerAIFile(pending.content).file.emails.length,
+		parsed.file.emails.length,
+		"邮件块不受影响",
+	);
+	const again = removePendingRemindersInContent(pending.content);
+	assertEqual(again.removed, 0, "二次运行不再删");
+	assertEqual(again.content, pending.content, "内容稳定");
+});
+
+test("removePendingRemindersInContent：全部删空后连区段标题一起移除", () => {
+	const content = withReminders();
+	const cleaned = removePendingRemindersInContent(content);
+	assertEqual(cleaned.removed, 3, "主任务 + 两条渠道任务都删掉");
+	assert(
+		!cleaned.content.includes("## 发送提醒"),
+		`区段应被移除：${cleaned.content}`,
+	);
+	assert(
+		!cleaned.content.includes("eo-reminder"),
+		"隐藏标记不残留",
+	);
+	assertEqual(
+		parseCustomerAIFile(cleaned.content).file.emails.length,
+		1,
+		"邮件块仍在",
+	);
+	assertEqual(
+		removePendingRemindersInContent("## Contact\n- a@b.com\n").removed,
+		0,
+		"没有提醒区段时不动",
+	);
 });

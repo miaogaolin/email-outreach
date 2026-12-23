@@ -28,8 +28,10 @@ export interface SelectDueOptions {
 	now: Date;
 	/** 正在发送 / 退避中 / 已判定永久失败的邮件键。 */
 	excludeKeys?: Set<string>;
-	/** 收件邮箱被标了 `#邮箱失效*` 的邮件不进队列（由插件层查客户笔记）。 */
+	/** 收件邮箱被标了`#联系状态/失效` 的邮件不进队列（由插件层查客户笔记）。 */
 	isEmailInvalid?: (row: EmailRow) => boolean;
+	/** 客户进度已过开发阶段（如 `3.有效沟通`、`不开发`）：不再到点自动发送。 */
+	isCustomerDormant?: (row: EmailRow) => boolean;
 	limit?: number;
 }
 
@@ -64,6 +66,7 @@ export function selectDueEmails(
 	for (const row of rows) {
 		if (exclude.has(row.key)) continue;
 		if (options.isEmailInvalid?.(row)) continue;
+		if (options.isCustomerDormant?.(row)) continue;
 		const due = dueAtFor(row);
 		if (!due) continue;
 		if (due.getTime() > nowMs) continue;
@@ -87,17 +90,30 @@ export function nextDueAt(
 	rows: EmailRow[],
 	excludeKeys?: Set<string>,
 	isEmailInvalid?: (row: EmailRow) => boolean,
+	isCustomerDormant?: (row: EmailRow) => boolean,
 ): Date | null {
 	const exclude = excludeKeys ?? new Set<string>();
 	let next: Date | null = null;
 	for (const row of rows) {
 		if (exclude.has(row.key)) continue;
 		if (isEmailInvalid?.(row)) continue;
+		if (isCustomerDormant?.(row)) continue;
 		const due = dueAtFor(row);
 		if (!due) continue;
 		if (!next || due.getTime() < next.getTime()) next = due;
 	}
 	return next;
+}
+
+/** 已验收未发送、但因客户已在后续阶段而暂停自动发送的邮件数。 */
+export function countDormantSends(
+	rows: EmailRow[],
+	isCustomerDormant?: (row: EmailRow) => boolean,
+): number {
+	if (!isCustomerDormant) return 0;
+	return rows.filter(
+		(row) => dueAtFor(row) !== null && isCustomerDormant(row),
+	).length;
 }
 
 /** 全部「已验收但还没发出去」的邮件数（含还没到时间的）。 */

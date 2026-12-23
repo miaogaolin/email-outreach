@@ -1,8 +1,10 @@
 import {
 	appendContactToContent,
 	contactDraftFromContact,
+	draftHasEffectiveContact,
 	draftHasEffectiveEmail,
 	emailMarkOf,
+	statusMarkOf,
 	contactRoleOptions,
 	contactTagOptions,
 	CONTACT_TAG_OPTIONS,
@@ -41,8 +43,8 @@ const DRAFT: ContactDraft = {
 	note: "合伙人",
 	emails: [{ value: "don@sway-collective.com", mark: "" }],
 	phones: [
-		{ value: "16192285966", tag: "#Contact/WA" },
-		{ value: "16190000000", tag: "" },
+		{ value: "16192285966", tag: "#Contact/WA", mark: "" },
+		{ value: "16190000000", tag: "", mark: "" },
 	],
 	links: [],
 	extraChannels: [],
@@ -110,13 +112,13 @@ test("contactDraftFromContact 把已有渠道标签挂回对应电话/链接行"
 	assertEqual(first.note, "合伙人", "备注");
 	assertEqual(
 		first.links,
-		[{ value: "https://www.linkedin.com/in/collin-see-17b06a148/", tag: "" }],
+		[{ value: "https://www.linkedin.com/in/collin-see-17b06a148/", tag: "", mark: "" }],
 		"链接行无标签",
 	);
 	const second = contactDraftFromContact(parsed.contacts[1]!);
 	assertEqual(
 		second.phones,
-		[{ value: "16192285966", tag: "#Contact/WA" }],
+		[{ value: "16192285966", tag: "#Contact/WA", mark: "" }],
 		"电话带 WA 标签",
 	);
 	assertEqual(second.extraChannels, [], "没有剩余渠道");
@@ -251,7 +253,7 @@ test("validateContactDraft 拦截空姓名、非法邮箱与非法标签", () =>
 		...DRAFT,
 		name: "  ",
 		emails: [{ value: "not-an-email", mark: "" }],
-		phones: [{ value: "12345678", tag: "#WA" }],
+		phones: [{ value: "12345678", tag: "#WA", mark: "" }],
 	});
 	assertEqual(errors.length, 3, "三条错误");
 	assert(errors[0]!.includes("姓名"), "姓名错误");
@@ -277,16 +279,16 @@ test("渠道/岗位下拉选项", () => {
 test("邮箱状态标签经联系人编辑后仍保留在邮箱行上", () => {
 	const source = `## Contact
 - Don Swope(首席运营官) 合伙人
-	- don@sway-collective.com #邮箱状态/不存在 #Contact/Email
+	- don@sway-collective.com #联系状态/不存在 #Contact/Email
 	- don2@sway-collective.com
 `;
 	const parsed = parseContacts(source);
 	const contact = parsed.contacts[0]!;
-	assertEqual(contact.emailStatuses.length, 1, "解析到一条状态标记");
+	assertEqual(contact.statuses.length, 1, "解析到一条状态标记");
 	const draft = contactDraftFromContact(contact);
 	const edited = renderContactBlock({ ...draft, role: "采购" });
 	assert(
-		edited.includes("\t- don@sway-collective.com #邮箱状态/不存在 #Contact/Email"),
+		edited.includes("\t- don@sway-collective.com #联系状态/不存在 #Contact/Email"),
 		`标签应保留：${edited.join(" | ")}`,
 	);
 	assert(
@@ -307,17 +309,17 @@ test("邮箱状态标签经联系人编辑后仍保留在邮箱行上", () => {
 test("有效沟通状态：解析、草稿、渲染都保留", () => {
 	const source = `## Contact
 - Kim Lucas 采购
-	- kim@example.com #邮箱状态/有效沟通
+	- kim@example.com #联系状态/有效沟通
 	- kim2@example.com
 `;
 	const contact = parseContacts(source).contacts[0]!;
-	assertEqual(emailMarkOf(contact, "kim@example.com"), "#邮箱状态/有效沟通", "状态标签");
+	assertEqual(emailMarkOf(contact, "kim@example.com"), "#联系状态/有效沟通", "状态标签");
 	assertEqual(emailMarkOf(contact, "kim2@example.com"), "", "未标记为空");
 	const draft = contactDraftFromContact(contact);
 	assertEqual(
 		draft.emails,
 		[
-			{ value: "kim@example.com", mark: "#邮箱状态/有效沟通" },
+			{ value: "kim@example.com", mark: "#联系状态/有效沟通" },
 			{ value: "kim2@example.com", mark: "" },
 		],
 		"草稿带标记",
@@ -325,22 +327,116 @@ test("有效沟通状态：解析、草稿、渲染都保留", () => {
 	assertEqual(draftHasEffectiveEmail(draft), true, "草稿里有有效沟通");
 	assertEqual(
 		renderContactBlock(draft).join("\n"),
-		"- Kim Lucas 采购()\n\t- kim@example.com #邮箱状态/有效沟通\n\t- kim2@example.com",
+		"- Kim Lucas 采购()\n\t- kim@example.com #联系状态/有效沟通\n\t- kim2@example.com",
 		"渲染回邮箱行",
 	);
 	// 状态改成失效后就不再算有效沟通
 	assertEqual(
 		draftHasEffectiveEmail({
 			...draft,
-			emails: [{ value: "kim@example.com", mark: "#邮箱状态/不存在" }],
+			emails: [{ value: "kim@example.com", mark: "#联系状态/不存在" }],
 		}),
 		false,
-		"只有 #邮箱状态/有效沟通 才触发进度同步",
+		"只有 #联系状态/有效沟通 才触发进度同步",
 	);
 	// 非法标记会被校验拦住
 	const errors = validateContactDraft({
 		...draft,
 		emails: [{ value: "kim@example.com", mark: "#乱写" }],
 	});
-	assert(errors.some((item) => item.includes("邮箱状态")), "非法标记要报错");
+	assert(errors.some((item) => item.includes("联系状态")), "非法标记要报错");
+});
+
+test("电话/链接/其它渠道都能标状态，往返一致", () => {
+	const source = `## Contact
+- Ron Downing(采购)
+	- ron@airgas.com #Contact/Email
+	- +19185514828 #联系状态/有效沟通 #Contact/WA
+	- https://linkedin.com/in/ron #联系状态/失效 #Contact/LinkedIn
+	- wechat: ron_wx #联系状态/已满 #Contact/WeChat
+`;
+	const contact = parseContacts(source).contacts[0]!;
+	assertEqual(statusMarkOf(contact, "phone", "+19185514828"), "#联系状态/有效沟通", "电话状态");
+	const draft = contactDraftFromContact(contact);
+	assertEqual(
+		draft.phones,
+		[{ value: "+19185514828", tag: "#Contact/WA", mark: "#联系状态/有效沟通" }],
+		"电话行带状态",
+	);
+	assertEqual(
+		draft.links,
+		[
+			{
+				value: "https://linkedin.com/in/ron",
+				tag: "#Contact/LinkedIn",
+				mark: "#联系状态/失效",
+			},
+		],
+		"链接行带状态",
+	);
+	assertEqual(
+		draft.extraChannels.filter((row) => row.tag === "#Contact/WeChat"),
+		[{ tag: "#Contact/WeChat", content: "wechat: ron_wx", mark: "#联系状态/已满" }],
+		"其它渠道带状态",
+	);
+	assert(
+		draft.extraChannels.some(
+			(row) => row.tag === "#Contact/Email" && row.content === "ron@airgas.com",
+		),
+		"未标状态的 #Contact/Email 行仍留在 extraChannels 里往返",
+	);
+	const rendered = renderContactBlock(draft).join("\n");
+	assert(
+		rendered.includes("\t- +19185514828 #联系状态/有效沟通 #Contact/WA"),
+		`电话行渲染：${rendered}`,
+	);
+	assert(
+		rendered.includes("\t- https://linkedin.com/in/ron #联系状态/失效 #Contact/LinkedIn"),
+		"链接行渲染",
+	);
+	assert(
+		rendered.includes("\t- wechat: ron_wx #联系状态/已满 #Contact/WeChat"),
+		"其它渠道渲染",
+	);
+	const again = contactDraftFromContact(
+		parseContacts(`## Contact\n${rendered}\n`).contacts[0]!,
+	);
+	assertEqual(renderContactBlock(again), renderContactBlock(draft), "二次渲染一致");
+});
+
+test("任意一行标了有效沟通就算有效沟通，非法状态被拦住", () => {
+	const base = emptyContactDraft();
+	assertEqual(draftHasEffectiveContact(base), false, "空草稿不算");
+	assertEqual(
+		draftHasEffectiveContact({
+			...base,
+			name: "Kim",
+			phones: [
+				{
+					value: "+17242639379",
+					tag: "#Contact/WA",
+					mark: "#联系状态/有效沟通",
+				},
+			],
+		}),
+		true,
+		"电话标了有效沟通",
+	);
+	assertEqual(
+		draftHasEffectiveContact({
+			...base,
+			name: "Kim",
+			extraChannels: [
+				{ tag: "#Contact/WeChat", content: "wechat: kim", mark: "#联系状态/有效沟通" },
+			],
+		}),
+		true,
+		"其它渠道标了有效沟通",
+	);
+	const errors = validateContactDraft({
+		...base,
+		name: "Kim",
+		phones: [{ value: "+17242639379", tag: "#Contact/WA", mark: "#乱写" }],
+	});
+	assert(errors.some((item) => item.includes("联系状态")), "非法状态报错");
 });

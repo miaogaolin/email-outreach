@@ -46,6 +46,20 @@ function isPreDevelopment(text: string): boolean {
 	);
 }
 
+/**
+ * 客户是否已过了开发阶段（不再联系）：
+ * - 进度为空、`0.` / `1.` / `已筛选` / `2.` 阶段 → false，照旧提醒与自动发送；
+ * - 任一取值序号 ≥ 3（含 `3.有效沟通`）或为无序号的人工结论（如 `不开发`）→ true。
+ */
+export function isDormantProgress(value: unknown): boolean {
+	return progressTexts(value).some((text) => {
+		if (isPreDevelopment(text)) return false;
+		const rank = progressRank(text);
+		if (rank !== null) return rank >= 3;
+		return true;
+	});
+}
+
 /** 当前进度展示文本（用于确认框预览）。 */
 export function formatProgressValue(value: unknown): string {
 	const texts = progressTexts(value);

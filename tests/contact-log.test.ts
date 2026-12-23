@@ -5,6 +5,7 @@ import {
 	CONTACT_LOG_PROGRESS_EFFECTIVE,
 	formatContactLogDate,
 	formatProgressValue,
+	isDormantProgress,
 } from "../src/core/contact-log";
 import { assertEqual, suite, test } from "./harness";
 
@@ -106,4 +107,30 @@ test("邮箱标了有效沟通：进度改成 3.有效沟通，且只向前推",
 
 	const stopped: Record<string, unknown> = { 进度: ["不开发"] };
 	assertEqual(applyEffectiveContactProgress(stopped).changed, false, "人工结论不动");
+});
+
+test("isDormantProgress：有效沟通及之后的阶段（或人工结论）不再联系", () => {
+	for (const value of [
+		undefined,
+		null,
+		"",
+		[],
+		["0.待筛选"],
+		["1.待开发"],
+		["已筛选"],
+		["2.初步开发"],
+		["2.初步开发", "已筛选"],
+	]) {
+		assertEqual(isDormantProgress(value), false, `仍在开发阶段：${JSON.stringify(value)}`);
+	}
+	for (const value of [
+		"3.有效沟通",
+		["3.有效沟通"],
+		["4.已报价"],
+		["5.已寄样"],
+		"不开发",
+		["2.初步开发", "4.已报价"],
+	]) {
+		assertEqual(isDormantProgress(value), true, `已过开发阶段：${JSON.stringify(value)}`);
+	}
 });

@@ -1,5 +1,6 @@
 import { parseCustomerAIFile, renderCustomerAIFile } from "./ai-file";
 import { channelDisplayLabel } from "./channel-labels";
+import { isInvalidStatus } from "./contact-status";
 import { formatBeijingTime } from "./send-time";
 import type { ContactChannel } from "./types";
 import { toWikilink } from "./wikilinks";
@@ -191,9 +192,12 @@ export function buildEmailReminders(input: EmailReminderInput): EmailReminderSet
 		block: emailLines.join("\n"),
 	};
 
-	const channels = (input.channels ?? []).filter(
-		(channel) => oneLine(channel.tag) !== "",
-	);
+	const channels = (input.channels ?? []).filter((channel) => {
+		if (oneLine(channel.tag) === "") return false;
+		// 标了失效状态的渠道不再生成联系提醒任务（fail-closed）。
+		const status = channel.status ?? null;
+		return status === null ? true : !isInvalidStatus(status);
+	});
 	const greetingFor = (label: string): string => {
 		const key = label.toLowerCase().replace(/[\s_-]+/g, "");
 		const hit = (input.channelGreetings ?? []).find(
@@ -559,6 +563,47 @@ export function removeEmailReminderFromContent(
 
 	parsed.file.trailing = joinTrailing(next);
 	return renderCustomerAIFile(parsed.file);
+}
+
+/**
+ * 删掉 `## 发送提醒` 里所有「未完成」的任务块（邮件主任务与渠道任务）：
+ * 未勾选且块内没有 `<!-- eo-reminder-sent: -->` 标记。
+ *
+ * 已勾选或带 sent 标记的任务（包括 Reminder 插件「稍后提醒」又把勾去掉的）一律保留。
+ * 区段删空后连同 `## 发送提醒` 标题一起移除；幂等（没改动时原样返回）。
+ */
+export function removePendingRemindersInContent(content: string): {
+	content: string;
+	removed: number;
+} {
+	const parsed = parseCustomerAIFile(content);
+	const lines = parsed.file.trailing
+		? parsed.file.trailing.split("\n")
+		: [];
+	if (lines.length === 0) return { content, removed: 0 };
+	const ranges = taskRanges(lines, () => true).filter((range) => {
+		if (CHECKED_TASK_RE.test(lines[range.start] ?? "")) return false;
+		return !lines
+			.slice(range.start, range.end)
+			.some((line) => line.trim().startsWith(DONE_MARKER_PREFIX));
+	});
+	if (ranges.length === 0) return { content, removed: 0 };
+
+	let next = removeRanges(lines, ranges);
+	const section = findSection(next);
+	if (section) {
+		const body = next.slice(section.start + 1, section.end);
+		if (body.every((line) => line.trim() === "")) {
+			next = [...next.slice(0, section.start), ...next.slice(section.end)];
+		}
+	}
+
+	parsed.file.trailing = joinTrailing(next);
+	const rendered = renderCustomerAIFile(parsed.file);
+	return {
+		content: cleanupOrphanReminderMarkersInContent(rendered),
+		removed: ranges.length,
+	};
 }
 
 /**

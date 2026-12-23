@@ -1,6 +1,6 @@
 /**
  * 失效邮箱索引：把客户笔记 `## Contact` / `## 联系人` 区段里带失效状态标签
- * （`#邮箱状态/失效|不存在|已满|拒收`）的邮箱按客户缓存起来，给列表徽标、统计、
+ * （`#联系状态/失效|不存在|已满|拒收`）的邮箱按客户缓存起来，给列表徽标、统计、
  * 到期队列筛选用；发送 / 验收 / 重新生成前仍会重读该客户笔记复核。
  *
  * 唯一真源是笔记里的标签，这里只是缓存：笔记不存在或没有联系人区段
@@ -10,9 +10,8 @@
 import { parseContacts } from "../core/contact-parser";
 import {
 	isInvalidStatus,
-	normalizeEmailAddress,
-	type EmailStatusValue,
-} from "../core/email-status";
+	type ContactStatusValue,
+} from "../core/contact-status";
 import type { Settings } from "./settings";
 import type { VaultAdapter } from "./vault-adapter";
 
@@ -23,19 +22,20 @@ export interface InvalidEmailIndexHost {
 
 export class InvalidEmailIndex {
 	/** 客户笔记路径 → (小写邮箱 → 失效状态)。 */
-	private byPath = new Map<string, Map<string, EmailStatusValue>>();
+	private byPath = new Map<string, Map<string, ContactStatusValue>>();
 	/** 客户笔记文件名（不含 .md）→ 同上；同名冲突时第一条生效。 */
-	private byName = new Map<string, Map<string, EmailStatusValue>>();
+	private byName = new Map<string, Map<string, ContactStatusValue>>();
 
 	constructor(private host: InvalidEmailIndexHost) {}
 
 	/** 解析一份客户笔记里的失效邮箱（只收失效状态，「有效沟通」不算）。 */
-	private static scan(content: string): Map<string, EmailStatusValue> {
-		const map = new Map<string, EmailStatusValue>();
+	private static scan(content: string): Map<string, ContactStatusValue> {
+		const map = new Map<string, ContactStatusValue>();
 		for (const contact of parseContacts(content).contacts) {
-			for (const mark of contact.emailStatuses ?? []) {
+			for (const mark of contact.statuses ?? []) {
+				if (mark.kind !== "email") continue;
 				if (!isInvalidStatus(mark.status)) continue;
-				const email = normalizeEmailAddress(mark.email);
+				const email = mark.value;
 				if (!email || map.has(email)) continue;
 				map.set(email, mark.status);
 			}
@@ -76,8 +76,8 @@ export class InvalidEmailIndex {
 	statusInFile(
 		path: string,
 		email: string | null | undefined,
-	): EmailStatusValue | null {
-		const target = normalizeEmailAddress(email);
+	): ContactStatusValue | null {
+		const target = (email ?? "").trim().toLowerCase();
 		if (!target) return null;
 		return this.byPath.get(path)?.get(target) ?? null;
 	}
@@ -86,8 +86,8 @@ export class InvalidEmailIndex {
 	statusForCustomer(
 		customerName: string,
 		email: string | null | undefined,
-	): EmailStatusValue | null {
-		const target = normalizeEmailAddress(email);
+	): ContactStatusValue | null {
+		const target = (email ?? "").trim().toLowerCase();
 		if (!target) return null;
 		const name = customerName.trim();
 		if (!name) return null;
@@ -98,8 +98,8 @@ export class InvalidEmailIndex {
 	async readStatusFromFile(
 		path: string,
 		email: string | null | undefined,
-	): Promise<EmailStatusValue | null> {
-		const target = normalizeEmailAddress(email);
+	): Promise<ContactStatusValue | null> {
+		const target = (email ?? "").trim().toLowerCase();
 		if (!target) return null;
 		if (!this.host.adapter.exists(path)) return null;
 		let content: string;
@@ -113,8 +113,8 @@ export class InvalidEmailIndex {
 	}
 
 	/** 全部客户笔记里出现过的失效邮箱（仅用于统计/自检，不用于跳过发送）。 */
-	allMarks(): Array<{ email: string; status: EmailStatusValue }> {
-		const out: Array<{ email: string; status: EmailStatusValue }> = [];
+	allMarks(): Array<{ email: string; status: ContactStatusValue }> {
+		const out: Array<{ email: string; status: ContactStatusValue }> = [];
 		const seen = new Set<string>();
 		for (const map of this.byPath.values()) {
 			for (const [email, status] of map) {

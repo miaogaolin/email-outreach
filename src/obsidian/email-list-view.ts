@@ -231,7 +231,8 @@ export class EmailListView extends ItemView {
 			status.pending === 0 &&
 			status.unsendable === 0 &&
 			status.legacy === 0 &&
-			status.suppressed === 0
+			status.suppressed === 0 &&
+			status.dormant === 0
 		) {
 			return;
 		}
@@ -253,6 +254,11 @@ export class EmailListView extends ItemView {
 						? `（${status.suppressedSummary}）`
 						: ""
 				}`,
+			);
+		}
+		if (status.dormant > 0) {
+			parts.push(
+				`${status.dormant} 封因客户已在后续阶段暂停自动发送（可手动发送）`,
 			);
 		}
 		banner.createSpan({ text: parts.join(" · ") });
@@ -454,7 +460,7 @@ export class EmailListView extends ItemView {
 				});
 				badge.setAttr(
 					"title",
-					`客户笔记里这个邮箱标了 #邮箱状态/${invalidStatus}：不会自动发送，也不能验收`,
+					`客户笔记里这个邮箱标了 #联系状态/${invalidStatus}：不会自动发送，也不能验收`,
 				);
 			}
 

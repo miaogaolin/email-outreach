@@ -916,6 +916,10 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 						}`
 					: ""
 			}${
+				sendStatus.dormant > 0
+					? `；${sendStatus.dormant} 封因客户已在后续阶段暂停自动发送（可手动发送）`
+					: ""
+			}${
 				sendStatus.nextAt
 					? `；下一封到期：${sendStatus.nextAt.toLocaleString()}`
 					: ""
@@ -930,7 +934,7 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 		new Setting(containerEl).setName("收件（IMAP）查退信").setHeading();
 		containerEl.createDiv({
 			cls: "eo-muted",
-			text: "只读收件箱（INBOX）里的退信（NDR）：不展示邮件、不解析回复、不改已读状态、不删信。只处理最近发过邮件的地址（天数见下），认出的失效地址直接写到客户笔记的联系人行上（#邮箱状态/…）。",
+			text: "只读收件箱（INBOX）里的退信（NDR）：不展示邮件、不解析回复、不改已读状态、不删信。只处理最近发过邮件的地址（天数见下），认出的失效地址直接写到客户笔记的联系人行上（#联系状态/…）。",
 		});
 		const problems = getImapProblems(this.host.settings);
 		if (problems.length > 0) {

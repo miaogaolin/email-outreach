@@ -4,9 +4,9 @@
  * 几条硬性规则：
  * - 发送前重新读文件，不复用列表快照，避免发出已被改状态/已发过的邮件；
  * - 同一封邮件不会并发发送（`sending` 集合）；
- * - 收件邮箱被标了 `#邮箱状态/<失效>` 就不发（fail-closed），只记发送日志；
+ * - 收件邮箱被标了 `#联系状态/<失效>` 就不发（fail-closed），只记发送日志；
  * - SMTP 在 RCPT 阶段硬退信（550/551/552/553/554 且文本指向收件人）时会回写
- *   客户笔记里的 `#邮箱状态/<失效>` 标签，其余失败不改任何文件；
+ *   客户笔记里的 `#联系状态/<失效>` 标签，其余失败不改任何文件；
  * - 只有服务器返回 250 才写回 `sent: true` + 勾选提醒 + 最近联系时间；
  * - 任何失败都不改文件，只写 `.state/send-log.jsonl` 并按退避重试；
  * - 5xx / 配置错误判为永久失败，不再自动重试（手动发送仍可试）。
@@ -19,7 +19,7 @@ import {
 } from "../core/ai-file";
 import { applyContactLogToFrontmatter } from "../core/contact-log";
 import { hardBounceOf } from "../core/bounce-rules";
-import { tagOfStatus, type EmailStatusValue } from "../core/email-status";
+import { tagOfStatus, type ContactStatusValue } from "../core/contact-status";
 import { isoNow, joinPath } from "../core/filenames";
 import { composeMail } from "../core/mail-compose";
 import { markdownToEmailHtml } from "../core/markdown-html";
@@ -76,12 +76,12 @@ export interface MailSenderHost {
 	invalidStatusOf(
 		customerPath: string,
 		email: string,
-	): Promise<EmailStatusValue | null>;
-	/** 硬退信后给客户笔记的该邮箱行加 `#邮箱状态/<失效>` 标签。 */
+	): Promise<ContactStatusValue | null>;
+	/** 硬退信后给客户笔记的该邮箱行加 `#联系状态/<失效>` 标签。 */
 	markInvalidEmail(
 		customerPath: string,
 		email: string,
-		status: EmailStatusValue,
+		status: ContactStatusValue,
 	): Promise<{ changed: boolean; reason: string | null }>;
 	notify(message: string, timeout?: number): void;
 	/** 发送结束后刷新视图。 */
@@ -340,11 +340,11 @@ export class MailSender {
 		}
 	}
 
-	/** 硬退信：给客户笔记该邮箱行加上 `#邮箱状态/<状态>` 标签并告知用户。 */
+	/** 硬退信：给客户笔记该邮箱行加上 `#联系状态/<状态>` 标签并告知用户。 */
 	private async recordHardBounce(
 		customerPath: string,
 		email: string,
-		status: EmailStatusValue,
+		status: ContactStatusValue,
 		reply: string,
 	): Promise<void> {
 		const tag = tagOfStatus(status);

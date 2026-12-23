@@ -3,11 +3,12 @@ import { channelDisplayLabel } from "../../core/channel-labels";
 import { buildCombo } from "../combo-input";
 import {
 	validateContactDraft,
+	type ContactChannelDraft,
 	type ContactDraft,
 	type ContactDraftValue,
 	type ContactEmailDraft,
 } from "../../core/contact-editor";
-import { EMAIL_STATUS_OPTIONS } from "../../core/email-status";
+import { CONTACT_STATUS_OPTIONS } from "../../core/contact-status";
 
 export interface ContactFormOptions {
 	/** 弹窗标题：「新联系人」或「编辑联系人」。 */
@@ -28,6 +29,7 @@ export class ContactFormModal extends Modal {
 	private emailRowsEl!: HTMLElement;
 	private phoneRowsEl!: HTMLElement;
 	private linkRowsEl!: HTMLElement;
+	private extraRowsEl!: HTMLElement;
 	private placeholders: Record<"phones" | "links", string> = {
 		phones: "+56 9 1234 5678",
 		links: "https://linkedin.com/in/…",
@@ -70,6 +72,7 @@ export class ContactFormModal extends Modal {
 		this.emailRowsEl = this.emailSection(contentEl);
 		this.phoneRowsEl = this.valueSection(contentEl, "电话", "phones", "+56 9 1234 5678");
 		this.linkRowsEl = this.valueSection(contentEl, "链接", "links", "https://linkedin.com/in/…");
+		this.extraRowsEl = this.extraSection(contentEl);
 
 		this.errorEl = contentEl.createDiv({ cls: "eo-warning-box eo-hidden" });
 
@@ -86,7 +89,7 @@ export class ContactFormModal extends Modal {
 				emails: this.collectEmails(),
 				phones: this.collectRows("phones"),
 				links: this.collectRows("links"),
-				extraChannels: this.draft.extraChannels,
+				extraChannels: this.collectExtraChannels(),
 			});
 		});
 		nameInput.focus();
@@ -120,13 +123,13 @@ export class ContactFormModal extends Modal {
 		return combo.input;
 	}
 
-	/** 邮箱：每行一个输入框 + 邮箱状态下拉（无 / 有效沟通 / 失效 / 不存在 / 已满 / 拒收）。 */
+	/** 邮箱：每行一个输入框 + 状态下拉（无标记 / 有效沟通 / 失效 / 不存在 / 已满 / 拒收）。 */
 	private emailSection(container: HTMLElement): HTMLElement {
 		const wrap = container.createDiv({ cls: "eo-form-field" });
 		wrap.createEl("label", { text: "邮箱" });
 		wrap.createDiv({
 			cls: "eo-muted",
-			text: "标记「有效沟通」保存后会把客户进度改为 3.有效沟通；其余状态都算失效，那个邮箱不会再生成、验收或发送邮件。",
+			text: "标记「有效沟通」保存后会把客户进度改为 3.有效沟通；其余状态都算失效，该联系方式不会再生成、验收或发送（邮箱）。",
 		});
 		const rows = wrap.createDiv({ cls: "eo-contact-rows" });
 		const add = wrap.createEl("button", {
@@ -142,6 +145,30 @@ export class ContactFormModal extends Modal {
 		return rows;
 	}
 
+	/** 状态下拉（无标记 / 有效沟通 / 失效 / 不存在 / 已满 / 拒收）。 */
+	private statusSelect(
+		line: HTMLElement,
+		value: string,
+		onChange: (value: string) => void,
+	): HTMLSelectElement {
+		const select = line.createEl("select", { cls: "eo-tag-select" });
+		for (const option of CONTACT_STATUS_OPTIONS) {
+			select.createEl("option", {
+				text: option.label,
+				attr: { value: option.tag },
+			});
+		}
+		if (
+			value &&
+			!CONTACT_STATUS_OPTIONS.some((option) => option.tag === value)
+		) {
+			select.createEl("option", { text: value, attr: { value } });
+		}
+		select.value = value;
+		select.addEventListener("change", () => onChange(select.value));
+		return select;
+	}
+
 	private renderEmailRows(rowsEl: HTMLElement): void {
 		rowsEl.empty();
 		this.draft.emails.forEach((row: ContactEmailDraft, index: number) => {
@@ -152,25 +179,8 @@ export class ContactFormModal extends Modal {
 			input.addEventListener("input", () => {
 				this.draft.emails[index]!.value = input.value;
 			});
-			const select = line.createEl("select", { cls: "eo-tag-select" });
-			for (const option of EMAIL_STATUS_OPTIONS) {
-				select.createEl("option", {
-					text: option.label,
-					attr: { value: option.tag },
-				});
-			}
-			if (
-				row.mark &&
-				!EMAIL_STATUS_OPTIONS.some((option) => option.tag === row.mark)
-			) {
-				select.createEl("option", {
-					text: row.mark,
-					attr: { value: row.mark },
-				});
-			}
-			select.value = row.mark;
-			select.addEventListener("change", () => {
-				this.draft.emails[index]!.mark = select.value;
+			this.statusSelect(line, row.mark, (value) => {
+				this.draft.emails[index]!.mark = value;
 			});
 			const remove = line.createEl("button", {
 				cls: "eo-contact-remove",
@@ -190,7 +200,7 @@ export class ContactFormModal extends Modal {
 			.filter((row) => row.value !== "");
 	}
 
-	/** 电话 / 链接：每行一个输入框 + 渠道标签下拉框（可不选）。 */
+	/** 电话 / 链接：每行一个输入框 + 渠道标签下拉框（可不选）+ 状态下拉。 */
 	private valueSection(
 		container: HTMLElement,
 		label: string,
@@ -207,11 +217,68 @@ export class ContactFormModal extends Modal {
 			text: `+ 添加${label}`,
 		});
 		add.addEventListener("click", () => {
-			this.draft[kind].push({ value: "", tag: "" });
+			this.draft[kind].push({ value: "", tag: "", mark: "" });
 			this.renderRows(kind, rows);
 		});
 		this.renderRows(kind, rows);
 		return rows;
+	}
+
+	/** 其它渠道：把归不到电话/链接的 `#Contact/...` 行也列出来，可改内容与状态。 */
+	private extraSection(container: HTMLElement): HTMLElement {
+		const wrap = container.createDiv({ cls: "eo-form-field" });
+		wrap.createEl("label", { text: "其它渠道" });
+		wrap.createDiv({
+			cls: "eo-muted",
+			text: "微信/Telegram 等渠道行；渠道标签原样保留，只改内容与状态。",
+		});
+		const rows = wrap.createDiv({ cls: "eo-contact-rows" });
+		this.renderExtraRows(rows);
+		return rows;
+	}
+
+	private renderExtraRows(rowsEl: HTMLElement): void {
+		rowsEl.empty();
+		this.draft.extraChannels.forEach(
+			(row: ContactChannelDraft, index: number) => {
+				const line = rowsEl.createDiv({ cls: "eo-contact-row" });
+				const input = line.createEl("input", {
+					cls: "eo-form-input",
+					type: "text",
+				});
+				input.value = row.content;
+				input.placeholder = "渠道内容（可空）";
+				input.addEventListener("input", () => {
+					this.draft.extraChannels[index]!.content = input.value;
+				});
+				line.createSpan({
+					cls: "eo-muted",
+					text: channelDisplayLabel(row.tag),
+				});
+				this.statusSelect(line, row.mark, (value) => {
+					this.draft.extraChannels[index]!.mark = value;
+				});
+				const remove = line.createEl("button", {
+					cls: "eo-contact-remove",
+					type: "button",
+					text: "×",
+				});
+				remove.addEventListener("click", () => {
+					this.draft.extraChannels.splice(index, 1);
+					this.renderExtraRows(rowsEl);
+				});
+			},
+		);
+	}
+
+	private collectExtraChannels(): ContactChannelDraft[] {
+		return this.draft.extraChannels
+			.map((row) => ({
+				tag: row.tag.trim(),
+				content: row.content.trim(),
+				mark: row.mark.trim(),
+			}))
+			.filter((row) => row.tag !== "");
 	}
 
 	private renderRows(kind: "phones" | "links", rowsEl?: HTMLElement): void {
@@ -245,6 +312,9 @@ export class ContactFormModal extends Modal {
 			select.addEventListener("change", () => {
 				this.draft[kind][index]!.tag = select.value;
 			});
+			this.statusSelect(line, row.mark, (value) => {
+				this.draft[kind][index]!.mark = value;
+			});
 			const remove = line.createEl("button", {
 				cls: "eo-contact-remove",
 				type: "button",
@@ -259,7 +329,11 @@ export class ContactFormModal extends Modal {
 
 	private collectRows(kind: "phones" | "links"): ContactDraftValue[] {
 		return this.draft[kind]
-			.map((row) => ({ value: row.value.trim(), tag: row.tag.trim() }))
+			.map((row) => ({
+				value: row.value.trim(),
+				tag: row.tag.trim(),
+				mark: row.mark.trim(),
+			}))
 			.filter((row) => row.value !== "");
 	}
 

@@ -16,7 +16,7 @@ import {
 	serializeBounceCheckState,
 	touchBounceCheck,
 } from "../src/core/bounce-state";
-import { setEmailStatusInContent } from "../src/core/email-status";
+import { setEmailStatusInContent } from "../src/core/contact-status";
 import { assert, assertEqual, suite, test } from "./harness";
 
 const NETEASE_NDR = [
@@ -477,7 +477,7 @@ test("端到端：退信解析 → 写回客户笔记的 #邮箱状态 标签", 
 	assertEqual(result.changed, true, "写回有改动");
 	assert(
 		result.content.includes(
-			"- Mr. Olivieri (Gerente) holivieri@avecsecurite.com.ar #邮箱状态/失效 #Contact/Email",
+			"- Mr. Olivieri (Gerente) holivieri@avecsecurite.com.ar #联系状态/失效 #Contact/Email",
 		),
 		`标签应插在地址后面：${result.content}`,
 	);

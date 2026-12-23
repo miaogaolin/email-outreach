@@ -1,4 +1,5 @@
 import { channelDisplayLabel, channelKey, toContactTag } from "./channel-labels";
+import { isInvalidStatus } from "./contact-status";
 import type { Contact, ContactChannel } from "./types";
 
 /**
@@ -111,7 +112,13 @@ export function selectContactChannel(
 	configs: ChannelConfig[],
 	masterEnabled: boolean,
 ): ChosenChannel | null {
-	const channels: ContactChannel[] = contact.channels ?? [];
+	const channels: ContactChannel[] = (contact.channels ?? []).filter(
+		(channel) => {
+			// 标了失效状态的渠道直接不参与选择（fail-closed），向下顺延。
+			const status = channel.status ?? null;
+			return status === null ? true : !isInvalidStatus(status);
+		},
+	);
 	if (channels.length === 0) return null;
 	const ordered = orderedChannelConfigs(configs, masterEnabled);
 	if (ordered.length === 0) return null;

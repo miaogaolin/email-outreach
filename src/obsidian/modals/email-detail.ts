@@ -21,7 +21,7 @@ import {
 	suggestedTimeUtc,
 } from "../../core/send-time";
 import type { CustomerAIFile, EmailRow } from "../../core/types";
-import type { EmailStatusValue } from "../../core/email-status";
+import type { ContactStatusValue } from "../../core/contact-status";
 import { BodyLiveEditor } from "../body-live-editor";
 import { AttachmentPathSuggest } from "../path-suggest";
 import { confirm } from "./confirm";
@@ -48,7 +48,7 @@ export interface EmailDetailHost {
 	/** 当前能否发送（已验收 / 未发送 / 邮箱有效）。 */
 	isEmailSendable(row: EmailRow): boolean;
 	/** 失效状态（未标记返回 null）。 */
-	emailInvalidStatus(row: EmailRow): EmailStatusValue | null;
+	emailInvalidStatus(row: EmailRow): ContactStatusValue | null;
 	/** 设置里是否启用了邮件签名。 */
 	signatureEnabled(): boolean;
 	/** 最近一次失败原因。 */

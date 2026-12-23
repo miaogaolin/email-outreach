@@ -1,11 +1,13 @@
 import { channelDisplayLabel } from "./channel-labels";
 import {
-	EFFECTIVE_EMAIL_STATUS,
-	isEmailStatusTag,
+	EFFECTIVE_CONTACT_STATUS,
+	isContactStatusTag,
+	normalizeStatusValue,
 	tagOfStatus,
-} from "./email-status";
+	type ContactStatusKind,
+} from "./contact-status";
 import { parseContacts } from "./contact-parser";
-import type { Contact, ContactChannel } from "./types";
+import type { Contact } from "./types";
 
 const EMAIL_RE = /^[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
 const CHANNEL_TAG_RE = /^#Contact(?:\/[A-Za-z0-9_-]+)?$/i;
@@ -23,15 +25,23 @@ export const CONTACT_TAG_OPTIONS = [
 	"#Contact/Email",
 ];
 
-/** 电话/链接行：`tag` 为空表示不加渠道标签。 */
+/** 电话/链接行：`tag` 为空表示不加渠道标签；`mark` 是状态标签（`#联系状态/…`）。 */
 export interface ContactDraftValue {
 	value: string;
 	tag: string;
+	mark: string;
 }
 
-/** 邮箱行：`mark` 是邮箱状态标签（`#邮箱状态/…`），空串表示无标记。 */
+/** 邮箱行：`mark` 是状态标签（`#联系状态/…`），空串表示无标记。 */
 export interface ContactEmailDraft {
 	value: string;
+	mark: string;
+}
+
+/** 其它渠道行（归不到电话/链接的 `#Contact/...` 标签行）：可改内容，标签原样保留。 */
+export interface ContactChannelDraft {
+	tag: string;
+	content: string;
 	mark: string;
 }
 
@@ -43,8 +53,8 @@ export interface ContactDraft {
 	emails: ContactEmailDraft[];
 	phones: ContactDraftValue[];
 	links: ContactDraftValue[];
-	/** 归不到电话/链接行的渠道（原样写回，不在表单里展示）。 */
-	extraChannels: ContactChannel[];
+	/** 归不到电话/链接行的渠道（标签固定，可改内容和状态）。 */
+	extraChannels: ContactChannelDraft[];
 }
 
 export interface ContactTarget {
@@ -135,30 +145,51 @@ function cleanValueRows(rows: readonly ContactDraftValue[]): ContactDraftValue[]
 		const key = value.toLowerCase();
 		if (seen.has(key)) continue;
 		seen.add(key);
-		out.push({ value, tag: row.tag.trim() });
+		out.push({ value, tag: row.tag.trim(), mark: row.mark.trim() });
 	}
 	return out;
 }
 
-/** 某个邮箱在联系人上的状态标签（`#邮箱状态/…`），没有标记返回空串。 */
-export function emailMarkOf(contact: Contact, email: string): string {
-	const target = email.trim().toLowerCase();
-	if (!target) return "";
-	const mark = (contact.emailStatuses ?? []).find(
-		(item) => item.email.trim().toLowerCase() === target,
+/** 某个联系方式行的状态标签（`#联系状态/…`），没有标记返回空串。 */
+export function statusMarkOf(
+	contact: Contact,
+	kind: ContactStatusKind,
+	value: string,
+): string {
+	const key = normalizeStatusValue(kind, value);
+	if (!key) return "";
+	const mark = (contact.statuses ?? []).find(
+		(item) => item.kind === kind && item.value === key,
 	);
 	return mark ? mark.tag : "";
 }
 
-/** 草稿里是否有邮箱被标了 `#邮箱状态/有效沟通`（保存时要把客户进度改成 3.有效沟通）。 */
-export function draftHasEffectiveEmail(draft: ContactDraft): boolean {
-	const effectiveTag = tagOfStatus(EFFECTIVE_EMAIL_STATUS);
-	return draft.emails.some(
-		(row) => row.value.trim() !== "" && row.mark.trim() === effectiveTag,
+/** 某个邮箱在联系人上的状态标签（`#联系状态/…`），没有标记返回空串。 */
+export function emailMarkOf(contact: Contact, email: string): string {
+	return statusMarkOf(contact, "email", email);
+}
+
+/** 草稿里是否有任意一行被标了 `#联系状态/有效沟通`（保存时要把客户进度改成 3.有效沟通）。 */
+export function draftHasEffectiveContact(draft: ContactDraft): boolean {
+	const effectiveTag = tagOfStatus(EFFECTIVE_CONTACT_STATUS);
+	return (
+		draft.emails.some(
+			(row) => row.value.trim() !== "" && row.mark.trim() === effectiveTag,
+		) ||
+		[...draft.phones, ...draft.links].some(
+			(row) => row.value.trim() !== "" && row.mark.trim() === effectiveTag,
+		) ||
+		draft.extraChannels.some(
+			(row) => row.mark.trim() === effectiveTag,
+		)
 	);
 }
 
+/** 旧名字：草稿里是否有有效沟通标记。 */
+export const draftHasEffectiveEmail = draftHasEffectiveContact;
+
 export function contactDraftFromContact(contact: Contact): ContactDraft {
+	// 渠道标签与电话/链接行一一对应：取到就化成那一行的下拉值，剩下的当「其它渠道」。
 	const channels = contact.channels.map((channel) => ({ ...channel }));
 	const takeTag = (value: string): string => {
 		const key = value.trim();
@@ -169,19 +200,31 @@ export function contactDraftFromContact(contact: Contact): ContactDraft {
 		if (index < 0) return "";
 		return channels.splice(index, 1)[0]!.tag;
 	};
-	const phones = contact.phones.map((value) => ({ value, tag: takeTag(value) }));
-	const links = contact.links.map((value) => ({ value, tag: takeTag(value) }));
+	const phones = contact.phones.map((value) => ({
+		value,
+		tag: takeTag(value),
+		mark: statusMarkOf(contact, "phone", value),
+	}));
+	const links = contact.links.map((value) => ({
+		value,
+		tag: takeTag(value),
+		mark: statusMarkOf(contact, "link", value),
+	}));
 	return {
 		name: contact.name,
 		role: contact.role,
 		note: contact.notes.join("；"),
 		emails: contact.emails.map((email) => ({
 			value: email,
-			mark: emailMarkOf(contact, email),
+			mark: statusMarkOf(contact, "email", email),
 		})),
 		phones,
 		links,
-		extraChannels: channels,
+		extraChannels: channels.map((channel) => ({
+			tag: channel.tag,
+			content: channel.content,
+			mark: channel.statusTag ?? "",
+		})),
 	};
 }
 
@@ -192,15 +235,33 @@ export function validateContactDraft(draft: ContactDraft): string[] {
 		const value = row.value.trim();
 		if (!value) continue;
 		if (!EMAIL_RE.test(value)) errors.push(`邮箱格式不正确：${value}`);
-		if (!isEmailStatusTag(row.mark)) {
-			errors.push(`邮箱状态只能是 #邮箱状态/有效沟通、失效、不存在、已满、拒收：${row.mark}`);
+		if (!isContactStatusTag(row.mark)) {
+			errors.push(
+				`状态只能是 #联系状态/有效沟通、失效、不存在、已满、拒收：${row.mark}`,
+			);
 		}
 	}
 	for (const row of [...draft.phones, ...draft.links]) {
 		const tag = row.tag.trim();
+		if (tag && !CHANNEL_TAG_RE.test(tag)) {
+			errors.push(`渠道标签要以 #Contact 开头：${tag}`);
+		}
+		if (!isContactStatusTag(row.mark)) {
+			errors.push(
+				`状态只能是 #联系状态/有效沟通、失效、不存在、已满、拒收：${row.mark}`,
+			);
+		}
+	}
+	for (const row of draft.extraChannels) {
+		const tag = row.tag.trim();
 		if (!tag) continue;
 		if (!CHANNEL_TAG_RE.test(tag)) {
 			errors.push(`渠道标签要以 #Contact 开头：${tag}`);
+		}
+		if (!isContactStatusTag(row.mark)) {
+			errors.push(
+				`状态只能是 #联系状态/有效沟通、失效、不存在、已满、拒收：${row.mark}`,
+			);
 		}
 	}
 	return errors;
@@ -219,7 +280,9 @@ export function renderContactBlock(draft: ContactDraft): string[] {
 	const lines: string[] = [head];
 	// 标签挂在邮箱行上时（`#Contact/Email`），合并回邮箱行，避免多出一行重复的邮箱。
 	const extra = draft.extraChannels.map((channel) => ({ ...channel }));
-	const takeExtraFor = (value: string): ContactChannel | null => {
+	const takeExtraFor = (value: string):
+		| { tag: string; content: string; mark: string }
+		| null => {
 		if (!value) return null;
 		const index = extra.findIndex(
 			(channel) => channel.content.trim().toLowerCase() === value.toLowerCase(),
@@ -238,16 +301,20 @@ export function renderContactBlock(draft: ContactDraft): string[] {
 		lines.push(`\t- ${email}${tags ? ` ${tags}` : ""}`);
 	}
 	for (const row of cleanValueRows(draft.phones)) {
-		lines.push(`\t- ${row.value}${row.tag ? ` ${row.tag}` : ""}`);
+		const tags = [row.mark, row.tag].filter(Boolean).join(" ");
+		lines.push(`\t- ${row.value}${tags ? ` ${tags}` : ""}`);
 	}
 	for (const row of cleanValueRows(draft.links)) {
-		lines.push(`\t- ${row.value}${row.tag ? ` ${row.tag}` : ""}`);
+		const tags = [row.mark, row.tag].filter(Boolean).join(" ");
+		lines.push(`\t- ${row.value}${tags ? ` ${tags}` : ""}`);
 	}
 	for (const channel of extra) {
 		const tag = channel.tag.trim();
 		const content = channel.content.trim();
+		const mark = channel.mark.trim();
 		if (!tag) continue;
-		lines.push(`\t- ${content ? `${content} ${tag}` : tag}`);
+		const tags = [mark, tag].filter(Boolean).join(" ");
+		lines.push(`\t- ${content ? `${content} ` : ""}${tags}`);
 	}
 	return lines;
 }

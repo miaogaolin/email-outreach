@@ -5,17 +5,19 @@ import {
 	contactRoleOptions,
 	contactTagOptions,
 	deleteContactFromContent,
-	draftHasEffectiveEmail,
+	draftHasEffectiveContact,
 	emailMarkOf,
+	statusMarkOf,
 	emptyContactDraft,
 	replaceContactInContent,
 } from "../../core/contact-editor";
 import { channelDisplayLabel } from "../../core/channel-labels";
 import {
-	EFFECTIVE_EMAIL_STATUS,
+	EFFECTIVE_CONTACT_STATUS,
 	isInvalidStatus,
 	statusOfTag,
-} from "../../core/email-status";
+	summarizeInvalidStatuses,
+} from "../../core/contact-status";
 import { parseContacts } from "../../core/contact-parser";
 import type {
 	Contact,
@@ -34,7 +36,7 @@ export interface ContactManageHost {
 	roleHistory(): string[];
 	/** 记住这次填写的岗位，供下次下拉选择。 */
 	rememberRole(role: string | null): void;
-	/** 保存的联系人里有邮箱被标了 `#有效沟通`：把客户进度改成 3.有效沟通。 */
+	/** 保存的联系人里有任意联系方式被标了 `#联系状态/有效沟通`：把客户进度改成 3.有效沟通。 */
 	onEffectiveContact(): Promise<void>;
 }
 
@@ -84,10 +86,17 @@ export class ContactModal extends Modal {
 		const withEmail = this.parsed.contacts.filter(
 			(contact) => contact.emails.length > 0,
 		).length;
+		const invalidMarks = this.parsed.contacts.flatMap((contact) =>
+			(contact.statuses ?? []).filter((mark) => isInvalidStatus(mark.status)),
+		);
 		this.bodyEl.createEl("p", {
 			cls: "eo-muted",
 			text: this.parsed.headingFound
-				? `解析自第 ${this.parsed.headingLine} 行的联系人区段，共 ${this.parsed.contacts.length} 个条目，其中 ${withEmail} 个有邮箱。`
+				? `解析自第 ${this.parsed.headingLine} 行的联系人区段，共 ${this.parsed.contacts.length} 个条目，其中 ${withEmail} 个有邮箱${
+						invalidMarks.length > 0
+							? `；已标记失效的联系方式 ${invalidMarks.length} 个（${summarizeInvalidStatuses(invalidMarks)}）`
+							: ""
+					}。`
 				: "没有找到联系人区段，点「新增联系人」会自动创建 ## 联系人 区段。",
 		});
 
@@ -144,37 +153,53 @@ export class ContactModal extends Modal {
 			card.createDiv({ cls: "eo-contact-role", text: `职位：${contact.role}` });
 		}
 		for (const email of contact.emails) {
-			const line = card.createDiv({ cls: "eo-contact-line" });
-			line.createSpan({ text: `邮箱：${email}` });
-			const mark = emailMarkOf(contact, email);
-			if (mark) {
-				const status = statusOfTag(mark);
-				const invalid = status ? isInvalidStatus(status) : false;
-				line.createSpan({
-					cls: invalid ? "eo-badge eo-badge-warn" : "eo-badge",
-					text: invalid
-						? status === "失效"
-							? "失效"
-							: `失效·${status}`
-						: EFFECTIVE_EMAIL_STATUS,
-				});
-			}
+			this.statusLine(card, `邮箱：${email}`, emailMarkOf(contact, email));
 		}
 		for (const phone of contact.phones) {
-			card.createDiv({ cls: "eo-contact-line", text: `电话：${phone}` });
+			this.statusLine(
+				card,
+				`电话：${phone}`,
+				statusMarkOf(contact, "phone", phone),
+			);
 		}
 		for (const link of contact.links) {
-			card.createDiv({ cls: "eo-contact-line", text: `链接：${link}` });
+			this.statusLine(
+				card,
+				`链接：${link}`,
+				statusMarkOf(contact, "link", link),
+			);
 		}
 		for (const channel of contact.channels) {
-			card.createDiv({
-				cls: "eo-contact-line",
-				text: `渠道：${channelDisplayLabel(channel.tag)}${channel.content ? ` ${channel.content}` : ""}`,
-			});
+			this.statusLine(
+				card,
+				`渠道：${channelDisplayLabel(channel.tag)}${channel.content ? ` ${channel.content}` : ""}`,
+				channel.statusTag ?? "",
+			);
 		}
 		for (const note of contact.notes) {
 			card.createDiv({ cls: "eo-contact-line eo-muted", text: `备注：${note}` });
 		}
+	}
+
+	/** 一行联系方式 + 状态徽标（有效沟通 / 失效 / 失效·不存在）。 */
+	private statusLine(
+		card: HTMLElement,
+		label: string,
+		mark: string,
+	): void {
+		const line = card.createDiv({ cls: "eo-contact-line" });
+		line.createSpan({ text: label });
+		if (!mark) return;
+		const status = statusOfTag(mark);
+		const invalid = status ? isInvalidStatus(status) : false;
+		line.createSpan({
+			cls: invalid ? "eo-badge eo-badge-warn" : "eo-badge",
+			text: invalid
+				? status === "失效"
+					? "失效"
+					: `失效·${status}`
+				: EFFECTIVE_CONTACT_STATUS,
+		});
 	}
 
 	private openForm(contact: Contact | null): void {
@@ -201,7 +226,7 @@ export class ContactModal extends Modal {
 				if (!result.ok) return result.error ?? "保存失败";
 				await this.host.writeCustomerContent(this.record.path, result.content);
 				this.host.rememberRole(draft.role);
-				if (draftHasEffectiveEmail(draft)) {
+				if (draftHasEffectiveContact(draft)) {
 					await this.host.onEffectiveContact();
 				}
 				await this.reload();

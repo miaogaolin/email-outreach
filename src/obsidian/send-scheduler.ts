@@ -30,6 +30,8 @@ export interface SendSchedulerHost {
 	blockedKeys(now: Date): Set<string>;
 	/** 收件邮箱被标了失效状态的邮件不进队列。 */
 	isEmailInvalid(row: EmailRow): boolean;
+	/** 客户进度已过开发阶段（`3.有效沟通` 起、或人工结论）：不再到点自动发送。 */
+	isCustomerDormant(row: EmailRow): boolean;
 	notify(message: string, timeout?: number): void;
 }
 
@@ -81,6 +83,7 @@ export class SendScheduler {
 				now,
 				excludeKeys: this.host.blockedKeys(now),
 				isEmailInvalid: (row) => this.host.isEmailInvalid(row),
+				isCustomerDormant: (row) => this.host.isCustomerDormant(row),
 			});
 			if (due.length === 0) return 0;
 

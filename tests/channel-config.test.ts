@@ -14,7 +14,11 @@ suite("channel config");
 
 function contact(
 	id: string,
-	channels: Array<{ tag: string; content: string }>,
+	channels: Array<{
+		tag: string;
+		content: string;
+		status?: "有效沟通" | "失效" | "不存在" | "已满" | "拒收" | null;
+	}>,
 ): Contact {
 	return {
 		id,
@@ -22,7 +26,7 @@ function contact(
 		name: `联系人 ${id}`,
 		role: null,
 		emails: [],
-		emailStatuses: [],
+		statuses: [],
 		phones: [],
 		links: [],
 		notes: [],
@@ -190,5 +194,31 @@ test("按渠道分组：每个联系人只进一个组，组按列表顺序排�
 		groupContactsByChannel(contacts, configs, false).length,
 		0,
 		"总开关关闭不分组",
+	);
+});
+
+test("失效渠道不参与选择，按优先级顺延到下一条", () => {
+	const marked = contact("C1", [
+		{ tag: "#Contact/WA", content: "+19185514828", status: "失效" },
+		{ tag: "#Contact/LinkedIn", content: "in/x", status: "有效沟通" },
+	]);
+	const configs = [config({ channel: "WA" }), config({ channel: "LinkedIn" })];
+	const chosen = selectContactChannel(marked, configs, true);
+	assertEqual(chosen?.tag, "#Contact/LinkedIn", "WA 失效后顺延到 LinkedIn");
+	assert(
+		chosen?.content === "in/x",
+		`应选中 LinkedIn 的内容：${chosen?.content}`,
+	);
+	const groups = groupContactsByChannel([marked], configs, true);
+	assertEqual(groups.length, 1, "只有可用渠道成组");
+	assertEqual(groups[0]![0]!.chosen.tag, "#Contact/LinkedIn", "分组用的是可用渠道");
+
+	const allInvalid = contact("C2", [
+		{ tag: "#Contact/WA", content: "+19185514828", status: "不存在" },
+	]);
+	assertEqual(
+		selectContactChannel(allInvalid, configs, true),
+		null,
+		"全部失效时不选任何渠道",
 	);
 });

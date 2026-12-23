@@ -4,9 +4,13 @@ import {
 	contactsWithUsableEmail,
 	emailStatusOf,
 	invalidStatusOf,
+	usableChannels,
 	usableEmails,
+	usableLinks,
+	usablePhones,
 	extractContactSection,
 	findContactByEmail,
+	statusOf,
 } from "../src/core/contact-parser";
 import { suite, test, assert, assertEqual } from "./harness";
 
@@ -371,20 +375,20 @@ test("落单的括号不会进姓名", () => {
 	assertEqual(second.contacts[0]!.name, "官网销售 备注", "落单括号被丢掉");
 });
 
-test("邮箱状态标签：同行标记进 emailStatuses，状态解析稳定", () => {
+test("联系状态标签：同行标记进 statuses，状态解析稳定", () => {
 	const result = parseContacts(`## Contact
 - Kim Lucas 采购
-	- kim.lucas@example.com #邮箱状态/不存在
+	- kim.lucas@example.com #联系状态/不存在
 	- kim.backup@example.com
 - Mike Wang
-	- mike@example.com #邮箱状态/有效沟通
+	- mike@example.com #联系状态/有效沟通
 - Ann Lee
-	- ann@example.com #邮箱状态
+	- ann@example.com #联系状态
 `);
 	const kim = result.contacts[0]!;
 	assertEqual(kim.emails, ["kim.lucas@example.com", "kim.backup@example.com"], "emails 保留全部地址");
 	assertEqual(
-		kim.emailStatuses.map((mark) => `${mark.email}:${mark.status}`),
+		kim.statuses.map((mark) => `${mark.value}:${mark.status}`),
 		["kim.lucas@example.com:不存在"],
 		"只标同行的那个邮箱",
 	);
@@ -393,29 +397,74 @@ test("邮箱状态标签：同行标记进 emailStatuses，状态解析稳定", 
 	assertEqual(emailStatusOf(kim, "kim.backup@example.com"), null, "未标记返回 null");
 	assertEqual(invalidStatusOf(kim, "kim.lucas@example.com"), "不存在", "失效状态查询");
 	const mike = result.contacts[1]!;
-	assertEqual(mike.emailStatuses[0]?.status, "有效沟通", "有效沟通");
+	assertEqual(mike.statuses[0]?.status, "有效沟通", "有效沟通");
 	assertEqual(usableEmails(mike), ["mike@example.com"], "有效沟通仍可用");
 	assertEqual(invalidStatusOf(mike, "mike@example.com"), null, "有效沟通不算失效");
 	const ann = result.contacts[2]!;
-	assertEqual(ann.emailStatuses[0]?.status, "失效", "裸标签归失效");
+	assertEqual(ann.statuses[0]?.status, "失效", "裸标签归失效");
 	assertEqual(usableEmails(ann), [], "全部失效");
 	assertEqual(contactsWithUsableEmail(result.contacts).length, 2, "两个联系人还有可用邮箱");
 });
 
-test("邮箱状态标签不进备注和 raw，也不影响姓名/岗位", () => {
+test("联系状态标签不进备注和 raw，也不影响姓名/岗位", () => {
 	const result = parseContacts(`## Contact
-- Daniel Mueller(采购) daniel@example.com #邮箱状态/拒收
+- Daniel Mueller(采购) daniel@example.com #联系状态/拒收
 `);
 	const contact = result.contacts[0]!;
 	assertEqual(contact.name, "Daniel Mueller", "姓名");
 	assertEqual(contact.role, "采购", "岗位");
 	assert(
-		!contact.raw.includes("#邮箱状态"),
+		!contact.raw.includes("#联系状态"),
 		`raw 不应带标签：${contact.raw}`,
 	);
 	assert(
-		!contact.notes.join(" ").includes("#邮箱状态"),
+		!contact.notes.join(" ").includes("#联系状态"),
 		`notes 不应带标签：${contact.notes.join(" | ")}`,
 	);
-	assertEqual(contact.emailStatuses[0]?.email, "daniel@example.com", "状态挂到邮箱");
+	assertEqual(contact.statuses[0]?.value, "daniel@example.com", "状态挂到邮箱");
+});
+
+test("联系状态覆盖电话、链接与其它渠道", () => {
+	const result = parseContacts(`## Contact
+- Ron Downing(采购)
+	- ron@airgas.com #联系状态/有效沟通 #Contact/Email
+	- +19185514828 #联系状态/失效 #Contact/WA
+	- https://linkedin.com/in/ron #联系状态/不存在 #Contact/LinkedIn
+	- wechat: ron_wx #联系状态/已满 #Contact/WeChat
+- Ann Lee
+	- +17242639379 #Contact/WA
+	- linkedin.com/in/ann #Contact/LinkedIn
+`);
+	const ron = result.contacts[0]!;
+	assertEqual(
+		ron.statuses.map((mark) => `${mark.kind}:${mark.value}:${mark.status}`),
+		[
+			"email:ron@airgas.com:有效沟通",
+			"phone:19185514828:失效",
+			"link:https://linkedin.com/in/ron:不存在",
+			"channel:wechat: ron_wx:已满",
+		],
+		"每种取值各一条标记（渠道内容保留原文）",
+	);
+	assertEqual(usableEmails(ron), ["ron@airgas.com"], "有效沟通的邮箱可用");
+	assertEqual(usablePhones(ron), [], "失效电话被过滤");
+	assertEqual(usableLinks(ron), [], "失效链接被过滤");
+	assertEqual(usableChannels(ron)[0]?.tag, "#Contact/Email", "失效渠道被过滤");
+	assertEqual(statusOf(ron, { kind: "phone", value: "1 (918) 551-4828" }), "失效", "电话按数字查状态");
+	// 未标记的联系人不受影响
+	const ann = result.contacts[1]!;
+	assertEqual(ann.statuses, [], "没标签就没有标记");
+	assertEqual(usablePhones(ann), ["+17242639379"], "未标记电话可用");
+	assertEqual(usableChannels(ann).length, 2, "未标记渠道全部可用");
+});
+
+test("渠道内容里不带状态标签", () => {
+	const result = parseContacts(`## Contact
+- Ann Lee
+	- +17242639379 #联系状态/有效沟通 #Contact/WA
+`);
+	const channel = result.contacts[0]!.channels[0]!;
+	assertEqual(channel.content, "+17242639379", "content 只剩值");
+	assertEqual(channel.status, "有效沟通", "status 记在渠道上");
+	assertEqual(channel.statusTag, "#联系状态/有效沟通", "原文标签保留");
 });

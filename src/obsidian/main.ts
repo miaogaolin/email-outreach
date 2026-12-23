@@ -28,10 +28,10 @@ import {
 } from "../core/contact-parser";
 import {
 	isInvalidStatus,
-	setEmailStatusInContent,
+	setContactStatusInContent,
 	summarizeInvalidStatuses,
-	type EmailStatusValue,
-} from "../core/email-status";
+	type ContactStatusValue,
+} from "../core/contact-status";
 import {
 	advanceProgressValue,
 	applyContactLogToFrontmatter,
@@ -41,6 +41,7 @@ import {
 	CONTACT_LOG_PROGRESS_TARGET,
 	formatContactLogDate,
 	formatProgressValue,
+	isDormantProgress,
 } from "../core/contact-log";
 import {
 	collectPropertyKeys,
@@ -87,6 +88,7 @@ import {
 	markEmailReminderSentInContent,
 	reconcileSentEmailRemindersInContent,
 	removeEmailReminderFromContent,
+	removePendingRemindersInContent,
 	stripInsertedWhatsAppLinksInContent,
 	uncheckEmailReminderInContent,
 	upsertEmailRemindersInContent,
@@ -96,6 +98,7 @@ import { summarizeRunStatuses, mergeDevStatuses } from "../core/run-status";
 import { parseJsonLoose, validateAIResult } from "../core/schema";
 import { pruneSelection } from "../core/selection";
 import {
+	countDormantSends,
 	countLegacyAcceptedSends,
 	countPendingSends,
 	countUnsendableAccepted,
@@ -156,6 +159,7 @@ import {
 import { CustomerRepo } from "./customer-repo";
 import { createImapTransport } from "./imap-transport";
 import { migrateAILinks } from "./customer-links";
+import { migrateContactStatusTags } from "./status-tags";
 import { EmailStore } from "./email-store";
 import { EmailListView } from "./email-list-view";
 import { InvalidEmailIndex } from "./invalid-email-index";
@@ -320,6 +324,7 @@ export default class EmailOutreachPlugin
 		this.app.workspace.onLayoutReady(() => {
 			this.sendScheduler.trigger();
 			void this.migrateCustomerAILinks();
+			void this.migrateLegacyStatusTags();
 			this.startBounceChecks();
 		});
 		this.registerDomEvent(window, "focus", () => this.sendScheduler.trigger());
@@ -385,6 +390,23 @@ export default class EmailOutreachPlugin
 		await this.refreshEmailList();
 	}
 
+	/**
+	 * 启动时把客户笔记里的旧状态标签 `#邮箱状态/…` 改成 `#联系状态/…`。
+	 * 幂等；只改联系人区段，区段外不动。
+	 */
+	async migrateLegacyStatusTags(): Promise<void> {
+		const migrated = await migrateContactStatusTags(
+			this.adapter,
+			this.repo.list(true),
+		);
+		if (migrated === 0) return;
+		new Notice(`已把 ${migrated} 个客户笔记的联系状态标签改成 #联系状态`);
+		await this.invalidIndex.refresh();
+		this.repo.invalidate();
+		this.refreshWorkbenchViews();
+		await this.refreshEmailList();
+	}
+
 	private initializeServices(): void {
 		this.adapter = new VaultAdapter(this.app);
 		this.repo = new CustomerRepo(
@@ -437,6 +459,7 @@ export default class EmailOutreachPlugin
 			sendScheduled: (row) => this.mailSender.send(row, "scheduled"),
 			blockedKeys: (now) => this.mailSender.blockedKeys(now),
 			isEmailInvalid: (row) => this.isEmailInvalid(row),
+			isCustomerDormant: (row) => this.isCustomerDormant(row),
 			notify: (message, timeout) => new Notice(message, timeout),
 		});
 		this.invalidIndex = new InvalidEmailIndex({
@@ -447,7 +470,7 @@ export default class EmailOutreachPlugin
 
 	private invalidIndexDir = "";
 
-	/** 重建失效邮箱索引（客户笔记里的 `#邮箱状态/…` 标签），扫完刷新邮件列表。 */
+	/** 重建失效邮箱索引（客户笔记里的 `#联系状态/…` 标签），扫完刷新邮件列表。 */
 	private async refreshInvalidIndex(): Promise<void> {
 		this.invalidIndexDir = this.settings.customerDir.trim();
 		await this.invalidIndex.refresh();
@@ -991,9 +1014,58 @@ export default class EmailOutreachPlugin
 		).open();
 	}
 
+	/** 客户进度是否已过开发阶段（`3.有效沟通` 起、或「不开发」这类人工结论）：不再联系。 */
+	private isDormantCustomer(customer: CustomerRecord | null): boolean {
+		if (!customer) return false;
+		return isDormantProgress(customer.fm[CONTACT_LOG_PROGRESS_KEY]);
+	}
+
+	/** 按客户笔记名（邮件列表行的 `customerName`）查进度是否已过开发阶段。 */
+	private isDormantCustomerName(customerName: string): boolean {
+		const name = customerName.trim();
+		if (!name) return false;
+		const record = this.repo.list().find((item) => item.name === name);
+		return this.isDormantCustomer(record ?? null);
+	}
+
+	/** 该邮件所在客户的进度是否已过开发阶段（停自动发送用）。 */
+	isCustomerDormant(row: EmailRow): boolean {
+		return this.isDormantCustomerName(row.customerName);
+	}
+
 	/**
-	 * 联系人里某个邮箱被标了 `#有效沟通`：把客户进度改成 `3.有效沟通`。
+	 * 客户已过开发阶段时，删掉 AI 文件里未完成的 `## 发送提醒` 任务。
+	 * 返回删除条数；不需要改或改不了时返回 0。
+	 */
+	private async sweepDormantReminders(aiFilePath: string): Promise<number> {
+		let content: string;
+		try {
+			content = await this.adapter.read(aiFilePath);
+		} catch (error) {
+			console.warn("[email-outreach] 读取 AI 文件失败", aiFilePath, error);
+			return 0;
+		}
+		try {
+			const parsed = parseCustomerAIFile(content);
+			const customer = await this.resolveCustomer(
+				aiFilePath,
+				parsed.file.customerLink,
+			);
+			if (!this.isDormantCustomer(customer)) return 0;
+			const result = removePendingRemindersInContent(content);
+			if (result.removed === 0 || result.content === content) return 0;
+			await this.adapter.write(aiFilePath, result.content);
+			return result.removed;
+		} catch (error) {
+			console.warn("[email-outreach] 清理已过阶段客户的提醒失败", aiFilePath, error);
+			return 0;
+		}
+	}
+
+	/**
+	 * 联系人里某个联系方式被标了 `#联系状态/有效沟通`：把客户进度改成 `3.有效沟通`。
 	 * 只向前推（已到报价/样品/订单等不动），不改最近联系时间，也不动其它字段。
+	 * 推进后客户就不再联系：立即把该客户 AI 文件里未完成的发送提醒删掉。
 	 */
 	private async promoteProgressToEffective(
 		customerPath: string,
@@ -1025,6 +1097,31 @@ export default class EmailOutreachPlugin
 		this.repo.invalidate();
 		this.refreshWorkbenchViews();
 		await this.refreshEmailList();
+		// 进度到「有效沟通」就不再联系：把该客户 AI 文件里未完成的提醒删掉。
+		await this.sweepDormantRemindersForCustomer(customerPath);
+	}
+
+	/** 按客户笔记找到 AI 开发信息文件，再清未完成的发送提醒。 */
+	private async sweepDormantRemindersForCustomer(
+		customerPath: string,
+	): Promise<void> {
+		try {
+			const customer = this.customerRecordFor(customerPath);
+			if (!this.isDormantCustomer(customer)) return;
+			const propertyName = this.settings.linkPropertyName || "AI开发信息";
+			const target = parseSingleWikilink(customer.fm[propertyName]);
+			const aiPath = target
+				? this.adapter.resolveLinkPath(target, customerPath)
+				: null;
+			if (!aiPath) return;
+			const removed = await this.sweepDormantReminders(aiPath);
+			if (removed > 0) {
+				await this.emailStore.refresh();
+				new Notice(`客户已在后续阶段，已删掉 ${removed} 条未完成的发送提醒`);
+			}
+		} catch (error) {
+			console.warn("[email-outreach] 清理已过阶段客户的提醒失败", customerPath, error);
+		}
 	}
 
 	// ------------------------------------------------------- 收件（IMAP）查退信
@@ -1083,7 +1180,7 @@ export default class EmailOutreachPlugin
 
 	/**
 	 * 读 INBOX 最近（或上次之后）的邮件，只解析退信，把认出的失效地址写进客户笔记的
-	 * `#邮箱状态/…` 标签。返回一句话结果（也会在手动/有新标记时弹 Notice）。
+	 * `#联系状态/…` 标签。返回一句话结果（也会在手动/有新标记时弹 Notice）。
 	 */
 	async checkBounces(options: { manual?: boolean } = {}): Promise<string> {
 		if (this.bounceCheckInFlight) return await this.bounceCheckInFlight;
@@ -1143,13 +1240,13 @@ export default class EmailOutreachPlugin
 		}
 
 		// 认出退信里的地址 → 状态（同一个地址只取第一条判定）。
-		const found = new Map<string, EmailStatusValue>();
+		const found = new Map<string, ContactStatusValue>();
 		for (const message of result.messages) {
 			for (const entry of parseBounceReport(message.raw)) {
 				if (!found.has(entry.address)) found.set(entry.address, entry.status);
 			}
 		}
-		const marked: Array<{ address: string; status: EmailStatusValue }> = [];
+		const marked: Array<{ address: string; status: ContactStatusValue }> = [];
 		let skipped = 0;
 		for (const [address, status] of found) {
 			if (!candidates.has(address)) {
@@ -1222,7 +1319,7 @@ export default class EmailOutreachPlugin
 	/** 把某个失效地址写进所有含它的客户笔记（返回被改动的客户名）。 */
 	private async markBouncesForAddress(
 		address: string,
-		status: EmailStatusValue,
+		status: ContactStatusValue,
 	): Promise<string[]> {
 		const dir = normalizeDir(this.settings.customerDir);
 		if (!dir) return [];
@@ -1245,7 +1342,7 @@ export default class EmailOutreachPlugin
 				(contact) => invalidStatusOf(contact, target) !== null,
 			);
 			if (alreadyInvalid) continue;
-			const result = setEmailStatusInContent(content, target, status);
+			const result = setContactStatusInContent(content, { kind: "email", value: target }, status);
 			if (!result.changed) continue;
 			await this.adapter.write(file.path, result.content);
 			await this.invalidIndex.refreshFile(file.path);
@@ -1789,7 +1886,7 @@ export default class EmailOutreachPlugin
 			);
 			if (invalidStatus) {
 				new Notice(
-					`收件邮箱 ${diskRecord.email} 已标记失效（${invalidStatus}），无法验收；先到客户笔记联系人区段改掉 #邮箱状态 标签`,
+					`收件邮箱 ${diskRecord.email} 已标记失效（${invalidStatus}），无法验收；先到客户笔记联系人区段改掉 #联系状态 标签`,
 					10000,
 				);
 				return false;
@@ -2041,6 +2138,7 @@ export default class EmailOutreachPlugin
 			now,
 			excludeKeys: this.mailSender.blockedKeys(now),
 			isEmailInvalid: (row) => this.isEmailInvalid(row),
+			isCustomerDormant: (row) => this.isCustomerDormant(row),
 		});
 		if (due.length === 0) {
 			new Notice("没有到期的开发邮件（已验收且建议发送时间已到的邮件才会出现在这里）");
@@ -2098,6 +2196,8 @@ export default class EmailOutreachPlugin
 		/** 邮箱被标失效状态的已验收未发送邮件数，及按状态的明细。 */
 		suppressed: number;
 		suppressedSummary: string;
+		/** 客户已过开发阶段、暂停自动发送的邮件数。 */
+		dormant: number;
 		nextAt: Date | null;
 		sending: Set<string>;
 	} {
@@ -2120,10 +2220,12 @@ export default class EmailOutreachPlugin
 			legacy: countLegacyAcceptedSends(rows),
 			suppressed: invalidRows.length,
 			suppressedSummary,
+			dormant: countDormantSends(rows, (row) => this.isCustomerDormant(row)),
 			nextAt: nextDueAt(
 				rows,
 				blocked,
 				(row) => this.isEmailInvalid(row),
+				(row) => this.isCustomerDormant(row),
 			),
 			sending: this.mailSender?.sendingKeys() ?? new Set<string>(),
 		};
@@ -2147,15 +2249,15 @@ export default class EmailOutreachPlugin
 	}
 
 	/** 失效状态（未标记或有效沟通返回 null）；列表徒标与统计用索引，不读盘。 */
-	emailInvalidStatus(row: EmailRow): EmailStatusValue | null {
+	emailInvalidStatus(row: EmailRow): ContactStatusValue | null {
 		return this.invalidIndex.statusForCustomer(row.customerName, row.record.email);
 	}
 
-	/** 写客户笔记里的邮箱状态标签（status=null 表示去掉标记），并更新索引。 */
+	/** 写客户笔记里的联系状态标签（status=null 表示去掉标记），并更新索引。 */
 	async markEmailInvalid(
 		customerPath: string,
 		email: string,
-		status: EmailStatusValue | null,
+		status: ContactStatusValue | null,
 	): Promise<{ changed: boolean; reason: string | null }> {
 		let content: string;
 		try {
@@ -2168,7 +2270,7 @@ export default class EmailOutreachPlugin
 				}`,
 			};
 		}
-		const result = setEmailStatusInContent(content, email, status);
+		const result = setContactStatusInContent(content, { kind: "email", value: email ?? "" }, status);
 		if (result.changed) {
 			await this.adapter.write(customerPath, result.content);
 		}
@@ -2335,6 +2437,10 @@ export default class EmailOutreachPlugin
 			.filter((file) => file.basename.includes(AI_FILE_SUFFIX));
 		const warnings: string[] = [];
 		let migrated = 0;
+		// 客户笔记按名建一次索引（不强制重扫），用来判断进度是否已过开发阶段。
+		const customerByName = new Map(
+			this.repo.list().map((record) => [record.name, record] as const),
+		);
 
 		for (const file of files) {
 			try {
@@ -2347,16 +2453,28 @@ export default class EmailOutreachPlugin
 				const stripped = stripInsertedWhatsAppLinksInContent(cleaned);
 				// 已发送邮件的提醒被 Reminder 插件「稍后提醒」勾掉时补回完成状态。
 				const reconciled = reconcileSentEmailRemindersInContent(stripped);
-				const parsed = parseCustomerAIFile(reconciled);
-				const tasks = listEmailReminderTasks(reconciled).filter(
+				// 客户进度已过开发阶段：未完成的提醒直接删掉，不再提醒。
+				const parsedDormant = parseCustomerAIFile(reconciled);
+				const linkName = (parsedDormant.file.customerLink ?? "")
+					.split("/")
+					.pop()!
+					.replace(/\.md$/i, "")
+					.trim();
+				const alive = this.isDormantCustomer(
+					customerByName.get(linkName) ?? null,
+				)
+					? removePendingRemindersInContent(reconciled).content
+					: reconciled;
+				const parsed = parseCustomerAIFile(alive);
+				const tasks = listEmailReminderTasks(alive).filter(
 					(task) =>
 						task.kind === "email" &&
 						!task.checked &&
 						!task.done &&
 						isLegacyReminderBlock(task.block),
 				);
-				let updated = reconciled;
-				let changed = reconciled !== content;
+				let updated = alive;
+				let changed = alive !== content;
 				let fileMigrated = 0;
 
 				if (tasks.length > 0) {
@@ -2465,6 +2583,19 @@ export default class EmailOutreachPlugin
 		if (reconciled !== content) {
 			await this.adapter.write(path, reconciled);
 			content = reconciled;
+		}
+		// 客户进度已到后续阶段：对账时把未完成的提醒删掉，不再提醒。
+		const parsedDormant = parseCustomerAIFile(content);
+		const dormantCustomer = await this.resolveCustomer(
+			path,
+			parsedDormant.file.customerLink,
+		);
+		if (this.isDormantCustomer(dormantCustomer)) {
+			const swept = removePendingRemindersInContent(content);
+			if (swept.removed > 0 && swept.content !== content) {
+				await this.adapter.write(path, swept.content);
+				content = swept.content;
+			}
 		}
 		const parsed = parseCustomerAIFile(content);
 		const candidates = listEmailReminderTasks(content).filter(
@@ -2906,7 +3037,7 @@ export default class EmailOutreachPlugin
 		let unreadable = 0;
 		let parseWarnings = 0;
 		let totalContacts = 0;
-		const invalidMarks: Array<{ status: EmailStatusValue }> = [];
+		const invalidMarks: Array<{ status: ContactStatusValue }> = [];
 		for (const record of records) {
 			try {
 				const payload = await this.repo.load(record, 2000);
@@ -2920,7 +3051,7 @@ export default class EmailOutreachPlugin
 					withEmail++;
 				}
 				for (const contact of payload.contacts.contacts) {
-					for (const mark of contact.emailStatuses) {
+					for (const mark of contact.statuses ?? []) {
 						if (isInvalidStatus(mark.status)) invalidMarks.push(mark);
 					}
 				}
@@ -2931,7 +3062,13 @@ export default class EmailOutreachPlugin
 		}
 		lines.push(`[联系人] 有联系人区段 ${withHeading} 家；有可用邮箱 ${withEmail} 家；联系人条目 ${totalContacts} 个`);
 		lines.push(
-			`[失效邮箱] 共 ${invalidMarks.length} 个${invalidMarks.length > 0 ? `（${summarizeInvalidStatuses(invalidMarks)}）` : ""}`,
+			`[失效联系方式] 共 ${invalidMarks.length} 个${invalidMarks.length > 0 ? `（${summarizeInvalidStatuses(invalidMarks)}）` : ""}`,
+		);
+		const dormantCustomers = records.filter((record) =>
+			isDormantProgress(record.fm[CONTACT_LOG_PROGRESS_KEY]),
+		).length;
+		lines.push(
+			`[进度] 已过开发阶段（不再联系/不提醒）的客户 ${dormantCustomers} 家`,
 		);
 		lines.push(`[联系人] 解析提示 ${parseWarnings} 条；读取失败 ${unreadable} 个文件`);
 
@@ -2976,6 +3113,11 @@ export default class EmailOutreachPlugin
 		lines.push(
 			`[发送] 待发送 ${sendStatus.pending} 封；无可用发送时间 ${sendStatus.unsendable} 封；自动发送：${this.settings.autoSendEnabled ? "已开启" : "已关闭"}`,
 		);
+		if (sendStatus.dormant > 0) {
+			lines.push(
+				`[发送] ${sendStatus.dormant} 封因客户已在后续阶段暂停自动发送（仍可手动发送）`,
+			);
+		}
 		if (sendStatus.nextAt) {
 			lines.push(
 				`[发送] 下一封到期时间（本机时区）：${sendStatus.nextAt.toLocaleString()}`,

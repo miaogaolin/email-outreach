@@ -3,6 +3,7 @@ import {
 	isWhatsAppTagText,
 	type WhatsAppPhoneMatch,
 } from "./channel-labels";
+import { hasInvalidStatusTag } from "./contact-status";
 
 /**
  * 判断某一行是否需要生成 WhatsApp 跳转链接。
@@ -62,6 +63,8 @@ export function whatsAppLinkInLines(
 ): WhatsAppLineLink | null {
 	const text = lines[index] ?? "";
 	if (!text.trim() || SKIP_LINE_RE.test(text)) return null;
+	// 邮箱/渠道被标了失效状态的行不再生成跳转链接（fail-closed）。
+	if (hasInvalidStatusTag(text)) return null;
 
 	const isTask = TASK_RE.test(text);
 	const ancestor = isTask ? null : ancestorTaskLine(lines, index);

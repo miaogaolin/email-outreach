@@ -5,15 +5,17 @@ import type {
 	ParseWarning,
 } from "./types";
 import {
-	EFFECTIVE_EMAIL_STATUS,
-	findEmailStatusTag,
+	EFFECTIVE_CONTACT_STATUS,
+	findContactStatusTag,
 	isInvalidStatus,
 	normalizeEmailAddress,
+	normalizeStatusValue,
 	statusOfTag,
-	stripEmailMarks,
-	type EmailStatusMark,
-	type EmailStatusValue,
-} from "./email-status";
+	stripContactStatusMarks,
+	type ContactStatusKind,
+	type ContactStatusMark,
+	type ContactStatusValue,
+} from "./contact-status";
 
 const HEADING_RE = /^##[ \t]+(contact|contacts|联系人|联系方式)[ \t]*$/i;
 const SECTION_END_RE = /^#{1,2}[ \t]+\S/;
@@ -155,7 +157,7 @@ function extractTokens(text: string, keepPhones = false): TokenBag {
 }
 
 function cleanText(text: string): string {
-	return stripEmailMarks(text)
+	return stripContactStatusMarks(text)
 		.replace(/\*\*/g, "")
 		.replace(/[\u200b-\u200d\ufeff]/g, "")
 		.replace(/\s+/g, " ")
@@ -167,10 +169,13 @@ function cleanText(text: string): string {
 /**
  * 联系人行里的 `#Contact/...` 渠道标签：标签保留原样，内容取同一行去掉
  * 该标签后的说明（电话、链接或备注）。支持标签在值后面或前面。
+ * 同一行的 `#联系状态/…` 标签不属于内容，而是这条渠道的状态。
  */
 function extractContactChannels(text: string): ContactChannel[] {
 	const channels: ContactChannel[] = [];
 	const seen = new Set<string>();
+	const statusTag = findContactStatusTag(text);
+	const status = statusTag ? statusOfTag(statusTag) : null;
 	for (const match of text.matchAll(TAG_RE)) {
 		const tag = match[0] ?? "";
 		if (!/^#Contact\b/i.test(tag)) continue;
@@ -178,7 +183,11 @@ function extractContactChannels(text: string): ContactChannel[] {
 		const key = `${tag}\u0000${content}`;
 		if (seen.has(key)) continue;
 		seen.add(key);
-		channels.push({ tag, content });
+		channels.push(
+			statusTag
+				? { tag, content, statusTag, status }
+				: { tag, content },
+		);
 	}
 	return channels;
 }
@@ -281,7 +290,7 @@ function parseHeaderLine(text: string): {
 
 /** `raw` 里去掉「岗位未知」的空小括号，避免它出现在 AI 提示词和邮件元数据里。 */
 function cleanRaw(text: string): string {
-	return stripEmailMarks(text)
+	return stripContactStatusMarks(text)
 		.replace(/[（(]\s*[）)]/g, " ")
 		.replace(/\s+/g, " ")
 		.trim();
@@ -345,7 +354,7 @@ export function parseContacts(markdown: string): ContactParseResult {
 				name: string;
 				role: string | null;
 				emails: string[];
-				emailStatuses: EmailStatusMark[];
+				statuses: ContactStatusMark[];
 				phones: string[];
 				links: string[];
 				notes: string[];
@@ -355,20 +364,54 @@ export function parseContacts(markdown: string): ContactParseResult {
 		  }
 		| null = null;
 
-	/** 同一行里既有邮箱又有 `#邮箱状态/…` 时，该行邮箱都带上这个状态。 */
-	const marksFromLine = (
-		emails: string[],
+	/**
+	 * 同一行里出现的状态标签（`#联系状态/…` 或旧 `#邮箱状态/…`）作用于该行所有取值。
+	 */
+	const marksOnLine = (
 		line: string,
-	): EmailStatusMark[] => {
-		const tag = findEmailStatusTag(line);
+		values: {
+			emails?: string[];
+			phones?: string[];
+			links?: string[];
+			channels?: ContactChannel[];
+		},
+	): ContactStatusMark[] => {
+		const tag = findContactStatusTag(line);
 		if (!tag) return [];
 		const status = statusOfTag(tag);
 		if (!status) return [];
-		return emails.map((email) => ({
-			email: normalizeEmailAddress(email),
-			status,
-			tag,
-		}));
+		const marks: ContactStatusMark[] = [];
+		const seen = new Set<string>();
+		const seenValues = new Set<string>();
+		const push = (kind: ContactStatusKind, value: string): void => {
+			const normalized = normalizeStatusValue(kind, value);
+			if (!normalized) return;
+			const key = `${kind}\u0000${normalized}`;
+			if (seen.has(key)) return;
+			seen.add(key);
+			marks.push({ kind, value: normalized, status, tag });
+			if (kind !== "channel") {
+				seenValues.add(normalized);
+				const digits = normalized.replace(/\D/g, "");
+				if (digits.length >= 7) seenValues.add(digits);
+			}
+		};
+		for (const email of values.emails ?? []) push("email", email);
+		for (const phone of values.phones ?? []) push("phone", phone);
+		for (const link of values.links ?? []) push("link", link);
+		for (const channel of values.channels ?? []) {
+			// 邮箱/电话/链接行上的渠道标签就是同一行，不重复记一条。
+			const content = normalizeStatusValue("channel", channel.content);
+			if (
+				content &&
+				(seenValues.has(content) ||
+					seenValues.has(content.replace(/\D/g, "")))
+			) {
+				continue;
+			}
+			push("channel", channel.content);
+		}
+		return marks;
 	};
 
 	const flush = (): void => {
@@ -389,7 +432,7 @@ export function parseContacts(markdown: string): ContactParseResult {
 			name,
 			role: current.role,
 			emails: current.emails,
-			emailStatuses: current.emailStatuses,
+			statuses: current.statuses,
 			phones: current.phones,
 			links: current.links,
 			notes: current.notes,
@@ -470,7 +513,12 @@ export function parseContacts(markdown: string): ContactParseResult {
 				name: header.name,
 				role: header.role,
 				emails: header.emails,
-				emailStatuses: marksFromLine(header.emails, trimmed),
+				statuses: marksOnLine(trimmed, {
+					emails: header.emails,
+					phones: header.phones,
+					links: header.links,
+					channels: header.channels,
+				}),
 				phones: header.phones,
 				links: header.links,
 				notes: header.notes,
@@ -500,7 +548,12 @@ export function parseContacts(markdown: string): ContactParseResult {
 					name: header.name,
 					role: header.role,
 					emails: header.emails,
-					emailStatuses: marksFromLine(header.emails, body),
+					statuses: marksOnLine(body, {
+						emails: header.emails,
+						phones: header.phones,
+						links: header.links,
+						channels: header.channels,
+					}),
 					phones: header.phones,
 					links: header.links,
 					notes: header.notes,
@@ -524,12 +577,20 @@ export function parseContacts(markdown: string): ContactParseResult {
 
 		const bodyText = list ? (list[2] ?? "") : trimmed;
 		const tokens = extractTokens(bodyText);
+		const lineChannels = extractContactChannels(bodyText);
 		current.endLine = i + 1;
 		current.emails.push(...tokens.emails);
-		current.emailStatuses.push(...marksFromLine(tokens.emails, bodyText));
+		current.statuses.push(
+			...marksOnLine(bodyText, {
+				emails: tokens.emails,
+				phones: tokens.phones,
+				links: tokens.links,
+				channels: lineChannels,
+			}),
+		);
 		current.phones.push(...tokens.phones);
 		current.links.push(...tokens.links);
-		current.channels.push(...extractContactChannels(bodyText));
+		current.channels.push(...lineChannels);
 
 		const roleMatch = bodyText.match(ROLE_LINE_RE);
 		if (roleMatch) {
@@ -539,7 +600,12 @@ export function parseContacts(markdown: string): ContactParseResult {
 		}
 
 		const rest = cleanText(tokens.rest);
-		if (rest) {
+		// 整行就是一条渠道（如 `wechat: ron_wx #Contact/WeChat`）时，内容不算备注，
+		// 否则「其它渠道」行每过一次表单就会多出一份备注。
+		const channelTexts = new Set(
+			lineChannels.map((channel) => channel.content.trim().toLowerCase()),
+		);
+		if (rest && !channelTexts.has(rest.toLowerCase())) {
 			current.notes.push(rest);
 		}
 	}
@@ -550,9 +616,9 @@ export function parseContacts(markdown: string): ContactParseResult {
 	for (const contact of contacts) {
 		contact.emails = dedupe(contact.emails);
 		const seenStatus = new Set<string>();
-		contact.emailStatuses = contact.emailStatuses.filter((mark) => {
-			const key = normalizeEmailAddress(mark.email);
-			if (!key || seenStatus.has(key)) return false;
+		contact.statuses = contact.statuses.filter((mark) => {
+			const key = `${mark.kind}\u0000${mark.value}`;
+			if (!mark.value || seenStatus.has(key)) return false;
 			seenStatus.add(key);
 			return true;
 		});
@@ -593,33 +659,82 @@ export function contactsWithEmail(contacts: Contact[]): Contact[] {
 /** 联系人里状态不是「失效」的邮箱，保持原顺序。 */
 export function usableEmails(contact: Contact): string[] {
 	const blocked = new Set(
-		(contact.emailStatuses ?? [])
-			.filter((mark) => isInvalidStatus(mark.status))
-			.map((mark) => normalizeEmailAddress(mark.email)),
+		(contact.statuses ?? [])
+			.filter(
+				(mark) => mark.kind === "email" && isInvalidStatus(mark.status),
+			)
+			.map((mark) => mark.value),
 	);
 	return contact.emails.filter(
 		(address) => !blocked.has(normalizeEmailAddress(address)),
 	);
 }
 
+/** 某个联系方式行的状态；没被标记返回 null。 */
+export function statusOf(
+	contact: Contact,
+	target: { kind: ContactStatusKind; value: string },
+): ContactStatusValue | null {
+	const value = normalizeStatusValue(target.kind, target.value);
+	if (!value) return null;
+	const mark = (contact.statuses ?? []).find(
+		(item) => item.kind === target.kind && item.value === value,
+	);
+	return mark ? mark.status : null;
+}
+
 /** 某个邮箱的状态；没被标记返回 null。 */
 export function emailStatusOf(
 	contact: Contact,
 	email: string | null | undefined,
-): EmailStatusValue | null {
-	const target = normalizeEmailAddress(email);
-	if (!target) return null;
-	const mark = (contact.emailStatuses ?? []).find(
-		(item) => normalizeEmailAddress(item.email) === target,
+): ContactStatusValue | null {
+	return statusOf(contact, { kind: "email", value: email ?? "" });
+}
+
+/** 状态不是「失效」的电话，保持原顺序。 */
+export function usablePhones(contact: Contact): string[] {
+	const blocked = new Set(
+		(contact.statuses ?? [])
+			.filter(
+				(mark) => mark.kind === "phone" && isInvalidStatus(mark.status),
+			)
+			.map((mark) => mark.value),
 	);
-	return mark ? mark.status : null;
+	return contact.phones.filter(
+		(phone) => !blocked.has(normalizeStatusValue("phone", phone)),
+	);
+}
+
+/** 状态不是「失效」的链接，保持原顺序。 */
+export function usableLinks(contact: Contact): string[] {
+	const blocked = new Set(
+		(contact.statuses ?? [])
+			.filter(
+				(mark) => mark.kind === "link" && isInvalidStatus(mark.status),
+			)
+			.map((mark) => mark.value),
+	);
+	return contact.links.filter(
+		(link) => !blocked.has(normalizeStatusValue("link", link)),
+	);
+}
+
+/** 这条渠道能不能用：没有状态标签或不是「失效」。 */
+export function isChannelUsable(channel: ContactChannel): boolean {
+	const status = channel.status ?? null;
+	return status === null ? true : !isInvalidStatus(status);
+}
+
+/** 状态不是「失效」的渠道，保持原顺序。 */
+export function usableChannels(contact: Contact): ContactChannel[] {
+	return (contact.channels ?? []).filter(isChannelUsable);
 }
 
 /** 某个邮箱被标了失效状态时返回该状态；否则 null。 */
 export function invalidStatusOf(
 	contact: Contact,
 	email: string | null | undefined,
-): EmailStatusValue | null {
+): ContactStatusValue | null {
 	const status = emailStatusOf(contact, email);
 	return status && isInvalidStatus(status) ? status : null;
 }
@@ -629,12 +744,12 @@ export function contactsWithUsableEmail(contacts: Contact[]): Contact[] {
 	return contacts.filter((contact) => usableEmails(contact).length > 0);
 }
 
-/** 某个邮箱是否被标了 `#邮箱状态/有效沟通`。 */
+/** 某个邮箱是否被标了 `#联系状态/有效沟通`。 */
 export function isEffectiveEmail(
 	contact: Contact,
 	email: string | null | undefined,
 ): boolean {
-	return emailStatusOf(contact, email) === EFFECTIVE_EMAIL_STATUS;
+	return emailStatusOf(contact, email) === EFFECTIVE_CONTACT_STATUS;
 }
 
 /** Return the raw `## Contact` / `## 联系人` section, or an empty string. */
