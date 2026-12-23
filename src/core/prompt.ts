@@ -5,6 +5,7 @@ import type {
 } from "./types";
 import { usableEmails, usableLinks, usablePhones } from "./contact-parser";
 import { contactNameForPrompt, contactNameKind } from "./contact-name";
+import type { SendTimeBrief } from "./send-time";
 
 export interface KnowledgeArticle {
 	path: string;
@@ -58,6 +59,7 @@ const JSON_CONTRACT = `返回一个 JSON 对象，字段固定如下（不得增
       "email_summary_zh": "30-60 字简体中文，概括正文且不与 subject 重复",
       "subject": "邮件主题，单行",
       "body": "邮件正文纯文本",
+      "send_time": "YYYY-MM-DD",
       "attachments": ["附件/产品目录.pdf"]
     }
   ],
@@ -79,7 +81,7 @@ export const EMAIL_SYSTEM_PROMPT = [
 	"4. contact_id 只能取 CONTACTS 列表里出现过的 id，且该联系人 has_email 为 true；不要编造邮箱地址。",
 	"5. attachments 只能取「可选附件清单」里的路径并原样输出；业务知识里规定了什么时候带哪个文件、什么时候用哪张图片时必须遵守。想让图片出现在正文，就在 body 对应位置写 ![[清单里的图片路径]]，不要同时放进 attachments。",
 	"6. body 结尾只写一句该语言的礼貌收尾；不要写姓名、职位、公司名、电话、邮箱、网址等签名信息，签名由程序附加。",
-	"7. 不输出发送时间字段（由程序计算）。",
+	"7. send_time 为客户当地日期，格式 YYYY-MM-DD，必须是客户当地的工作日（避开当地周末），且不早于用户消息中给出的该封最早日期；缺失或不合法的由程序校验后回退计算。",
 	"",
 	JSON_CONTRACT,
 ].join("\n");
@@ -158,6 +160,30 @@ export interface EmailPromptArgs {
 	focusContactId?: string | null;
 	/** 已有邮件（用于避免重复内容）。 */
 	emailHistory?: EmailRecord[];
+	/** 发送日期上下文（当前时间和时区、各封最早日期、最晚日期）。 */
+	sendTime?: SendTimeBrief;
+}
+
+function renderSendTime(brief: SendTimeBrief): string[] {
+	const parts: string[] = [];
+	parts.push("## 发送日期要求（send_time）");
+	const region = brief.regionText ? `，地区：${brief.regionText}` : "";
+	parts.push(
+		`- 当前：客户当地时间 ${brief.localNow}（${brief.localWeekday}，时区 ${brief.timezone}${region}）；北京时间 ${brief.beijingNow}`,
+	);
+	parts.push(
+		`- 各封最早日期：${brief.earliestDates
+			.map((date, index) => `第 ${index + 1} 封 ${date}`)
+			.join("、")}`,
+	);
+	parts.push(`- 最晚日期：${brief.latestDate}`);
+	if (brief.baselineReason) {
+		parts.push(`- 程序基准说明：${brief.baselineReason}`);
+	}
+	parts.push(
+		"选择日期时要避开客户所在国家/地区的公共节假日与当地长假（例如新年、圣诞节、感恩节、复活节、开斋节/宰牲节、农历新年、国庆节、泼水节等，按该国/地区实际情况判断），也要避开节前节后的连休；遇到节假日就向后顺延到下一个合适的当地工作日。同一客户的多封邮件尽量错开日期，不要都挤在同一天。",
+	);
+	return parts;
 }
 
 export function buildEmailUserPrompt(args: EmailPromptArgs): string {
@@ -220,6 +246,10 @@ export function buildEmailUserPrompt(args: EmailPromptArgs): string {
 		"同一客户的不同邮件要体现联系人职责差异，不要复制同一封；没有任何带邮箱的联系人时返回 emails: [] 并写 no_suitable_contact_reason。",
 	);
 	parts.push(ADDRESS_RULE);
+	if (args.sendTime) {
+		parts.push("");
+		parts.push(...renderSendTime(args.sendTime));
+	}
 	parts.push("");
 	parts.push("## 语言要求");
 	if (args.language) {
@@ -311,7 +341,7 @@ export function buildEmailRevisionPrompt(
 
 /** A compact description used in prompts and progress UI. */
 export function describeEmailTask(): string {
-	return "按适合的联系人生成开发邮件，并计算发送时间";
+	return "按适合的联系人生成开发邮件，并确定发送日期";
 }
 
 /**

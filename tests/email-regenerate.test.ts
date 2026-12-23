@@ -7,6 +7,7 @@ import {
 	buildGreetingUserPrompt,
 	emailEditIntent,
 } from "../src/core/prompt";
+import { sendTimeBrief } from "../src/core/send-time";
 import { assert, assertEqual, suite, test } from "./harness";
 import type { Contact } from "../src/core/types";
 
@@ -163,8 +164,16 @@ test("内置系统提示词只保留代码强绑定契约", () => {
 	);
 	assert(EMAIL_SYSTEM_PROMPT.includes("不要写姓名"), "保留不写签名的硬规则");
 	assert(
-		EMAIL_SYSTEM_PROMPT.includes("不输出发送时间"),
-		"保留不输出发送时间的硬规则",
+		EMAIL_SYSTEM_PROMPT.includes("send_time"),
+		"包含发送日期字段",
+	);
+	assert(
+		EMAIL_SYSTEM_PROMPT.includes("必须是客户当地的工作日"),
+		"保留工作日硬规则",
+	);
+	assert(
+		!EMAIL_SYSTEM_PROMPT.includes("不输出发送时间"),
+		"发送时间已交给 AI 选择日期",
 	);
 	assert(
 		!EMAIL_SYSTEM_PROMPT.includes("{{"),
@@ -256,7 +265,11 @@ test("普通生成时要求为每位带邮箱的联系人各生成一封并含�
 	);
 	assert(
 		!prompt.includes("不要输出发送时间字段"),
-		"发送时间规则只在系统提示词",
+		"发送时间硬规则只在系统提示词",
+	);
+	assert(
+		!prompt.includes("## 发送日期要求"),
+		"未传 sendTime 时不渲染发送日期区段",
 	);
 	assert(
 		!prompt.includes("不要同时放进 attachments"),
@@ -327,6 +340,29 @@ test("官网公共 / 无姓名联系人不把保留字当人名交给 AI", () =>
 	assertEqual(payload[1]!.name_kind, "missing", "无姓名的 name_kind");
 	assertEqual(payload[2]!.name, "Daniel Mueller", "真人姓名原样给 AI");
 	assertEqual(payload[2]!.name_kind, "person", "真人 name_kind");
+});
+
+test("传 sendTime 时提示词给出当地日期与节假日要求", () => {
+	const prompt = buildEmailUserPrompt({
+		knowledge: EMPTY_KNOWLEDGE,
+		customer: EMPTY_CUSTOMER,
+		contacts: [],
+		analysis: null,
+		language: null,
+		maxEmails: 5,
+		focusContactId: null,
+		sendTime: sendTimeBrief({
+			region: "美国",
+			now: new Date("2026-11-13T12:00:00Z"),
+			maxEmails: 3,
+		}),
+	});
+	assert(prompt.includes("## 发送日期要求（send_time）"), "包含发送日期区段");
+	assert(prompt.includes("第 1 封 2026-11-13"), "给出第一封最早日期");
+	assert(prompt.includes("第 2 封 2026-11-16"), "给出第二封最早日期");
+	assert(prompt.includes("America/New_York"), "带客户时区");
+	assert(prompt.includes("公共节假日"), "要求避开当地节假日");
+	assert(prompt.includes("同一客户的多封邮件尽量错开日期"), "多封错开");
 });
 
 test("渠道破冰提示词也带称呼规则与 name_kind", () => {

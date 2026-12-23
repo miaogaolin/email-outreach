@@ -40,6 +40,7 @@ import "./email-draft.test";
 import "./attachments.test";
 import "./signature.test";
 import "./schema-attachments.test";
+import "./send-date-schema.test";
 import "./contact-status.test";
 import "./bounce-rules.test";
 import "./bounce-report.test";

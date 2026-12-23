@@ -111,7 +111,9 @@ import {
 	formatBeijingTime,
 	isSuggestedTimeExpired,
 	planSendTime,
+	resolveSendTime,
 	sendHistoryFrom,
+	sendTimeBrief,
 } from "../core/send-time";
 import type {
 	Contact,
@@ -1774,6 +1776,11 @@ export default class EmailOutreachPlugin
 					source: "原邮件语言",
 				}
 			: null;
+		const regenHistory = sendHistoryFrom(
+			customer.fm,
+			parsed.file.emails.filter((item) => item.id !== record.id),
+		);
+		const regenNow = new Date();
 		const basePrompt = buildEmailUserPrompt({
 			knowledge: loaded.bundle,
 			customer: promptCustomer,
@@ -1785,6 +1792,12 @@ export default class EmailOutreachPlugin
 			emailHistory: parsed.file.emails.filter(
 				(item) => item.id !== record.id,
 			),
+			sendTime: sendTimeBrief({
+				region: customer.fm["地区"],
+				now: regenNow,
+				history: regenHistory,
+				maxEmails: 1,
+			}),
 		});
 		const prompt = buildEmailRevisionPrompt({
 			basePrompt,
@@ -1823,15 +1836,12 @@ export default class EmailOutreachPlugin
 				`AI 返回未通过校验：${validation.errors.map((error) => error.message).join("；") || "没有为原联系人生成邮件"}`,
 			);
 		}
-		const history = sendHistoryFrom(
-			customer.fm,
-			parsed.file.emails.filter((item) => item.id !== record.id),
-		);
-		const plan = planSendTime({
+		const plan = resolveSendTime({
 			region: customer.fm["地区"],
-			now: new Date(),
-			history,
+			now: regenNow,
+			history: regenHistory,
 			sequence: 0,
+			aiDate: draft.sendDate,
 		});
 		let updated = addEmailVersion(record, {
 			subject: draft.subject,

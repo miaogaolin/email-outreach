@@ -40,8 +40,9 @@ import {
 	type GreetingValidationContext,
 } from "../core/schema";
 import {
-	planSendTime,
+	resolveSendTime,
 	sendHistoryFrom,
+	sendTimeBrief,
 } from "../core/send-time";
 import type {
 	AnalysisResult,
@@ -422,6 +423,14 @@ export class Pipeline {
 		let noSuitableReason: string | null = null;
 		let rawEmail: string | null = null;
 		if (emailContacts.length > 0) {
+			const now = new Date();
+			const history = sendHistoryFrom(customer.fm, existingEmails);
+			const sendTime = sendTimeBrief({
+				region,
+				now,
+				history,
+				maxEmails: MAX_EMAILS_PER_CUSTOMER,
+			});
 			const emailPrompt = buildEmailUserPrompt({
 				knowledge: this.deps.knowledge,
 				customer: promptCustomer,
@@ -432,6 +441,7 @@ export class Pipeline {
 				attachmentCatalog,
 				focusContactId: null,
 				emailHistory: existingEmails,
+				sendTime,
 			});
 			const outcome = await this.requestValidated(
 				EMAIL_SYSTEM_PROMPT,
@@ -464,8 +474,6 @@ export class Pipeline {
 					outcome.noSuitableContactReason ??
 					"AI 未找到适合发送开发邮件的联系人";
 			} else {
-				const now = new Date();
-				const history = sendHistoryFrom(customer.fm, existingEmails);
 				outcome.emails.forEach((draft, index) => {
 					const contact = findContact(contacts, draft.contactId);
 					const recipients = contact ? usableEmails(contact) : [];
@@ -475,12 +483,14 @@ export class Pipeline {
 						);
 						return;
 					}
-					const plan = planSendTime({
+					const plan = resolveSendTime({
 						region,
 						now,
 						history,
 						sequence: index,
+						aiDate: draft.sendDate,
 					});
+					warnings.push(...plan.warnings);
 					records.push(
 						createEmailRecord({
 							contactRaw: contact.raw,

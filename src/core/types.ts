@@ -102,13 +102,15 @@ export interface AnalysisResult {
 	languageSuggestion: LanguageSuggestion | null;
 }
 
-/** AI 产出的邮件草稿；发送时间由程序计算，不由 AI 返回。 */
+/** AI 产出的邮件草稿；AI 只给出建议发送日期，时刻/时区/校验与回退由程序处理。 */
 export interface EmailDraft {
 	contactId: string;
 	language: string;
 	emailSummaryZh: string;
 	subject: string;
 	body: string;
+	/** AI 选定的客户当地发送日期 `YYYY-MM-DD`（非法或缺失为 null，由程序回退计算）。 */
+	sendDate: string | null;
 	/** AI 选择的附件（vault 路径，已校验存在；可能为空）。 */
 	attachments: string[];
 }

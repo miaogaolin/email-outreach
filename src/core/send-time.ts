@@ -7,11 +7,39 @@ import type { EmailRecord } from "./types";
  * - 客户当地时间工作日 09:30；
  * - 首次联系安排下个工作日；
  * - 第 1/2/3+ 次跟进分别间隔 3/5/7 个工作日；
- * - 同一客户多封邮件每多一封顺延 1 个工作日，最多顺延 3 天。
+ * - 同一客户多封邮件每多一封顺延 1 个工作日，最多顺延 3 天；
+ * - 最终发送日期由 AI 选择（`send_time`），程序校验工作日 / 不早于基准日期 / 不超过最晚日期，
+ *   不合法或缺失时回退到 `planSendTime` 的确定性计算结果。
  */
 const PREFERRED_HOUR = 9;
 const PREFERRED_MINUTE = 30;
 const BEIJING_TIMEZONE = "Asia/Shanghai";
+/** AI 选定的日期最多比程序基准日期晚多少天（留出节假日连休的顺延空间）。 */
+export const MAX_AI_SEND_DELAY_DAYS = 30;
+
+/** 部分地区周末不是周六/周日：伊朗/阿富汗仅周五，中东与北非多国为周五+周六。 */
+const REGION_WEEKEND_OVERRIDES: { pattern: RegExp; days: number[] }[] = [
+	{
+		pattern: /(伊朗|iran|阿富汗|afghanistan)/i,
+		days: [5],
+	},
+	{
+		pattern:
+			/(沙特|saudi|伊拉克|iraq|约旦|jordan|科威特|kuwait|卡塔尔|qatar|巴林|bahrain|阿曼|oman|埃及|egypt|以色列|israel|叙利亚|syria|也门|yemen|利比亚|libya|阿尔及利亚|algeria|苏丹|sudan|巴勒斯坦|palestine)/i,
+		days: [5, 6],
+	},
+];
+
+/** 客户所在地区的周末星期（0=周日 … 6=周六），默认周六/周日。 */
+export function weekendDaysForRegion(region: unknown): number[] {
+	const text = typeof region === "string" ? region.trim() : "";
+	if (text) {
+		for (const hint of REGION_WEEKEND_OVERRIDES) {
+			if (hint.pattern.test(text)) return [...hint.days];
+		}
+	}
+	return [0, 6];
+}
 
 const WEEKDAY_ZH = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 
@@ -210,21 +238,29 @@ function weekdayOf(parts: DateParts): number {
 	return new Date(Date.UTC(parts.year, parts.month - 1, parts.day)).getUTCDay();
 }
 
-function rollToBusinessDay(parts: DateParts): DateParts {
+function isWeekend(parts: DateParts, weekend: Set<number>): boolean {
+	return weekend.has(weekdayOf(parts));
+}
+
+function rollToBusinessDay(parts: DateParts, weekend: Set<number>): DateParts {
 	let result = parts;
-	while (weekdayOf(result) === 0 || weekdayOf(result) === 6) {
+	while (isWeekend(result, weekend)) {
 		result = addCalendarDays(result, 1);
 	}
 	return result;
 }
 
-function addBusinessDays(parts: DateParts, days: number): DateParts {
+function addBusinessDays(
+	parts: DateParts,
+	days: number,
+	weekend: Set<number>,
+): DateParts {
 	let result = parts;
 	let remaining = Math.max(0, Math.floor(days));
-	if (remaining === 0) return rollToBusinessDay(result);
+	if (remaining === 0) return rollToBusinessDay(result, weekend);
 	while (remaining > 0) {
 		result = addCalendarDays(result, 1);
-		if (weekdayOf(result) !== 0 && weekdayOf(result) !== 6) {
+		if (!isWeekend(result, weekend)) {
 			remaining--;
 		}
 	}
@@ -397,6 +433,14 @@ function asText(value: unknown): string | null {
 	return text || null;
 }
 
+/** 归一化 AI 返回的发送日期：只取 `YYYY-MM-DD` 并校验是真实日期，非法返回 null。 */
+export function normalizeSendDate(
+	value: string | null | undefined,
+): string | null {
+	const parts = datePartsFromText(value);
+	return parts ? formatDate(parts) : null;
+}
+
 /** 从客户 frontmatter + 已有邮件记录提取发送节奏依据。 */
 export function sendHistoryFrom(
 	fm: Record<string, unknown>,
@@ -470,14 +514,15 @@ export function planSendTime(input: {
 	const sequence = Math.min(Math.max(Math.floor(input.sequence ?? 0), 0), 3);
 	const staggerDays = sequence;
 
+	const weekend = new Set(weekendDaysForRegion(input.region));
 	let base: DateParts = latest
-		? addBusinessDays(latest, gapDays)
+		? addBusinessDays(latest, gapDays, weekend)
 		: { year: today.year, month: today.month, day: today.day };
 	if (compareDate(base, today) < 0) {
 		base = { year: today.year, month: today.month, day: today.day };
 	}
-	base = rollToBusinessDay(base);
-	if (staggerDays > 0) base = addBusinessDays(base, staggerDays);
+	base = rollToBusinessDay(base, weekend);
+	if (staggerDays > 0) base = addBusinessDays(base, staggerDays, weekend);
 
 	let target = zonedTimeToUtc(
 		{ ...base, hour: PREFERRED_HOUR, minute: PREFERRED_MINUTE },
@@ -490,7 +535,7 @@ export function planSendTime(input: {
 		target.getTime() <= now.getTime() ||
 		(sameDay && nowMinutes >= preferredMinutes)
 	) {
-		base = addBusinessDays(base, 1);
+		base = addBusinessDays(base, 1, weekend);
 		target = zonedTimeToUtc(
 			{ ...base, hour: PREFERRED_HOUR, minute: PREFERRED_MINUTE },
 			timezone,
@@ -528,5 +573,146 @@ export function planSendTime(input: {
 		timezone,
 		timeReason: reasons.join("；"),
 		utcIso: target.toISOString(),
+	};
+}
+
+export interface ResolvedSendTime extends SendTimePlan {
+	/** ai = 采用 AI 返回且通过校验的日期；fallback = 退回程序计算的基准日期。 */
+	source: "ai" | "fallback";
+	/** 校验告警（已回退时说明原因）。 */
+	warnings: string[];
+}
+
+/**
+ * 合并 AI 选定的发送日期与程序基准日期。
+ *
+ * 校验规则：格式 `YYYY-MM-DD`、落在客户当地工作日（按地区周末）、
+ * 不早于 `planSendTime` 给出的基准日期、不晚于基准日期 + `MAX_AI_SEND_DELAY_DAYS` 天、
+ * 换算后的 09:30 未过去。任何一项不满足都回退到基准日期并给出 warning。
+ * 节假日不在代码里判断，由 AI 在用户提示词约束下自行避开。
+ */
+export function resolveSendTime(input: {
+	region: unknown;
+	now?: Date;
+	history?: SendHistory;
+	sequence?: number;
+	aiDate?: string | null;
+}): ResolvedSendTime {
+	const now = input.now ?? new Date();
+	const plan = planSendTime({
+		region: input.region,
+		now,
+		history: input.history,
+		sequence: input.sequence,
+	});
+	const rawDate =
+		typeof input.aiDate === "string" ? input.aiDate.trim() : "";
+	if (!rawDate) {
+		return { ...plan, source: "fallback", warnings: [] };
+	}
+	const fallback = (why: string): ResolvedSendTime => ({
+		...plan,
+		timeReason: `${plan.timeReason}；AI 给出的发送日期 ${rawDate} 不可用：${why}，已回退程序计算`,
+		source: "fallback",
+		warnings: [
+			`AI 给出的发送日期 ${rawDate} 不可用：${why}，已回退到程序计算的 ${plan.suggestedTime}`,
+		],
+	});
+	const date = datePartsFromText(rawDate);
+	if (!date) return fallback("格式不是 YYYY-MM-DD 或日期不存在");
+	const weekend = new Set(weekendDaysForRegion(input.region));
+	const weekday = weekdayOf(date);
+	if (weekend.has(weekday)) {
+		return fallback(`落在当地周末（${WEEKDAY_ZH[weekday] ?? ""}）`);
+	}
+	const baseline = datePartsFromText(plan.suggestedTime);
+	if (!baseline) return { ...plan, source: "fallback", warnings: [] };
+	if (compareDate(date, baseline) < 0) {
+		return fallback(`早于最早可发送日期 ${formatDate(baseline)}`);
+	}
+	const latest = addCalendarDays(baseline, MAX_AI_SEND_DELAY_DAYS);
+	if (compareDate(date, latest) > 0) {
+		return fallback(`晚于最晚可发送日期 ${formatDate(latest)}`);
+	}
+	const target = zonedTimeToUtc(
+		{ ...date, hour: PREFERRED_HOUR, minute: PREFERRED_MINUTE },
+		plan.timezone,
+	);
+	if (target.getTime() <= now.getTime()) return fallback("发送时间已过去");
+	const local = partsInZone(target, plan.timezone);
+	const suggestedTime = `${formatDate(local)} ${pad(local.hour)}:${pad(local.minute)}`;
+	const beijing = partsInZone(target, BEIJING_TIMEZONE);
+	const beijingTime = `${formatDate(beijing)} ${pad(beijing.hour)}:${pad(beijing.minute)}`;
+	const reasons = [
+		`AI 选定客户当地时间 ${suggestedTime}（${WEEKDAY_ZH[weekdayOf(local)] ?? ""}，${plan.timezone}）`,
+		`北京时间 ${beijingTime}`,
+		`不早于程序基准日期 ${formatDate(baseline)}（已校验当地工作日）`,
+	];
+	return {
+		suggestedTime,
+		timezone: plan.timezone,
+		timeReason: reasons.join("；"),
+		utcIso: target.toISOString(),
+		source: "ai",
+		warnings: [],
+	};
+}
+
+/** 给 AI 提示词用的发送日期上下文（当前时间、时区、每封最早日期、最晚日期）。 */
+export interface SendTimeBrief {
+	timezone: string;
+	regionText: string | null;
+	/** 客户当地时间 `YYYY-MM-DD HH:mm`。 */
+	localNow: string;
+	localWeekday: string;
+	/** 北京时间 `YYYY-MM-DD HH:mm`。 */
+	beijingNow: string;
+	/** 各封邮件（按顺序）的最早可发送日期。 */
+	earliestDates: string[];
+	/** 最晚可发送日期。 */
+	latestDate: string;
+	/** 程序按跟进节奏给出的基准说明。 */
+	baselineReason: string;
+}
+
+export function sendTimeBrief(input: {
+	region: unknown;
+	now?: Date;
+	history?: SendHistory;
+	maxEmails?: number;
+}): SendTimeBrief {
+	const now = input.now ?? new Date();
+	const count = Math.min(
+		Math.max(Math.floor(input.maxEmails ?? 1), 1),
+		5,
+	);
+	const { timezone } = resolveTimezone(input.region);
+	const localParts = partsInZone(now, timezone);
+	const beijingParts = partsInZone(now, BEIJING_TIMEZONE);
+	const plans = Array.from({ length: count }, (_, sequence) =>
+		planSendTime({
+			region: input.region,
+			now,
+			history: input.history,
+			sequence,
+		}),
+	);
+	const earliestDates = plans.map((plan) => plan.suggestedTime.slice(0, 10));
+	const first = datePartsFromText(earliestDates[0] ?? "");
+	const latestDate = first
+		? formatDate(addCalendarDays(first, MAX_AI_SEND_DELAY_DAYS))
+		: earliestDates[0] ?? "";
+	return {
+		timezone,
+		regionText:
+			typeof input.region === "string" && input.region.trim()
+				? input.region.trim()
+				: null,
+		localNow: `${formatDate(localParts)} ${pad(localParts.hour)}:${pad(localParts.minute)}`,
+		localWeekday: WEEKDAY_ZH[weekdayOf(localParts)] ?? "",
+		beijingNow: `${formatDate(beijingParts)} ${pad(beijingParts.hour)}:${pad(beijingParts.minute)}`,
+		earliestDates,
+		latestDate,
+		baselineReason: plans[0]?.timeReason ?? "",
 	};
 }

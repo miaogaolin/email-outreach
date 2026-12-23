@@ -1453,6 +1453,8 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
                 source: "原邮件语言",
             }
             : null;
+        const regenHistory = (0, send_time_1.sendHistoryFrom)(customer.fm, parsed.file.emails.filter((item) => item.id !== record.id));
+        const regenNow = new Date();
         const basePrompt = (0, prompt_1.buildEmailUserPrompt)({
             knowledge: loaded.bundle,
             customer: promptCustomer,
@@ -1462,6 +1464,12 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             maxEmails: types_1.MAX_EMAILS_PER_CUSTOMER,
             focusContactId: focusContact.id,
             emailHistory: parsed.file.emails.filter((item) => item.id !== record.id),
+            sendTime: (0, send_time_1.sendTimeBrief)({
+                region: customer.fm["地区"],
+                now: regenNow,
+                history: regenHistory,
+                maxEmails: 1,
+            }),
         });
         const prompt = (0, prompt_1.buildEmailRevisionPrompt)({
             basePrompt,
@@ -1485,12 +1493,12 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         if (!validation.ok || !draft) {
             throw new Error(`AI 返回未通过校验：${validation.errors.map((error) => error.message).join("；") || "没有为原联系人生成邮件"}`);
         }
-        const history = (0, send_time_1.sendHistoryFrom)(customer.fm, parsed.file.emails.filter((item) => item.id !== record.id));
-        const plan = (0, send_time_1.planSendTime)({
+        const plan = (0, send_time_1.resolveSendTime)({
             region: customer.fm["地区"],
-            now: new Date(),
-            history,
+            now: regenNow,
+            history: regenHistory,
             sequence: 0,
+            aiDate: draft.sendDate,
         });
         let updated = (0, ai_file_1.addEmailVersion)(record, {
             subject: draft.subject,
@@ -10723,6 +10731,7 @@ const JSON_CONTRACT = `返回一个 JSON 对象，字段固定如下（不得增
       "email_summary_zh": "30-60 字简体中文，概括正文且不与 subject 重复",
       "subject": "邮件主题，单行",
       "body": "邮件正文纯文本",
+      "send_time": "YYYY-MM-DD",
       "attachments": ["附件/产品目录.pdf"]
     }
   ],
@@ -10743,7 +10752,7 @@ exports.EMAIL_SYSTEM_PROMPT = [
     "4. contact_id 只能取 CONTACTS 列表里出现过的 id，且该联系人 has_email 为 true；不要编造邮箱地址。",
     "5. attachments 只能取「可选附件清单」里的路径并原样输出；业务知识里规定了什么时候带哪个文件、什么时候用哪张图片时必须遵守。想让图片出现在正文，就在 body 对应位置写 ![[清单里的图片路径]]，不要同时放进 attachments。",
     "6. body 结尾只写一句该语言的礼貌收尾；不要写姓名、职位、公司名、电话、邮箱、网址等签名信息，签名由程序附加。",
-    "7. 不输出发送时间字段（由程序计算）。",
+    "7. send_time 为客户当地日期，格式 YYYY-MM-DD，必须是客户当地的工作日（避开当地周末），且不早于用户消息中给出的该封最早日期；缺失或不合法的由程序校验后回退计算。",
     "",
     JSON_CONTRACT,
 ].join("\n");
@@ -10804,6 +10813,21 @@ function renderCustomer(customer) {
     }
     return parts.join("\n");
 }
+function renderSendTime(brief) {
+    const parts = [];
+    parts.push("## 发送日期要求（send_time）");
+    const region = brief.regionText ? `，地区：${brief.regionText}` : "";
+    parts.push(`- 当前：客户当地时间 ${brief.localNow}（${brief.localWeekday}，时区 ${brief.timezone}${region}）；北京时间 ${brief.beijingNow}`);
+    parts.push(`- 各封最早日期：${brief.earliestDates
+        .map((date, index) => `第 ${index + 1} 封 ${date}`)
+        .join("、")}`);
+    parts.push(`- 最晚日期：${brief.latestDate}`);
+    if (brief.baselineReason) {
+        parts.push(`- 程序基准说明：${brief.baselineReason}`);
+    }
+    parts.push("选择日期时要避开客户所在国家/地区的公共节假日与当地长假（例如新年、圣诞节、感恩节、复活节、开斋节/宰牲节、农历新年、国庆节、泼水节等，按该国/地区实际情况判断），也要避开节前节后的连休；遇到节假日就向后顺延到下一个合适的当地工作日。同一客户的多封邮件尽量错开日期，不要都挤在同一天。");
+    return parts;
+}
 function buildEmailUserPrompt(args) {
     var _a, _b, _c;
     const focus = (_a = args.focusContactId) !== null && _a !== void 0 ? _a : null;
@@ -10862,6 +10886,10 @@ function buildEmailUserPrompt(args) {
     parts.push("每个 has_email=true 的联系人都要生成一封邮件，不要跳过；按适合程度排序（优先采购、品类经理、老板/总经理等能影响采购的人）。");
     parts.push("同一客户的不同邮件要体现联系人职责差异，不要复制同一封；没有任何带邮箱的联系人时返回 emails: [] 并写 no_suitable_contact_reason。");
     parts.push(ADDRESS_RULE);
+    if (args.sendTime) {
+        parts.push("");
+        parts.push(...renderSendTime(args.sendTime));
+    }
     parts.push("");
     parts.push("## 语言要求");
     if (args.language) {
@@ -10913,7 +10941,7 @@ function buildEmailRevisionPrompt(args) {
 }
 /** A compact description used in prompts and progress UI. */
 function describeEmailTask() {
-    return "按适合的联系人生成开发邮件，并计算发送时间";
+    return "按适合的联系人生成开发邮件，并确定发送日期";
 }
 /**
  * 渠道破冰系统提示词：只写程序会校验/补全的硬约束，写作风格与知识来自该渠道的指导文件。
@@ -11817,6 +11845,7 @@ const language_1 = require("src/core/language.ts");
 const attachments_1 = require("src/core/attachments.ts");
 const body_links_1 = require("src/core/body-links.ts");
 const summary_1 = require("src/core/summary.ts");
+const send_time_1 = require("src/core/send-time.ts");
 const types_1 = require("src/core/types.ts");
 exports.GREETING_MAX_CHARS = 400;
 function isRecord(value) {
@@ -11879,7 +11908,7 @@ function parseJsonLoose(text) {
     }
 }
 function parseEmailDraft(value, index, ctx, seenContacts, seenEmails) {
-    var _a, _b, _c, _d, _e, _f, _g, _h;
+    var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l;
     const field = `emails[${index}]`;
     const issues = [];
     const warnings = [];
@@ -11991,8 +12020,17 @@ function parseEmailDraft(value, index, ctx, seenContacts, seenEmails) {
         return { draft: null, issues, warnings };
     }
     warnings.push(...(0, summary_1.summaryWarnings)(summary, subject));
+    // 发送日期由 AI 选定，这里只校验格式并归一化；语义校验（工作日/范围）在 send-time.ts。
+    const sendTimeRaw = (_k = (_j = (_h = asString(emailRaw.send_time)) !== null && _h !== void 0 ? _h : asString(emailRaw.sendTime)) !== null && _j !== void 0 ? _j : asString(emailRaw.send_date)) !== null && _k !== void 0 ? _k : asString(emailRaw.sendDate);
+    let sendDate = null;
+    if (sendTimeRaw) {
+        sendDate = (0, send_time_1.normalizeSendDate)(sendTimeRaw);
+        if (!sendDate) {
+            warnings.push(`${field}.send_time：日期格式不合法（${sendTimeRaw}），发送时间将回退程序计算`);
+        }
+    }
     // 附件由 AI 按指令文件规则选择；不存在/超量的丢弃并告警，不影响这封邮件本身。
-    const parsedAttachments = (0, attachments_1.parseAIAttachments)((_h = emailRaw.attachments) !== null && _h !== void 0 ? _h : emailRaw.attachment, ctx.resolveAttachment);
+    const parsedAttachments = (0, attachments_1.parseAIAttachments)((_l = emailRaw.attachments) !== null && _l !== void 0 ? _l : emailRaw.attachment, ctx.resolveAttachment);
     for (const warning of parsedAttachments.warnings) {
         warnings.push(`${field}.attachments：${warning}`);
     }
@@ -12005,6 +12043,7 @@ function parseEmailDraft(value, index, ctx, seenContacts, seenEmails) {
             emailSummaryZh: summary,
             subject,
             body,
+            sendDate,
             attachments: parsedAttachments.paths,
         },
         issues,
@@ -12439,6 +12478,8 @@ function isSendable(row) {
 __modules["src/core/send-time.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.MAX_AI_SEND_DELAY_DAYS = void 0;
+exports.weekendDaysForRegion = weekendDaysForRegion;
 exports.parseSuggestedLocalTime = parseSuggestedLocalTime;
 exports.normalizeManualSendTime = normalizeManualSendTime;
 exports.describeManualSendTime = describeManualSendTime;
@@ -12446,8 +12487,11 @@ exports.formatBeijingTime = formatBeijingTime;
 exports.suggestedTimeUtc = suggestedTimeUtc;
 exports.isSuggestedTimeExpired = isSuggestedTimeExpired;
 exports.resolveTimezone = resolveTimezone;
+exports.normalizeSendDate = normalizeSendDate;
 exports.sendHistoryFrom = sendHistoryFrom;
 exports.planSendTime = planSendTime;
+exports.resolveSendTime = resolveSendTime;
+exports.sendTimeBrief = sendTimeBrief;
 const follow_up_1 = require("src/core/follow-up.ts");
 const language_1 = require("src/core/language.ts");
 /**
@@ -12455,11 +12499,37 @@ const language_1 = require("src/core/language.ts");
  * - 客户当地时间工作日 09:30；
  * - 首次联系安排下个工作日；
  * - 第 1/2/3+ 次跟进分别间隔 3/5/7 个工作日；
- * - 同一客户多封邮件每多一封顺延 1 个工作日，最多顺延 3 天。
+ * - 同一客户多封邮件每多一封顺延 1 个工作日，最多顺延 3 天；
+ * - 最终发送日期由 AI 选择（`send_time`），程序校验工作日 / 不早于基准日期 / 不超过最晚日期，
+ *   不合法或缺失时回退到 `planSendTime` 的确定性计算结果。
  */
 const PREFERRED_HOUR = 9;
 const PREFERRED_MINUTE = 30;
 const BEIJING_TIMEZONE = "Asia/Shanghai";
+/** AI 选定的日期最多比程序基准日期晚多少天（留出节假日连休的顺延空间）。 */
+exports.MAX_AI_SEND_DELAY_DAYS = 30;
+/** 部分地区周末不是周六/周日：伊朗/阿富汗仅周五，中东与北非多国为周五+周六。 */
+const REGION_WEEKEND_OVERRIDES = [
+    {
+        pattern: /(伊朗|iran|阿富汗|afghanistan)/i,
+        days: [5],
+    },
+    {
+        pattern: /(沙特|saudi|伊拉克|iraq|约旦|jordan|科威特|kuwait|卡塔尔|qatar|巴林|bahrain|阿曼|oman|埃及|egypt|以色列|israel|叙利亚|syria|也门|yemen|利比亚|libya|阿尔及利亚|algeria|苏丹|sudan|巴勒斯坦|palestine)/i,
+        days: [5, 6],
+    },
+];
+/** 客户所在地区的周末星期（0=周日 … 6=周六），默认周六/周日。 */
+function weekendDaysForRegion(region) {
+    const text = typeof region === "string" ? region.trim() : "";
+    if (text) {
+        for (const hint of REGION_WEEKEND_OVERRIDES) {
+            if (hint.pattern.test(text))
+                return [...hint.days];
+        }
+    }
+    return [0, 6];
+}
 const WEEKDAY_ZH = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 /** 多时区国家里常见的城市/区域关键词，优先于国家默认时区。 */
 const REGION_TIMEZONE_HINTS = [
@@ -12600,21 +12670,24 @@ function addCalendarDays(parts, delta) {
 function weekdayOf(parts) {
     return new Date(Date.UTC(parts.year, parts.month - 1, parts.day)).getUTCDay();
 }
-function rollToBusinessDay(parts) {
+function isWeekend(parts, weekend) {
+    return weekend.has(weekdayOf(parts));
+}
+function rollToBusinessDay(parts, weekend) {
     let result = parts;
-    while (weekdayOf(result) === 0 || weekdayOf(result) === 6) {
+    while (isWeekend(result, weekend)) {
         result = addCalendarDays(result, 1);
     }
     return result;
 }
-function addBusinessDays(parts, days) {
+function addBusinessDays(parts, days, weekend) {
     let result = parts;
     let remaining = Math.max(0, Math.floor(days));
     if (remaining === 0)
-        return rollToBusinessDay(result);
+        return rollToBusinessDay(result, weekend);
     while (remaining > 0) {
         result = addCalendarDays(result, 1);
-        if (weekdayOf(result) !== 0 && weekdayOf(result) !== 6) {
+        if (!isWeekend(result, weekend)) {
             remaining--;
         }
     }
@@ -12758,6 +12831,11 @@ function asText(value) {
     const text = String(value).trim();
     return text || null;
 }
+/** 归一化 AI 返回的发送日期：只取 `YYYY-MM-DD` 并校验是真实日期，非法返回 null。 */
+function normalizeSendDate(value) {
+    const parts = datePartsFromText(value);
+    return parts ? formatDate(parts) : null;
+}
 /** 从客户 frontmatter + 已有邮件记录提取发送节奏依据。 */
 function sendHistoryFrom(fm, emails) {
     var _a;
@@ -12821,22 +12899,23 @@ function planSendTime(input) {
     const gapDays = followUpGapDays(effectiveFollowUp);
     const sequence = Math.min(Math.max(Math.floor((_c = input.sequence) !== null && _c !== void 0 ? _c : 0), 0), 3);
     const staggerDays = sequence;
+    const weekend = new Set(weekendDaysForRegion(input.region));
     let base = latest
-        ? addBusinessDays(latest, gapDays)
+        ? addBusinessDays(latest, gapDays, weekend)
         : { year: today.year, month: today.month, day: today.day };
     if (compareDate(base, today) < 0) {
         base = { year: today.year, month: today.month, day: today.day };
     }
-    base = rollToBusinessDay(base);
+    base = rollToBusinessDay(base, weekend);
     if (staggerDays > 0)
-        base = addBusinessDays(base, staggerDays);
+        base = addBusinessDays(base, staggerDays, weekend);
     let target = zonedTimeToUtc({ ...base, hour: PREFERRED_HOUR, minute: PREFERRED_MINUTE }, timezone);
     const sameDay = compareDate(base, today) === 0;
     const nowMinutes = today.hour * 60 + today.minute;
     const preferredMinutes = PREFERRED_HOUR * 60 + PREFERRED_MINUTE;
     if (target.getTime() <= now.getTime() ||
         (sameDay && nowMinutes >= preferredMinutes)) {
-        base = addBusinessDays(base, 1);
+        base = addBusinessDays(base, 1, weekend);
         target = zonedTimeToUtc({ ...base, hour: PREFERRED_HOUR, minute: PREFERRED_MINUTE }, timezone);
     }
     const local = partsInZone(target, timezone);
@@ -12865,6 +12944,105 @@ function planSendTime(input) {
         timezone,
         timeReason: reasons.join("；"),
         utcIso: target.toISOString(),
+    };
+}
+/**
+ * 合并 AI 选定的发送日期与程序基准日期。
+ *
+ * 校验规则：格式 `YYYY-MM-DD`、落在客户当地工作日（按地区周末）、
+ * 不早于 `planSendTime` 给出的基准日期、不晚于基准日期 + `MAX_AI_SEND_DELAY_DAYS` 天、
+ * 换算后的 09:30 未过去。任何一项不满足都回退到基准日期并给出 warning。
+ * 节假日不在代码里判断，由 AI 在用户提示词约束下自行避开。
+ */
+function resolveSendTime(input) {
+    var _a, _b, _c;
+    const now = (_a = input.now) !== null && _a !== void 0 ? _a : new Date();
+    const plan = planSendTime({
+        region: input.region,
+        now,
+        history: input.history,
+        sequence: input.sequence,
+    });
+    const rawDate = typeof input.aiDate === "string" ? input.aiDate.trim() : "";
+    if (!rawDate) {
+        return { ...plan, source: "fallback", warnings: [] };
+    }
+    const fallback = (why) => ({
+        ...plan,
+        timeReason: `${plan.timeReason}；AI 给出的发送日期 ${rawDate} 不可用：${why}，已回退程序计算`,
+        source: "fallback",
+        warnings: [
+            `AI 给出的发送日期 ${rawDate} 不可用：${why}，已回退到程序计算的 ${plan.suggestedTime}`,
+        ],
+    });
+    const date = datePartsFromText(rawDate);
+    if (!date)
+        return fallback("格式不是 YYYY-MM-DD 或日期不存在");
+    const weekend = new Set(weekendDaysForRegion(input.region));
+    const weekday = weekdayOf(date);
+    if (weekend.has(weekday)) {
+        return fallback(`落在当地周末（${(_b = WEEKDAY_ZH[weekday]) !== null && _b !== void 0 ? _b : ""}）`);
+    }
+    const baseline = datePartsFromText(plan.suggestedTime);
+    if (!baseline)
+        return { ...plan, source: "fallback", warnings: [] };
+    if (compareDate(date, baseline) < 0) {
+        return fallback(`早于最早可发送日期 ${formatDate(baseline)}`);
+    }
+    const latest = addCalendarDays(baseline, exports.MAX_AI_SEND_DELAY_DAYS);
+    if (compareDate(date, latest) > 0) {
+        return fallback(`晚于最晚可发送日期 ${formatDate(latest)}`);
+    }
+    const target = zonedTimeToUtc({ ...date, hour: PREFERRED_HOUR, minute: PREFERRED_MINUTE }, plan.timezone);
+    if (target.getTime() <= now.getTime())
+        return fallback("发送时间已过去");
+    const local = partsInZone(target, plan.timezone);
+    const suggestedTime = `${formatDate(local)} ${pad(local.hour)}:${pad(local.minute)}`;
+    const beijing = partsInZone(target, BEIJING_TIMEZONE);
+    const beijingTime = `${formatDate(beijing)} ${pad(beijing.hour)}:${pad(beijing.minute)}`;
+    const reasons = [
+        `AI 选定客户当地时间 ${suggestedTime}（${(_c = WEEKDAY_ZH[weekdayOf(local)]) !== null && _c !== void 0 ? _c : ""}，${plan.timezone}）`,
+        `北京时间 ${beijingTime}`,
+        `不早于程序基准日期 ${formatDate(baseline)}（已校验当地工作日）`,
+    ];
+    return {
+        suggestedTime,
+        timezone: plan.timezone,
+        timeReason: reasons.join("；"),
+        utcIso: target.toISOString(),
+        source: "ai",
+        warnings: [],
+    };
+}
+function sendTimeBrief(input) {
+    var _a, _b, _c, _d, _e, _f, _g;
+    const now = (_a = input.now) !== null && _a !== void 0 ? _a : new Date();
+    const count = Math.min(Math.max(Math.floor((_b = input.maxEmails) !== null && _b !== void 0 ? _b : 1), 1), 5);
+    const { timezone } = resolveTimezone(input.region);
+    const localParts = partsInZone(now, timezone);
+    const beijingParts = partsInZone(now, BEIJING_TIMEZONE);
+    const plans = Array.from({ length: count }, (_, sequence) => planSendTime({
+        region: input.region,
+        now,
+        history: input.history,
+        sequence,
+    }));
+    const earliestDates = plans.map((plan) => plan.suggestedTime.slice(0, 10));
+    const first = datePartsFromText((_c = earliestDates[0]) !== null && _c !== void 0 ? _c : "");
+    const latestDate = first
+        ? formatDate(addCalendarDays(first, exports.MAX_AI_SEND_DELAY_DAYS))
+        : (_d = earliestDates[0]) !== null && _d !== void 0 ? _d : "";
+    return {
+        timezone,
+        regionText: typeof input.region === "string" && input.region.trim()
+            ? input.region.trim()
+            : null,
+        localNow: `${formatDate(localParts)} ${pad(localParts.hour)}:${pad(localParts.minute)}`,
+        localWeekday: (_e = WEEKDAY_ZH[weekdayOf(localParts)]) !== null && _e !== void 0 ? _e : "",
+        beijingNow: `${formatDate(beijingParts)} ${pad(beijingParts.hour)}:${pad(beijingParts.minute)}`,
+        earliestDates,
+        latestDate,
+        baselineReason: (_g = (_f = plans[0]) === null || _f === void 0 ? void 0 : _f.timeReason) !== null && _g !== void 0 ? _g : "",
     };
 }
 
@@ -20329,6 +20507,14 @@ class Pipeline {
         let noSuitableReason = null;
         let rawEmail = null;
         if (emailContacts.length > 0) {
+            const now = new Date();
+            const history = (0, send_time_1.sendHistoryFrom)(customer.fm, existingEmails);
+            const sendTime = (0, send_time_1.sendTimeBrief)({
+                region,
+                now,
+                history,
+                maxEmails: types_1.MAX_EMAILS_PER_CUSTOMER,
+            });
             const emailPrompt = (0, prompt_1.buildEmailUserPrompt)({
                 knowledge: this.deps.knowledge,
                 customer: promptCustomer,
@@ -20339,6 +20525,7 @@ class Pipeline {
                 attachmentCatalog,
                 focusContactId: null,
                 emailHistory: existingEmails,
+                sendTime,
             });
             const outcome = await this.requestValidated(prompt_1.EMAIL_SYSTEM_PROMPT, emailPrompt, validationContext, options.token, {
                 kind: "email",
@@ -20361,8 +20548,6 @@ class Pipeline {
                     (_a = outcome.noSuitableContactReason) !== null && _a !== void 0 ? _a : "AI 未找到适合发送开发邮件的联系人";
             }
             else {
-                const now = new Date();
-                const history = (0, send_time_1.sendHistoryFrom)(customer.fm, existingEmails);
                 outcome.emails.forEach((draft, index) => {
                     const contact = (0, contact_parser_1.findContact)(contacts, draft.contactId);
                     const recipients = contact ? (0, contact_parser_1.usableEmails)(contact) : [];
@@ -20370,12 +20555,14 @@ class Pipeline {
                         errors.push(`找不到联系人 ${draft.contactId} 的可用邮箱，已跳过这封邮件`);
                         return;
                     }
-                    const plan = (0, send_time_1.planSendTime)({
+                    const plan = (0, send_time_1.resolveSendTime)({
                         region,
                         now,
                         history,
                         sequence: index,
+                        aiDate: draft.sendDate,
                     });
+                    warnings.push(...plan.warnings);
                     records.push((0, ai_file_1.createEmailRecord)({
                         contactRaw: contact.raw,
                         email: recipients[0],

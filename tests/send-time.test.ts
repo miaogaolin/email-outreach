@@ -2,9 +2,12 @@ import {
 	formatBeijingTime,
 	isSuggestedTimeExpired,
 	planSendTime,
+	resolveSendTime,
 	resolveTimezone,
 	sendHistoryFrom,
+	sendTimeBrief,
 	suggestedTimeUtc,
+	weekendDaysForRegion,
 } from "../src/core/send-time";
 import { createEmailRecord } from "../src/core/ai-file";
 import type { EmailRecord } from "../src/core/types";
@@ -263,4 +266,91 @@ test("sendHistoryFrom 只统计已发送邮件", () => {
 	assertEqual(history.followUpCount, 2, "跟进次数");
 	assertEqual(history.lastContact, "2026-11-10", "最近联系时间");
 	assertEqual(history.sentDates.length, 1, "只统计已发送");
+});
+
+suite("send time：AI 选日期");
+
+test("AI 给出的当地工作日且不早于基准日期时采用", () => {
+	const resolved = resolveSendTime({
+		region: US,
+		now: new Date("2026-11-13T12:00:00Z"), // 纽约 07:00 周五
+		aiDate: "2026-11-16", // 周一
+	});
+	assertEqual(resolved.source, "ai", "采用 AI 日期");
+	assertEqual(resolved.suggestedTime, "2026-11-16 09:30", "当地 09:30");
+	assertEqual(resolved.utcIso, "2026-11-16T14:30:00.000Z", "EST 偏移");
+	assert(resolved.timeReason.includes("AI 选定"), "理由标明 AI 选定");
+});
+
+test("AI 日期落在周末 / 早于基准 / 超范围 / 格式错时回退并告警", () => {
+	const base = { region: US, now: new Date("2026-11-13T12:00:00Z") };
+	const weekend = resolveSendTime({ ...base, aiDate: "2026-11-14" }); // 周六
+	assertEqual(weekend.source, "fallback", "周末回退");
+	assertEqual(weekend.suggestedTime, "2026-11-13 09:30", "回退到基准日期");
+	assert(weekend.warnings[0]?.includes("周末"), "告警说明周末");
+	assert(weekend.timeReason.includes("已回退"), "理由记录回退");
+
+	const before = resolveSendTime({
+		...base,
+		now: new Date("2026-11-13T16:00:00Z"), // 纽约 11:00，基准 11-16
+		aiDate: "2026-11-13",
+	});
+	assertEqual(before.source, "fallback", "早于基准回退");
+
+	const tooFar = resolveSendTime({ ...base, aiDate: "2027-01-08" });
+	assertEqual(tooFar.source, "fallback", "超出最晚日期回退");
+	assert(tooFar.warnings[0]?.includes("最晚"), "告警说明超范围");
+
+	const bad = resolveSendTime({ ...base, aiDate: "2026/11/16" });
+	assertEqual(bad.source, "fallback", "格式错回退");
+
+	const missing = resolveSendTime({ ...base, aiDate: null });
+	assertEqual(missing.source, "fallback", "缺失回退");
+	assertEqual(missing.warnings.length, 0, "缺失不告警");
+});
+
+test("AI 可为避节假日把日期顺延到基准之后", () => {
+	const resolved = resolveSendTime({
+		region: US,
+		now: new Date("2026-12-23T12:00:00Z"),
+		aiDate: "2026-12-28", // 圣诞节后
+	});
+	assertEqual(resolved.source, "ai", "顺延被接受");
+	assertEqual(resolved.suggestedTime, "2026-12-28 09:30", "客户当地日期");
+});
+
+test("中东地区周末按周五/周六判断", () => {
+	assertEqual(weekendDaysForRegion("沙特阿拉伯").join(","), "5,6", "沙特周五周六");
+	assertEqual(weekendDaysForRegion("美国").join(","), "0,6", "默认周六周日");
+	const friday = resolveSendTime({
+		region: "沙特阿拉伯",
+		now: new Date("2026-11-15T09:00:00Z"),
+		aiDate: "2026-11-20", // 周五
+	});
+	assertEqual(friday.source, "fallback", "沙特周五回退");
+	assert(friday.warnings[0]?.includes("周末"), "按当地周末说明");
+	const plan = planSendTime({
+		region: "沙特阿拉伯",
+		now: new Date("2026-11-19T09:00:00Z"), // 利雅得 12:00 周四，已过 09:30
+	});
+	assertEqual(plan.suggestedTime, "2026-11-22 09:30", "周四已过 → 跳过周五周六到周日");
+});
+
+test("sendTimeBrief 给出时区、当地现在与各封最早日期", () => {
+	const brief = sendTimeBrief({
+		region: US,
+		now: new Date("2026-11-13T12:00:00Z"),
+		maxEmails: 2,
+	});
+	assertEqual(brief.timezone, "America/New_York", "时区");
+	assertEqual(brief.localNow, "2026-11-13 07:00", "客户当地时间");
+	assertEqual(brief.localWeekday, "周五", "客户当地星期");
+	assertEqual(brief.beijingNow, "2026-11-13 20:00", "北京时间");
+	assertEqual(
+		brief.earliestDates.join(","),
+		"2026-11-13,2026-11-16",
+		"两封错峰最早日期",
+	);
+	assertEqual(brief.latestDate, "2026-12-13", "基准 + 30 天");
+	assert(brief.baselineReason.includes("首次联系"), "基准说明");
 });

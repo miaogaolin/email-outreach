@@ -5,6 +5,7 @@ import {
 import { parseAIAttachments, stripMissingBodyImages } from "./attachments";
 import { analyzeBodyWikiLinks } from "./body-links";
 import { summaryWarnings } from "./summary";
+import { normalizeSendDate } from "./send-time";
 import type { EmailDraft } from "./types";
 import { MAX_EMAILS_PER_CUSTOMER } from "./types";
 
@@ -249,6 +250,22 @@ function parseEmailDraft(
 	}
 	warnings.push(...summaryWarnings(summary, subject));
 
+	// 发送日期由 AI 选定，这里只校验格式并归一化；语义校验（工作日/范围）在 send-time.ts。
+	const sendTimeRaw =
+		asString(emailRaw.send_time) ??
+		asString(emailRaw.sendTime) ??
+		asString(emailRaw.send_date) ??
+		asString(emailRaw.sendDate);
+	let sendDate: string | null = null;
+	if (sendTimeRaw) {
+		sendDate = normalizeSendDate(sendTimeRaw);
+		if (!sendDate) {
+			warnings.push(
+				`${field}.send_time：日期格式不合法（${sendTimeRaw}），发送时间将回退程序计算`,
+			);
+		}
+	}
+
 	// 附件由 AI 按指令文件规则选择；不存在/超量的丢弃并告警，不影响这封邮件本身。
 	const parsedAttachments = parseAIAttachments(
 		emailRaw.attachments ?? emailRaw.attachment,
@@ -267,6 +284,7 @@ function parseEmailDraft(
 			emailSummaryZh: summary,
 			subject,
 			body,
+			sendDate,
 			attachments: parsedAttachments.paths,
 		},
 		issues,
