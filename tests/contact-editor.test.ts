@@ -274,11 +274,11 @@ test("appendContactToContent 追加到区段末尾，其它行不变", () => {
 	);
 });
 
-test("appendContactToContent 没有区段时新建 ## 联系人", () => {
+test("appendContactToContent 没有区段时新建 ## Contact", () => {
 	const bare = "---\n地区: 智利\n---\n只有正文\n";
 	const result = appendContactToContent(bare, DRAFT);
 	assert(result.ok, "追加成功");
-	assert(result.content.includes("## 联系人\n- Don Swope"), "新建区段");
+	assert(result.content.includes("## Contact\n- Don Swope"), "新建区段");
 	const after = parseContacts(result.content);
 	assertEqual(after.contacts.length, 1, "解析到新联系人");
 	assert(result.content.startsWith("---\n地区: 智利\n---\n只有正文\n"), "正文不变");
@@ -308,7 +308,7 @@ test("「无姓名」「官网公共」保留字能写入并往返一致", () =>
 			note: "",
 			phones: [],
 		});
-		assertEqual(lines, [`- ${name}()`, "\t- don@sway-collective.com"], `${name} 首行`);
+		assertEqual(lines, [`- ${name}`, "\t- don@sway-collective.com"], `${name} 首行`);
 		const contact = parseContacts(`## Contact\n${lines.join("\n")}\n`).contacts[0]!;
 		assertEqual(contact.name, name, `${name} 保留`);
 		assertEqual(contact.role, null, `${name} 无岗位`);
@@ -389,7 +389,7 @@ test("有效沟通状态：解析、草稿、渲染都保留", () => {
 	assertEqual(draftHasEffectiveEmail(draft), true, "草稿里有有效沟通");
 	assertEqual(
 		renderContactBlock(draft).join("\n"),
-		"- Kim Lucas 采购()\n\t- kim@example.com #联系状态/有效沟通\n\t- kim2@example.com",
+		"- Kim Lucas 采购\n\t- kim@example.com #联系状态/有效沟通\n\t- kim2@example.com",
 		"渲染回邮箱行",
 	);
 	// 状态改成失效后就不再算有效沟通

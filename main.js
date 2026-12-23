@@ -6195,15 +6195,16 @@ function validateContactDraft(draft) {
 }
 /**
  * 规范化的一整块联系人行（不含区段标题）。
- * 备注写在首行：`- 姓名(岗位) 备注`；岗位未知时写成空小括号 `- 姓名() 备注`，
- * 这样姓名里的空格不会和备注混在一起。
+ * 备注写在首行：`- 姓名(岗位) 备注`；岗位未知但有备注时写成空小括号 `- 姓名() 备注`，
+ * 这样姓名里的空格不会和备注混在一起；既没岗位也没备注就只写 `- 姓名`。
  */
 function renderContactBlock(draft) {
     var _a, _b, _c, _d;
     const name = draft.name.trim();
     const role = ((_a = draft.role) !== null && _a !== void 0 ? _a : "").trim();
     const note = draft.note.trim();
-    const head = `- ${name}(${role})${note ? ` ${note}` : ""}`;
+    const parens = role ? `(${role})` : note ? "()" : "";
+    const head = `- ${name}${parens}${note ? ` ${note}` : ""}`;
     const lines = [head];
     // 标签挂在邮箱行上时（`#Contact/Email`），合并回邮箱行，避免多出一行重复的邮箱。
     const extra = draft.extraChannels.map((channel) => ({ ...channel }));
@@ -6311,7 +6312,7 @@ function appendContactToContent(content, draft) {
         lines.pop();
     if (lines.length > 0)
         lines.push("");
-    lines.push("## 联系人", ...block);
+    lines.push("## Contact", ...block);
     return { ok: true, content: lines.join(eol) };
 }
 
@@ -18521,7 +18522,7 @@ class ContactModal extends obsidian_1.Modal {
                 ? `解析自第 ${this.parsed.headingLine} 行的联系人区段，共 ${this.parsed.contacts.length} 个条目，其中 ${withEmail} 个有邮箱${invalidMarks.length > 0
                     ? `；已标记失效的联系方式 ${invalidMarks.length} 个（${(0, contact_status_1.summarizeInvalidStatuses)(invalidMarks)}）`
                     : ""}。`
-                : "没有找到联系人区段，点「新增联系人」会自动创建 ## 联系人 区段。",
+                : "没有找到联系人区段，点「新增联系人」会自动创建 ## Contact 区段。",
         });
         const list = this.bodyEl.createDiv({ cls: "eo-contact-list" });
         if (this.parsed.contacts.length === 0) {

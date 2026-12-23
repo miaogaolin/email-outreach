@@ -279,14 +279,15 @@ export function validateContactDraft(draft: ContactDraft): string[] {
 
 /**
  * 规范化的一整块联系人行（不含区段标题）。
- * 备注写在首行：`- 姓名(岗位) 备注`；岗位未知时写成空小括号 `- 姓名() 备注`，
- * 这样姓名里的空格不会和备注混在一起。
+ * 备注写在首行：`- 姓名(岗位) 备注`；岗位未知但有备注时写成空小括号 `- 姓名() 备注`，
+ * 这样姓名里的空格不会和备注混在一起；既没岗位也没备注就只写 `- 姓名`。
  */
 export function renderContactBlock(draft: ContactDraft): string[] {
 	const name = draft.name.trim();
 	const role = (draft.role ?? "").trim();
 	const note = draft.note.trim();
-	const head = `- ${name}(${role})${note ? ` ${note}` : ""}`;
+	const parens = role ? `(${role})` : note ? "()" : "";
+	const head = `- ${name}${parens}${note ? ` ${note}` : ""}`;
 	const lines: string[] = [head];
 	// 标签挂在邮箱行上时（`#Contact/Email`），合并回邮箱行，避免多出一行重复的邮箱。
 	const extra = draft.extraChannels.map((channel) => ({ ...channel }));
@@ -409,6 +410,6 @@ export function appendContactToContent(
 	}
 	while (lines.length > 0 && lines[lines.length - 1]!.trim() === "") lines.pop();
 	if (lines.length > 0) lines.push("");
-	lines.push("## 联系人", ...block);
+	lines.push("## Contact", ...block);
 	return { ok: true, content: lines.join(eol) };
 }

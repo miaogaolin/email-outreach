@@ -97,7 +97,7 @@ export class ContactModal extends Modal {
 							? `；已标记失效的联系方式 ${invalidMarks.length} 个（${summarizeInvalidStatuses(invalidMarks)}）`
 							: ""
 					}。`
-				: "没有找到联系人区段，点「新增联系人」会自动创建 ## 联系人 区段。",
+				: "没有找到联系人区段，点「新增联系人」会自动创建 ## Contact 区段。",
 		});
 
 		const list = this.bodyEl.createDiv({ cls: "eo-contact-list" });
