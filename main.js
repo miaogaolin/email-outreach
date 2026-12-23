@@ -4589,9 +4589,12 @@ __modules["src/core/bounce-report.ts"] = function(module, exports, require) {
  * 重点靠 `message/delivery-status` 里的 ASCII 字段：
  *   `Final-Recipient` / `Original-Recipient`、`Action`、`Status`、`Diagnostic-Code`。
  * - Status 优先（`5.1.x` 不存在、`5.2.2` 已满、`5.7.x` 拒收、`5.2.1` 停用 → 失效），
- *   `4.x.x` 一律不标记；看不懂就把 Diagnostic-Code 交给 `bounce-rules.ts` 再判一次。
- * - 没有 DSN 的纯文本 / HTML 退信（中文邮箱常见，正文经 base64、quoted-printable、
- *   gbk 字符集编码）：先经 `mime-text.ts` 解码出可读文本，再按「地址 + 失败原因」兜底。
+ *   `4.x.x` 本身不标记；看不懂就把 Diagnostic-Code 交给 `bounce-rules.ts` 再判一次。
+ * - DSN 是 4.x / `delayed`、没得出失效时，不能直接跳过：网易企业邮会把
+ *   「查询不到收件域的 MX 记录」标成 `Action: delayed + Status: 4.0.0`。解码正文后仍按
+ *   「地址 + 失败原因」兜底，只有明确的域名/MX 硬失败会命中；连接超时等临时原因仍不标记。
+ * - 编码过的邮件只扫描解码后的 `text/*` 正文与外层信头，不扫描 quoted-printable 原文：
+ *   原文里的 `rcpt=3Dholivieri@…` 会被误认成 `3dholivieri@…`。
  * - 发件侧 / 内容级拒收（`554 DT:SPM`、`MI:SPAM`、`client host blocked`、`relay denied`、
  *   认证失败）永不判成地址失效。
  */
@@ -4872,7 +4875,14 @@ function parseBounceReport(raw) {
         seen.add(address);
         out.push({ address, status });
     };
+    // DSN 没给出失效判定时才给正文兜底一次机会；但发件侧 / 内容级拒收（如 554 DT:SPM）
+    // 是「这封邮件被拒」而不是地址失效，禁止正文兜底把它翻成失效。
+    let senderSideRejected = false;
     for (const record of records) {
+        if ((0, bounce_rules_1.isSenderSideRejection)(record.diagnostic)) {
+            senderSideRejected = true;
+            continue;
+        }
         // `delayed`（稍后重试）/ `delivered` / `relayed` 都不是失效。
         if (record.action === "delayed" ||
             record.action === "delivered" ||
@@ -4884,13 +4894,24 @@ function parseBounceReport(raw) {
         if (status)
             push(record.address, status);
     }
-    if (out.length > 0 || records.length > 0)
+    if (out.length > 0 || senderSideRejected)
         return out;
+    // 有 DSN 但没得出失效（4.x / delayed）时不能直接返回：网易企业邮会把「查询不到收件域的
+    // MX 记录」标成 Action: delayed + Status: 4.0.0，没写 5xx；退信正文里明确的域名/MX
+    // 硬失败仍要能认出来，而「连接超时」等临时原因会在 hardReasonOf 中继续被排除。
     // 纯文本退信正文可能是 base64 / quoted-printable、gbk / utf-8、甚至只有 HTML：
-    // 先取出解码后的文本再扫描，原始内容也保留（兼容未编码的简单退信）。
+    // 先取出解码后的文本再扫描。保留外层信头（X-Failed-Recipients 等）；
+    // 编码过的正文不能再拼原始文本：quoted-printable 里的 `rcpt=3Dholivieri@…`
+    // 会被误认成 `3dholivieri@…`。没有 Transfer-Encoding 的简单纯文本则保留原文
+    // （测试/历史邮件里可能直接是已解码的中文，不能只依赖按字节解码的 text 部分）。
     const decodedParts = (0, mime_text_1.extractMimeText)(raw);
+    const headerCut = raw.search(/\r?\n\r?\n/);
+    const rawHeader = headerCut >= 0 ? raw.slice(0, headerCut) : "";
+    const rawIsEncoded = /content-transfer-encoding\s*:\s*["']?(?:quoted-printable|base64)\b/i.test(raw);
     const scanText = decodedParts.length > 0
-        ? `${raw}\n${decodedParts.join("\n")}`
+        ? rawIsEncoded
+            ? `${rawHeader}\n\n${decodedParts.join("\n")}`
+            : `${raw}\n${decodedParts.join("\n")}`
         : raw;
     for (const entry of fallbackFromText(scanText)) {
         push(entry.address, entry.status);

@@ -259,6 +259,71 @@ test("纯文本兜底仍然不标记临时错误与发件侧拒收", () => {
 	assertEqual(parseBounceReport(spacing).length, 0, "发件侧拒收不标记");
 });
 
+test("网易企业邮 delayed / 4.0.0 的 DSN 不压掉正文里明确的 MX 硬失败；连接超时仍不标记", () => {
+	const qpUtf8 = (text: string): string =>
+		Array.from(Buffer.from(text, "utf8"))
+			.map((byte) => `=${byte.toString(16).toUpperCase().padStart(2, "0")}`)
+			.join("");
+	const bounce = (address: string, reason: string): string => {
+		const notice = [
+			"很抱歉，您发送的邮件被退回。",
+			"原邮件信息：",
+			`收件人 ${address}`,
+			"退信原因：",
+			reason,
+		].join("\r\n");
+		return [
+			"From: postmaster@qiye.163.com",
+			"To: sales8@ppemax.com",
+			"Subject: =?UTF-8?B?57O757uf6YCA5L+hL1RoZSBlbWFpbCBpcyByZXR1cm5lZA==?=",
+			'MIME-Version: 1.0',
+			'Content-Type: multipart/mixed; boundary="N1"',
+			"",
+			"--N1",
+			"Content-Type: text/plain; charset=utf-8",
+			"Content-Transfer-Encoding: quoted-printable",
+			"",
+			qpUtf8(notice),
+			"--N1",
+			"Content-Type: message/delivery-status",
+			"",
+			`Final-Recipient: rfc822;${address}`,
+			`Original-Recipient: rfc822;${address}`,
+			"Action: delayed",
+			"Status: 4.0.0",
+			"Diagnostic-Code: smtp; 451 4.0.0",
+			"",
+			"--N1--",
+			"",
+		].join("\r\n");
+	};
+
+	// 网易企业邮把「查不到 MX」标成 delayed + 4.0.0：正文里这句话是域名级硬失败，仍要标记。
+	// 正文做 quoted-printable 编码后，原始邮件里的 `rcpt=3Dholivieri@…` 不能被当成 3d 开头的地址。
+	const mx = bounce(
+		"holivieri@avecsecurite.com.ar",
+		[
+			"<p>查询不到收件域的mx记录</p>",
+			"英文说明:smtp; 451 4.0.0 X-Hmail; Host or domain name not found.",
+			"Name service error for name=avecsecurite.com.ar type=A: Host not found,rcpt=holivieri@avecsecurite.com.ar",
+		].join("\r\n"),
+	);
+	const mxEntries = parseBounceReport(mx);
+	assertEqual(mxEntries.length, 1, "MX 硬失败认出一条");
+	assertEqual(mxEntries[0]!.address, "holivieri@avecsecurite.com.ar", "用解码后的地址，不带 QP 的 3d 前缀");
+	assertEqual(mxEntries[0]!.status, "失效", "明确 MX 不存在归失效");
+
+	// 同样 delayed + 4.0.0，但正文只有连接超时，属于临时错误，不能标记。
+	const timeout = bounce(
+		"mhume@interactiva.cl",
+		[
+			"<p>连接收件方服务器超时</p>",
+			"英文说明:smtp; 450 4.0.0 send mail failed due to: destination(64.190.63.222:25) connection timed out",
+		].join("\r\n"),
+	);
+	assertEqual(parseBounceReport(timeout).length, 0, "连接超时的 delayed 不标记");
+});
+
 test("纯文本退信：base64 + gb2312 编码的中文退信（网易企业邮常见）", () => {
 	const ndr = [
 		"From: postmaster@ppemax.com",

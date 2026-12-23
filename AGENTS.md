@@ -55,7 +55,7 @@ node scripts/smoke-load.cjs
 8.1 附件路径必须经 `resolveAttachment`（vault 解析）校验才能写进文件；正文里解析不到的图片引用要被移除并记 warning，不得让一封图片写错就永远发不出去。
 8.2 签名只在组装 MIME 时附加（`core/signature.ts` + `composeMail` 的 `signature` 入参），**不得写进邮件正文/修改历史**；正文里也不得出现姓名/职位/联系方式（由系统提示词的硬规则约束）。
 9. 发送失败（网络、认证、收件人被拒、附件缺失、超限）**一律不修改任何本地文件**，只追加 `.state/send-log.jsonl`；`sent` / `sent_at` / 提醒勾选 / `最近联系时间` 只能由「服务器返回 250」这条路径写入。
-9.1 失效邮箱：收件邮箱被标了失效状态（除 `有效沟通` 外的任何 `#邮箱状态/…`）就不发（`stage: "suppress"`，fail-closed，只写发送日志）；自动回写标签只有两条路径——SMTP 在 `rcpt` 阶段 550/551/552/553/554 且应答文本明确指向收件人（`src/core/bounce-rules.ts`，网易系 163/126/yeah.net/188 先查专属表），以及 IMAP 读到的退信（`src/core/bounce-report.ts`，`Final-Recipient` + `Status`/`Diagnostic-Code`）；发件侧/内容级拒收（`554 DT:SPM`、`MI:SPAM`、`client host blocked`、`relay denied`、认证失败）与 4xx 临时错误（含网易 `421 HL:`）永不自动标记。
+9.1 失效邮箱：收件邮箱被标了失效状态（除 `有效沟通` 外的任何 `#邮箱状态/…`）就不发（`stage: "suppress"`，fail-closed，只写发送日志）；自动回写标签只有两条路径——SMTP 在 `rcpt` 阶段 550/551/552/553/554 且应答文本明确指向收件人（`src/core/bounce-rules.ts`，网易系 163/126/yeah.net/188 先查专属表），以及 IMAP 读到的退信（`src/core/bounce-report.ts`，`Final-Recipient` + `Status`/`Diagnostic-Code`）；发件侧/内容级拒收（`554 DT:SPM`、`MI:SPAM`、`client host blocked`、`relay denied`、认证失败）与 4xx 临时错误（含网易 `421 HL:`）不自动标记；唯一例外是 IMAP 退信正文明确写收件域/MX 不存在的硬失败，即使 DSN 标了 `delayed` / `4.x` 也按失效标记。
 10. 同一封邮件不得并发发送（inFlight 键 `filePath#emailId`）；自动发送在 AI 生成任务运行期间暂停，避免同文件整篇写入互相覆盖。
 11. 附件/图片缺失、附件数量或体积超限、收件邮箱非法时整封拒发（fail-closed），不静默截断、不发半成品。
 
@@ -67,7 +67,7 @@ node scripts/smoke-load.cjs
 - 位置即语义：`- attachments:` 里的一律作为普通附件发送（图片也是）；正文 `![[图片]]` 才是 `multipart/related` 内嵌图。`- cc:` / `- bcc:` 已下线，加载时由 `removeLegacyMailMetaInContent` 清掉。
 - 正文同时支持 `![[...]]` 与 `[[...]]`：审核弹窗里都会显示双链提醒与渲染预览，并支持输入 `[[` / `![[` 弹出模糊选择；`![[非图片]]` / 找不到的 `[[...]]` 只记 warning 并按文字渲染，不阻断发送。
 - 邮箱状态：真源是客户笔记联系人行上的 `#邮箱状态/…` 标签（`src/core/email-status.ts`，缓存索引在 `src/obsidian/invalid-email-index.ts`）。`Contact.emailStatuses` 记每行邮箱的状态；`usableEmails(contact)` 给出可用邮箱：生成阶段只用可用邮箱（`contactEmails` 映射、收件人、给 AI 的联系人清单），验收 / 重新生成 / 发送前重读该客户笔记复核；除 `有效沟通` 外的状态都同样拦截，分类只作展示与统计（`summarizeInvalidStatuses`）。旧写法 `#邮箱失效/…`、`#有效沟通` 不再识别（只在清理文本时一起剥掉）。同名地址在另一份客户笔记里没被标记时不受影响。
-- 退信检查（IMAP）：`src/core/imap.ts` 只做 `LOGIN → [ID] → SELECT INBOX → UID SEARCH → UID FETCH <uid> (BODY.PEEK[]) → LOGOUT`，**不发 `UID STORE`、不改邮件状态**；`src/core/bounce-report.ts` 只解析退信（`message/delivery-status` 的 `Final-Recipient` / `Action` / `Status` / `Diagnostic-Code`，`4.x` 与 `action: delayed` 不标记）；只检查「最近 N 天内真的发过邮件」（`sent: true` + `sent_at` 在窗口内，`settings.bounceLookbackDays` 1–90 天默认 7，`recentlySentRecipients`）且尚未被标失效的地址——没发过的不查、已标记的不重复查；首次回溯窗口同样按这个天数算。进度放 `{输出目录}/.state/bounce-check.json`（按 `账号@主机` 记 `lastUid`，单轮上限 50 封、只有本轮读完才推进）；识别出的地址只在含它的客户笔记联系人行上写 `#邮箱状态/…`，找不到就跳过。
+- 退信检查（IMAP）：`src/core/imap.ts` 只做 `LOGIN → [ID] → SELECT INBOX → UID SEARCH → UID FETCH <uid> (BODY.PEEK[]) → LOGOUT`，**不发 `UID STORE`、不改邮件状态**；`src/core/bounce-report.ts` 只解析退信（`message/delivery-status` 的 `Final-Recipient` / `Action` / `Status` / `Diagnostic-Code`，`4.x` 与 `action: delayed` 本身不标记；唯一例外是解码后的退信正文明确写收件域/MX 不存在这种硬失败，即使 DSN 标了 `delayed` / `4.x` 也按失效标记，连接超时等临时原因仍不标记）；只检查「最近 N 天内真的发过邮件」（`sent: true` + `sent_at` 在窗口内，`settings.bounceLookbackDays` 1–90 天默认 7，`recentlySentRecipients`）且尚未被标失效的地址——没发过的不查、已标记的不重复查；首次回溯窗口同样按这个天数算。进度放 `{输出目录}/.state/bounce-check.json`（按 `账号@主机` 记 `lastUid`，单轮上限 50 封、只有本轮读完才推进）；识别出的地址只在含它的客户笔记联系人行上写 `#邮箱状态/…`，找不到就跳过。
 - `.state/send-log.jsonl` 由 `src/core/send-log.ts` 维护，最多 200 条，不含密码与附件内容。
 - 一个客户可以有多封邮件（多位适合联系人），全部追加在同一个 AI 开发信息文件里，ID 连续。
 - 发送时间由 `src/core/send-time.ts` 计算，不从 AI 接收；依据客户地区时区、`跟进次数`、`最近联系时间`，以及旧版本遗留的已发送记录（只读）。
