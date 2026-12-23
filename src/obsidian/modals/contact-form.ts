@@ -8,7 +8,10 @@ import {
 	type ContactDraftValue,
 	type ContactEmailDraft,
 } from "../../core/contact-editor";
-import { CONTACT_STATUS_OPTIONS } from "../../core/contact-status";
+import {
+	CONTACT_STATUS_OPTIONS,
+	CONTACT_STATUS_OPTIONS_EFFECTIVE,
+} from "../../core/contact-status";
 
 export interface ContactFormOptions {
 	/** 弹窗标题：「新联系人」或「编辑联系人」。 */
@@ -145,23 +148,28 @@ export class ContactFormModal extends Modal {
 		return rows;
 	}
 
-	/** 状态下拉（无标记 / 有效沟通 / 失效 / 不存在 / 已满 / 拒收）。 */
+	/**
+	 * 状态下拉。邮箱：无标记 / 有效沟通 / 失效 / 不存在 / 已满 / 拒收；
+	 * 电话 / 链接 / 其它渠道：只有 无标记 / 有效沟通（失效类状态只跟邮箱走）。
+	 */
 	private statusSelect(
 		line: HTMLElement,
 		value: string,
 		onChange: (value: string) => void,
+		kind: "email" | "other" = "email",
 	): HTMLSelectElement {
+		const options =
+			kind === "email"
+				? CONTACT_STATUS_OPTIONS
+				: CONTACT_STATUS_OPTIONS_EFFECTIVE;
 		const select = line.createEl("select", { cls: "eo-tag-select" });
-		for (const option of CONTACT_STATUS_OPTIONS) {
+		for (const option of options) {
 			select.createEl("option", {
 				text: option.label,
 				attr: { value: option.tag },
 			});
 		}
-		if (
-			value &&
-			!CONTACT_STATUS_OPTIONS.some((option) => option.tag === value)
-		) {
+		if (value && !options.some((option) => option.tag === value)) {
 			select.createEl("option", { text: value, attr: { value } });
 		}
 		select.value = value;
@@ -255,9 +263,14 @@ export class ContactFormModal extends Modal {
 					cls: "eo-muted",
 					text: channelDisplayLabel(row.tag),
 				});
-				this.statusSelect(line, row.mark, (value) => {
-					this.draft.extraChannels[index]!.mark = value;
-				});
+				this.statusSelect(
+					line,
+					row.mark,
+					(value) => {
+						this.draft.extraChannels[index]!.mark = value;
+					},
+					"other",
+				);
 				const remove = line.createEl("button", {
 					cls: "eo-contact-remove",
 					type: "button",
@@ -312,9 +325,14 @@ export class ContactFormModal extends Modal {
 			select.addEventListener("change", () => {
 				this.draft[kind][index]!.tag = select.value;
 			});
-			this.statusSelect(line, row.mark, (value) => {
-				this.draft[kind][index]!.mark = value;
-			});
+			this.statusSelect(
+				line,
+				row.mark,
+				(value) => {
+					this.draft[kind][index]!.mark = value;
+				},
+				"other",
+			);
 			const remove = line.createEl("button", {
 				cls: "eo-contact-remove",
 				type: "button",

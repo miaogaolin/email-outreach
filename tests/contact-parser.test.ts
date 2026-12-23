@@ -424,38 +424,50 @@ test("联系状态标签不进备注和 raw，也不影响姓名/岗位", () => 
 	assertEqual(contact.statuses[0]?.value, "daniel@example.com", "状态挂到邮箱");
 });
 
-test("联系状态覆盖电话、链接与其它渠道", () => {
+test("联系状态：邮箱认 5 个取值，电话/链接/渠道只认有效沟通", () => {
 	const result = parseContacts(`## Contact
 - Ron Downing(采购)
 	- ron@airgas.com #联系状态/有效沟通 #Contact/Email
-	- +19185514828 #联系状态/失效 #Contact/WA
-	- https://linkedin.com/in/ron #联系状态/不存在 #Contact/LinkedIn
-	- wechat: ron_wx #联系状态/已满 #Contact/WeChat
+	- +19185514828 #联系状态/有效沟通 #Contact/WA
+	- https://linkedin.com/in/ron #联系状态/有效沟通 #Contact/LinkedIn
+	- wechat: ron_wx #联系状态/有效沟通 #Contact/WeChat
 - Ann Lee
-	- +17242639379 #Contact/WA
-	- linkedin.com/in/ann #Contact/LinkedIn
+	- ann@airgas.com #联系状态/不存在
+	- +17242639379 #联系状态/失效 #Contact/WA
+	- linkedin.com/in/ann #联系状态/已满 #Contact/LinkedIn
 `);
 	const ron = result.contacts[0]!;
 	assertEqual(
 		ron.statuses.map((mark) => `${mark.kind}:${mark.value}:${mark.status}`),
 		[
 			"email:ron@airgas.com:有效沟通",
-			"phone:19185514828:失效",
-			"link:https://linkedin.com/in/ron:不存在",
-			"channel:wechat: ron_wx:已满",
+			"phone:19185514828:有效沟通",
+			"link:https://linkedin.com/in/ron:有效沟通",
+			"channel:wechat: ron_wx:有效沟通",
 		],
 		"每种取值各一条标记（渠道内容保留原文）",
 	);
 	assertEqual(usableEmails(ron), ["ron@airgas.com"], "有效沟通的邮箱可用");
-	assertEqual(usablePhones(ron), [], "失效电话被过滤");
-	assertEqual(usableLinks(ron), [], "失效链接被过滤");
-	assertEqual(usableChannels(ron)[0]?.tag, "#Contact/Email", "失效渠道被过滤");
-	assertEqual(statusOf(ron, { kind: "phone", value: "1 (918) 551-4828" }), "失效", "电话按数字查状态");
-	// 未标记的联系人不受影响
+	assertEqual(usablePhones(ron), ["+19185514828"], "有效沟通的电话可用");
+	assertEqual(usableLinks(ron), ["https://linkedin.com/in/ron"], "有效沟通的链接可用");
+	assertEqual(usableChannels(ron).length, 4, "有效沟通的渠道可用");
+	assertEqual(
+		statusOf(ron, { kind: "phone", value: "1 (918) 551-4828" }),
+		"有效沟通",
+		"电话按数字查状态",
+	);
+	// 失效类状态只跟邮箱走：电话/链接/渠道行上的失效标签当没写。
 	const ann = result.contacts[1]!;
-	assertEqual(ann.statuses, [], "没标签就没有标记");
-	assertEqual(usablePhones(ann), ["+17242639379"], "未标记电话可用");
-	assertEqual(usableChannels(ann).length, 2, "未标记渠道全部可用");
+	assertEqual(
+		ann.statuses.map((mark) => `${mark.kind}:${mark.value}:${mark.status}`),
+		["email:ann@airgas.com:不存在"],
+		"只有邮箱记下失效",
+	);
+	assertEqual(usableEmails(ann), [], "失效邮箱被过滤");
+	assertEqual(usablePhones(ann), ["+17242639379"], "电话上的失效标签被忽略");
+	assertEqual(usableLinks(ann), ["https://linkedin.com/in/ann"], "链接上的失效标签被忽略");
+	assertEqual(usableChannels(ann).length, 2, "渠道不受电话行的失效标签影响");
+	assertEqual(statusOf(ann, { kind: "phone", value: "+17242639379" }), null, "电话没有状态");
 });
 
 test("渠道内容里不带状态标签", () => {

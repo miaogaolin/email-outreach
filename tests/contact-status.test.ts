@@ -191,7 +191,7 @@ test("标题行上的邮箱也能标记", () => {
 	);
 });
 
-test("电话行（WhatsApp）可以标状态，标签插在号码后面", () => {
+test("电话行（WhatsApp）只能标有效沟通，标签插在号码后面", () => {
 	const result = setContactStatusInContent(
 		NOTE,
 		{ kind: "phone", value: "+17242639379" },
@@ -206,61 +206,87 @@ test("电话行（WhatsApp）可以标状态，标签插在号码后面", () => 
 	const spaced = setContactStatusInContent(
 		NOTE,
 		{ kind: "phone", value: "1 (724) 263-9379" },
-		"失效",
+		"有效沟通",
 	);
 	assertEqual(spaced.changed, true, "只按数字比对");
 	assert(
-		spaced.content.includes("\t- +17242639379 #联系状态/失效 #Contact/WA"),
+		spaced.content.includes("\t- +17242639379 #联系状态/有效沟通 #Contact/WA"),
 		`实际：${spaced.content}`,
 	);
+	// 失效类状态只跟邮箱走：电话行写失效直接拒绝。
+	for (const status of ["失效", "不存在", "已满", "拒收"] as const) {
+		const rejected = setContactStatusInContent(
+			NOTE,
+			{ kind: "phone", value: "+17242639379" },
+			status,
+		);
+		assertEqual(rejected.changed, false, `电话行不接受 ${status}`);
+		assertEqual(rejected.content, NOTE, "内容不变");
+		assert(
+			(rejected.reason ?? "").includes("邮箱"),
+			`原因应说明失效只跟邮箱走：${rejected.reason}`,
+		);
+	}
 });
 
-test("链接行可以标状态", () => {
+test("链接行只能标有效沟通", () => {
 	const result = setContactStatusInContent(
 		NOTE,
 		{ kind: "link", value: "https://www.linkedin.com/in/kim-lucas/" },
-		"不存在",
+		"有效沟通",
 	);
 	assertEqual(
 		result.content
 			.split("\n")
 			.find((line) => line.includes("linkedin.com/in/kim-lucas")),
-		"\t- https://www.linkedin.com/in/kim-lucas/ #联系状态/不存在 #Contact/LinkedIn",
+		"\t- https://www.linkedin.com/in/kim-lucas/ #联系状态/有效沟通 #Contact/LinkedIn",
 		"标签插在链接后面",
 	);
 	// 尾部标点不影响匹配
 	const trailing = setContactStatusInContent(
 		NOTE,
 		{ kind: "link", value: "https://www.linkedin.com/in/kim-lucas/。" },
-		"失效",
+		"有效沟通",
 	);
 	assertEqual(trailing.changed, true, "忽略尾部标点");
+	const rejected = setContactStatusInContent(
+		NOTE,
+		{ kind: "link", value: "https://www.linkedin.com/in/kim-lucas/" },
+		"不存在",
+	);
+	assertEqual(rejected.changed, false, "链接行不接受失效类状态");
 });
 
-test("其它渠道行可以标状态", () => {
+test("其它渠道行只能标有效沟通", () => {
 	const result = setContactStatusInContent(
 		NOTE,
 		{ kind: "channel", value: "wechat: kim_wx" },
-		"已满",
+		"有效沟通",
 	);
 	assertEqual(
 		result.content
 			.split("\n")
 			.find((line) => line.includes("wechat: kim_wx")),
-		"\t- wechat: kim_wx #联系状态/已满 #Contact/WeChat",
+		"\t- wechat: kim_wx #联系状态/有效沟通 #Contact/WeChat",
 		"标签插在内容后面、渠道标签前面",
 	);
 	// 只写渠道标签（内容为空）的行也能标
 	const bare = setContactStatusInContent(
 		"## Contact\n- Ann\n\t- #Contact/LinkedIn\n",
 		{ kind: "channel", value: "" },
-		"失效",
+		"有效沟通",
 	);
 	assertEqual(
 		bare.content,
-		"## Contact\n- Ann\n\t- #联系状态/失效 #Contact/LinkedIn\n",
+		"## Contact\n- Ann\n\t- #联系状态/有效沟通 #Contact/LinkedIn\n",
 		"从渠道标签前插入",
 	);
+	const rejected = setContactStatusInContent(
+		NOTE,
+		{ kind: "channel", value: "wechat: kim_wx" },
+		"已满",
+	);
+	assertEqual(rejected.changed, false, "其它渠道不接受失效类状态");
 });
 
 test("写新标签时顺手清掉同一行上的旧写法标签", () => {

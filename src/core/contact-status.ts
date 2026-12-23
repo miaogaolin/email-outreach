@@ -5,6 +5,8 @@
  * 固定 5 个取值：
  * - `有效沟通`：这个渠道真的联系上了；保存联系人时客户进度同步改成 `3.有效沟通`。
  * - `失效`（未分类）、`不存在`、`已满`、`拒收`：都算「失效」，不再生成、拦验收、拦发送。
+ *   这四个「失效」类状态**只跟邮箱走**：电话 / 链接 / 其它渠道行只能标 `有效沟通`，
+ *   写回与解析都不认它们在那几行上的失效标签（当成没标记）。
  *
  * 约定：
  * - 分类只作展示与统计，除 `有效沟通` 外的任何 `#联系状态/…` 都同样拦截。
@@ -75,7 +77,7 @@ export const CONTACT_MARK_TAG_RE = new RegExp(
 	"g",
 );
 
-/** 编辑联系人里「状态」下拉的选项（`""` 表示不标记）。 */
+/** 编辑联系人里邮箱行「状态」下拉的选项（`""` 表示不标记）。 */
 export const CONTACT_STATUS_OPTIONS: Array<{ tag: string; label: string }> = [
 	{ tag: "", label: "无标记" },
 	{
@@ -87,6 +89,9 @@ export const CONTACT_STATUS_OPTIONS: Array<{ tag: string; label: string }> = [
 	{ tag: `${CONTACT_STATUS_TAG}/已满`, label: "失效：已满" },
 	{ tag: `${CONTACT_STATUS_TAG}/拒收`, label: "失效：拒收" },
 ];
+
+/** 电话 / 链接 / 其它渠道行「状态」下拉的选项：失效只跟邮箱走，这里只有有效沟通。 */
+export const CONTACT_STATUS_OPTIONS_EFFECTIVE = CONTACT_STATUS_OPTIONS.slice(0, 2);
 
 export function normalizeEmailAddress(value: string | null | undefined): string {
 	return (value ?? "").trim().toLowerCase();
@@ -129,6 +134,14 @@ export function statusOfTag(
 /** 除 `有效沟通` 以外都算失效。 */
 export function isInvalidStatus(status: ContactStatusValue): boolean {
 	return status !== EFFECTIVE_CONTACT_STATUS;
+}
+
+/** 非邮箱行（电话 / 链接 / 其它渠道）能不能用这个状态：只能空着或 `有效沟通`。 */
+export function isEffectiveContactStatusTag(
+	tag: string | null | undefined,
+): boolean {
+	const value = (tag ?? "").trim();
+	return value === "" || value === tagOfStatus(EFFECTIVE_CONTACT_STATUS);
 }
 
 /** 是不是合法的状态标签（空串也算合法 = 不标记）。 */
@@ -336,6 +349,18 @@ export function setContactStatusInContent(
 	};
 	if (target.kind !== "channel" && !target.value) {
 		return { content, changed: false, reason: "缺少要标记的联系方式" };
+	}
+	// 失效类状态只跟邮箱走：电话 / 链接 / 其它渠道只能标「有效沟通」。
+	if (
+		status !== null &&
+		target.kind !== "email" &&
+		isInvalidStatus(status)
+	) {
+		return {
+			content,
+			changed: false,
+			reason: "失效类状态只能标在邮箱上，电话/链接/其它渠道只能标 #联系状态/有效沟通",
+		};
 	}
 	const eol = content.includes("\r\n") ? "\r\n" : "\n";
 	const lines = content.split(/\r?\n/);

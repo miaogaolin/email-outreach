@@ -347,13 +347,13 @@ test("有效沟通状态：解析、草稿、渲染都保留", () => {
 	assert(errors.some((item) => item.includes("联系状态")), "非法标记要报错");
 });
 
-test("电话/链接/其它渠道都能标状态，往返一致", () => {
+test("电话/链接/其它渠道都能标有效沟通，往返一致", () => {
 	const source = `## Contact
 - Ron Downing(采购)
 	- ron@airgas.com #Contact/Email
 	- +19185514828 #联系状态/有效沟通 #Contact/WA
-	- https://linkedin.com/in/ron #联系状态/失效 #Contact/LinkedIn
-	- wechat: ron_wx #联系状态/已满 #Contact/WeChat
+	- https://linkedin.com/in/ron #联系状态/有效沟通 #Contact/LinkedIn
+	- wechat: ron_wx #联系状态/有效沟通 #Contact/WeChat
 `;
 	const contact = parseContacts(source).contacts[0]!;
 	assertEqual(statusMarkOf(contact, "phone", "+19185514828"), "#联系状态/有效沟通", "电话状态");
@@ -369,14 +369,20 @@ test("电话/链接/其它渠道都能标状态，往返一致", () => {
 			{
 				value: "https://linkedin.com/in/ron",
 				tag: "#Contact/LinkedIn",
-				mark: "#联系状态/失效",
+				mark: "#联系状态/有效沟通",
 			},
 		],
 		"链接行带状态",
 	);
 	assertEqual(
 		draft.extraChannels.filter((row) => row.tag === "#Contact/WeChat"),
-		[{ tag: "#Contact/WeChat", content: "wechat: ron_wx", mark: "#联系状态/已满" }],
+		[
+			{
+				tag: "#Contact/WeChat",
+				content: "wechat: ron_wx",
+				mark: "#联系状态/有效沟通",
+			},
+		],
 		"其它渠道带状态",
 	);
 	assert(
@@ -391,11 +397,11 @@ test("电话/链接/其它渠道都能标状态，往返一致", () => {
 		`电话行渲染：${rendered}`,
 	);
 	assert(
-		rendered.includes("\t- https://linkedin.com/in/ron #联系状态/失效 #Contact/LinkedIn"),
+		rendered.includes("\t- https://linkedin.com/in/ron #联系状态/有效沟通 #Contact/LinkedIn"),
 		"链接行渲染",
 	);
 	assert(
-		rendered.includes("\t- wechat: ron_wx #联系状态/已满 #Contact/WeChat"),
+		rendered.includes("\t- wechat: ron_wx #联系状态/有效沟通 #Contact/WeChat"),
 		"其它渠道渲染",
 	);
 	const again = contactDraftFromContact(
@@ -439,4 +445,26 @@ test("任意一行标了有效沟通就算有效沟通，非法状态被拦住",
 		phones: [{ value: "+17242639379", tag: "#Contact/WA", mark: "#乱写" }],
 	});
 	assert(errors.some((item) => item.includes("联系状态")), "非法状态报错");
+	// 失效类状态只跟邮箱走：电话/链接/其它渠道只能标有效沟通。
+	const invalidOnPhone = validateContactDraft({
+		...base,
+		name: "Kim",
+		phones: [
+			{ value: "+17242639379", tag: "#Contact/WA", mark: "#联系状态/不存在" },
+		],
+		links: [
+			{
+				value: "https://linkedin.com/in/kim",
+				tag: "#Contact/LinkedIn",
+				mark: "#联系状态/失效",
+			},
+		],
+		extraChannels: [
+			{ tag: "#Contact/WeChat", content: "wechat: kim", mark: "#联系状态/已满" },
+		],
+	});
+	assertEqual(invalidOnPhone.length, 3, "三行都报错");
+	for (const message of invalidOnPhone) {
+		assert(message.includes("邮箱"), `应说明失效只跟邮箱走：${message}`);
+	}
 });

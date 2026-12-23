@@ -5,6 +5,8 @@ import {
 } from "./channel-labels";
 import { hasInvalidStatusTag } from "./contact-status";
 
+const EMAIL_RE = /[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+
 /**
  * 判断某一行是否需要生成 WhatsApp 跳转链接。
  *
@@ -63,8 +65,8 @@ export function whatsAppLinkInLines(
 ): WhatsAppLineLink | null {
 	const text = lines[index] ?? "";
 	if (!text.trim() || SKIP_LINE_RE.test(text)) return null;
-	// 邮箱/渠道被标了失效状态的行不再生成跳转链接（fail-closed）。
-	if (hasInvalidStatusTag(text)) return null;
+	// 失效类状态只跟邮箱走：那一行有邮箱且被标了失效就不给跳转链接（fail-closed）。
+	if (EMAIL_RE.test(text) && hasInvalidStatusTag(text)) return null;
 
 	const isTask = TASK_RE.test(text);
 	const ancestor = isTask ? null : ancestorTaskLine(lines, index);

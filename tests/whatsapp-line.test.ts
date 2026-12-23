@@ -156,15 +156,26 @@ test("文案在另一个任务的块里不会被误用", () => {
 	);
 });
 
-test("标了失效状态的联系人行不生成 WhatsApp 链接", () => {
-	const invalid = lines("- +51991851749 #联系状态/失效 #Contact/WA");
-	assertEqual(whatsAppLinkInLines(invalid, 0), null, "失效电话不给链接");
-	const legacy = lines("- +51991851749 #邮箱状态/不存在 #Contact/WA");
+test("失效邮箱所在行不给 WhatsApp 链接，电话行的状态不影响链接", () => {
+	// 失效类状态只跟邮箱走：同一行有邮箱且被标失效时才拦。
+	const invalid = lines(
+		"- ron@airgas.com +51991851749 #联系状态/失效 #Contact/WA",
+	);
+	assertEqual(whatsAppLinkInLines(invalid, 0), null, "失效邮箱行不给链接");
+	const legacy = lines(
+		"- ron@airgas.com +51991851749 #邮箱状态/不存在 #Contact/WA",
+	);
 	assertEqual(whatsAppLinkInLines(legacy, 0), null, "旧标签同样拦");
 	const ok = lines("- +51991851749 #联系状态/有效沟通 #Contact/WA");
 	assertEqual(
 		whatsAppLinkInLines(ok, 0)?.href,
 		"https://wa.me/51991851749",
 		"有效沟通仍生成链接",
+	);
+	const ignored = lines("- +51991851749 #联系状态/失效 #Contact/WA");
+	assertEqual(
+		whatsAppLinkInLines(ignored, 0)?.href,
+		"https://wa.me/51991851749",
+		"电话行上的失效标签被忽略（不算失效）",
 	);
 });

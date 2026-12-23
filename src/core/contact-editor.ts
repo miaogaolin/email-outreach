@@ -2,6 +2,8 @@ import { channelDisplayLabel } from "./channel-labels";
 import {
 	EFFECTIVE_CONTACT_STATUS,
 	isContactStatusTag,
+	isEffectiveContactStatusTag,
+	isInvalidStatus,
 	normalizeStatusValue,
 	tagOfStatus,
 	type ContactStatusKind,
@@ -159,7 +161,11 @@ export function statusMarkOf(
 	const key = normalizeStatusValue(kind, value);
 	if (!key) return "";
 	const mark = (contact.statuses ?? []).find(
-		(item) => item.kind === kind && item.value === key,
+		(item) =>
+			item.kind === kind &&
+			item.value === key &&
+			// 失效类状态只跟邮箱走：其它行上的失效标签不认。
+			(kind === "email" || !isInvalidStatus(item.status)),
 	);
 	return mark ? mark.tag : "";
 }
@@ -246,9 +252,9 @@ export function validateContactDraft(draft: ContactDraft): string[] {
 		if (tag && !CHANNEL_TAG_RE.test(tag)) {
 			errors.push(`渠道标签要以 #Contact 开头：${tag}`);
 		}
-		if (!isContactStatusTag(row.mark)) {
+		if (!isEffectiveContactStatusTag(row.mark)) {
 			errors.push(
-				`状态只能是 #联系状态/有效沟通、失效、不存在、已满、拒收：${row.mark}`,
+				`电话/链接只能标 #联系状态/有效沟通（失效类状态只跟邮箱走）：${row.mark}`,
 			);
 		}
 	}
@@ -258,9 +264,9 @@ export function validateContactDraft(draft: ContactDraft): string[] {
 		if (!CHANNEL_TAG_RE.test(tag)) {
 			errors.push(`渠道标签要以 #Contact 开头：${tag}`);
 		}
-		if (!isContactStatusTag(row.mark)) {
+		if (!isEffectiveContactStatusTag(row.mark)) {
 			errors.push(
-				`状态只能是 #联系状态/有效沟通、失效、不存在、已满、拒收：${row.mark}`,
+				`其它渠道只能标 #联系状态/有效沟通（失效类状态只跟邮箱走）：${row.mark}`,
 			);
 		}
 	}

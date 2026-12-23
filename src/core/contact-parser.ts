@@ -174,8 +174,12 @@ function cleanText(text: string): string {
 function extractContactChannels(text: string): ContactChannel[] {
 	const channels: ContactChannel[] = [];
 	const seen = new Set<string>();
-	const statusTag = findContactStatusTag(text);
-	const status = statusTag ? statusOfTag(statusTag) : null;
+	const foundTag = findContactStatusTag(text);
+	const foundStatus = foundTag ? statusOfTag(foundTag) : null;
+	// 失效类状态只跟邮箱走：渠道行只认「有效沟通」，其余一律当没标记。
+	const status =
+		foundStatus === EFFECTIVE_CONTACT_STATUS ? foundStatus : null;
+	const statusTag = status ? foundTag : null;
 	for (const match of text.matchAll(TAG_RE)) {
 		const tag = match[0] ?? "";
 		if (!/^#Contact\b/i.test(tag)) continue;
@@ -384,6 +388,8 @@ export function parseContacts(markdown: string): ContactParseResult {
 		const seen = new Set<string>();
 		const seenValues = new Set<string>();
 		const push = (kind: ContactStatusKind, value: string): void => {
+			// 失效类状态只跟邮箱走：电话/链接/其它渠道行上的失效标签当没写。
+			if (kind !== "email" && isInvalidStatus(status)) return;
 			const normalized = normalizeStatusValue(kind, value);
 			if (!normalized) return;
 			const key = `${kind}\u0000${normalized}`;
