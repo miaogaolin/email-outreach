@@ -137,7 +137,11 @@ export class ContactModal extends Modal {
 		const card = container.createDiv({ cls: "eo-contact-card" });
 		const head = card.createDiv({ cls: "eo-contact-head" });
 		head.createSpan({ cls: "eo-contact-id", text: contact.id });
-		head.createSpan({ cls: "eo-contact-name", text: contact.raw });
+		const nameEl = head.createSpan({
+			cls: "eo-contact-name",
+			text: contact.name || contact.raw,
+		});
+		nameEl.title = contact.raw;
 		if (contact.emails.length === 0) {
 			head.createSpan({ cls: "eo-badge eo-badge-warn", text: "无邮箱" });
 		}

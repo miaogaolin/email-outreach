@@ -173,6 +173,23 @@ test("parenthesized role with a trailing remark", () => {
 	assertEqual(result.contacts[6]!.notes.length, 0, "只有句号不算备注");
 });
 
+test("姓名行后面的备注里带链接时，链接留在备注原文里", () => {
+	const result = parseContacts(`## Contact
+- Amit Agarwal(Vice President) https://www.example.com/a.html 这个页面说他还兼 country head
+	- amit@example.com
+	- https://www.linkedin.com/in/amit
+`);
+	const contact = result.contacts[0]!;
+	assertEqual(contact.name, "Amit Agarwal", "姓名");
+	assertEqual(contact.role, "Vice President", "岗位");
+	assertEqual(
+		contact.notes,
+		["https://www.example.com/a.html 这个页面说他还兼 country head"],
+		"备注完整保留链接",
+	);
+	assertEqual(contact.links, ["https://www.linkedin.com/in/amit"], "链接行只有子项");
+});
+
 test("parenthesized role tolerates spaces before the parenthesis", () => {
 	const result = parseContacts(`## 联系人
 - Daniel Mueller (采购) 备注

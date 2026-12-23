@@ -169,6 +169,42 @@ test("带括号/号码的备注与数字岗位都能原样往返", () => {
 	}
 });
 
+test("备注里的链接原样保留，编辑回填不丢内容且顺序不变", () => {
+	const source = `## Contact
+- Amit Agarwal(Vice President) https://www.example.com/interview.html 这个页面说他还兼 country head
+	- amit@example.com
+	- https://www.linkedin.com/in/amit
+`;
+	const contact = parseContacts(source).contacts[0]!;
+	assertEqual(
+		contact.notes,
+		["https://www.example.com/interview.html 这个页面说他还兼 country head"],
+		"备注含链接原文",
+	);
+	assertEqual(
+		contact.links,
+		["https://www.linkedin.com/in/amit"],
+		"备注里的链接不重复算成链接行",
+	);
+	const draft = contactDraftFromContact(contact);
+	assertEqual(
+		draft.note,
+		"https://www.example.com/interview.html 这个页面说他还兼 country head",
+		"编辑回填的备注完整",
+	);
+	const result = replaceContactInContent(
+		source,
+		{ line: contact.line, raw: contact.raw },
+		draft,
+	);
+	assert(result.ok, `应成功：${result.error}`);
+	assertEqual(
+		result.content.split("\n").slice(1, 4).join("\n"),
+		source.split("\n").slice(1, 4).join("\n"),
+		"保存后联系人块保持原样",
+	);
+});
+
 test("replaceContactInContent 只改目标联系人块", () => {
 	const parsed = parseContacts(NOTE);
 	const first = parsed.contacts[0]!;

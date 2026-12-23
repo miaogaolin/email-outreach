@@ -83,7 +83,11 @@ function normalizePhone(raw: string): string | null {
  * Emails are only ever returned for the line they literally appear on, which is
  * what keeps contact blocks from leaking addresses into each other.
  */
-function extractTokens(text: string, keepPhones = false): TokenBag {
+function extractTokens(
+	text: string,
+	keepPhones = false,
+	keepLinks = false,
+): TokenBag {
 	const emails: string[] = [];
 	const phones: string[] = [];
 	const links: string[] = [];
@@ -109,23 +113,25 @@ function extractTokens(text: string, keepPhones = false): TokenBag {
 		},
 	);
 
-	// [label](https://...)
-	rest = rest.replace(
-		/\[([^\]]*)\]\(\s*(https?:\/\/[^)\s]+)\s*\)/gi,
-		(_match, _label: string, url: string) => {
-			links.push(url);
-			return " ";
-		},
-	);
+	if (!keepLinks) {
+		// [label](https://...)
+		rest = rest.replace(
+			/\[([^\]]*)\]\(\s*(https?:\/\/[^)\s]+)\s*\)/gi,
+			(_match, _label: string, url: string) => {
+				links.push(url);
+				return " ";
+			},
+		);
 
-	rest = rest.replace(URL_RE, (match) => {
-		links.push(match);
-		return " ";
-	});
-	rest = rest.replace(LINKEDIN_RE, (match) => {
-		links.push(/^https?:\/\//i.test(match) ? match : `https://${match}`);
-		return " ";
-	});
+		rest = rest.replace(URL_RE, (match) => {
+			links.push(match);
+			return " ";
+		});
+		rest = rest.replace(LINKEDIN_RE, (match) => {
+			links.push(/^https?:\/\//i.test(match) ? match : `https://${match}`);
+			return " ";
+		});
+	}
 	rest = takeEmails(rest);
 
 	rest = rest.replace(TAG_RE, (match) => {
@@ -276,8 +282,9 @@ function parseHeaderLine(text: string): {
 } {
 	const split = splitNameAndRole(text);
 	const nameTokens = extractTokens(split.name);
-	// 备注里只摘邮箱/链接/#标签，号码和括号原样保留（`(222) 3333` 不会被拆成电话）。
-	const restTokens = extractTokens(split.rest, true);
+	// 备注里的号码、括号和链接原样保留：`(222) 3333` 不会被拆成电话，
+	// 网址也不会从备注里被挪走（否则编辑弹窗里备注会少一截，保存后顺序也变了）。
+	const restTokens = extractTokens(split.rest, true, true);
 	return {
 		name: cleanText(nameTokens.rest),
 		role: split.role,

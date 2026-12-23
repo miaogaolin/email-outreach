@@ -942,8 +942,15 @@ a.eo-dev-cell:focus-visible {
 .eo-contact-head {
 	display: flex;
 	align-items: center;
+	flex-wrap: wrap;
 	gap: 8px;
 	font-weight: 600;
+}
+
+.eo-contact-name {
+	flex: 1 1 auto;
+	min-width: 0;
+	overflow-wrap: anywhere;
 }
 
 .eo-contact-id {
@@ -961,6 +968,7 @@ a.eo-dev-cell:focus-visible {
 .eo-contact-actions {
 	margin-left: auto;
 	display: flex;
+	flex: 0 0 auto;
 	gap: 6px;
 }
 

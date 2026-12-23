@@ -6568,7 +6568,7 @@ function normalizePhone(raw) {
  * Emails are only ever returned for the line they literally appear on, which is
  * what keeps contact blocks from leaking addresses into each other.
  */
-function extractTokens(text, keepPhones = false) {
+function extractTokens(text, keepPhones = false, keepLinks = false) {
     const emails = [];
     const phones = [];
     const links = [];
@@ -6591,19 +6591,21 @@ function extractTokens(text, keepPhones = false) {
             emails.push(normalized);
         return " ";
     });
-    // [label](https://...)
-    rest = rest.replace(/\[([^\]]*)\]\(\s*(https?:\/\/[^)\s]+)\s*\)/gi, (_match, _label, url) => {
-        links.push(url);
-        return " ";
-    });
-    rest = rest.replace(URL_RE, (match) => {
-        links.push(match);
-        return " ";
-    });
-    rest = rest.replace(LINKEDIN_RE, (match) => {
-        links.push(/^https?:\/\//i.test(match) ? match : `https://${match}`);
-        return " ";
-    });
+    if (!keepLinks) {
+        // [label](https://...)
+        rest = rest.replace(/\[([^\]]*)\]\(\s*(https?:\/\/[^)\s]+)\s*\)/gi, (_match, _label, url) => {
+            links.push(url);
+            return " ";
+        });
+        rest = rest.replace(URL_RE, (match) => {
+            links.push(match);
+            return " ";
+        });
+        rest = rest.replace(LINKEDIN_RE, (match) => {
+            links.push(/^https?:\/\//i.test(match) ? match : `https://${match}`);
+            return " ";
+        });
+    }
     rest = takeEmails(rest);
     rest = rest.replace(TAG_RE, (match) => {
         tags.push(match);
@@ -6744,8 +6746,9 @@ function stripTrailingOpenParen(text) {
 function parseHeaderLine(text) {
     const split = splitNameAndRole(text);
     const nameTokens = extractTokens(split.name);
-    // 备注里只摘邮箱/链接/#标签，号码和括号原样保留（`(222) 3333` 不会被拆成电话）。
-    const restTokens = extractTokens(split.rest, true);
+    // 备注里的号码、括号和链接原样保留：`(222) 3333` 不会被拆成电话，
+    // 网址也不会从备注里被挪走（否则编辑弹窗里备注会少一截，保存后顺序也变了）。
+    const restTokens = extractTokens(split.rest, true, true);
     return {
         name: cleanText(nameTokens.rest),
         role: split.role,
@@ -18555,7 +18558,11 @@ class ContactModal extends obsidian_1.Modal {
         const card = container.createDiv({ cls: "eo-contact-card" });
         const head = card.createDiv({ cls: "eo-contact-head" });
         head.createSpan({ cls: "eo-contact-id", text: contact.id });
-        head.createSpan({ cls: "eo-contact-name", text: contact.raw });
+        const nameEl = head.createSpan({
+            cls: "eo-contact-name",
+            text: contact.name || contact.raw,
+        });
+        nameEl.title = contact.raw;
         if (contact.emails.length === 0) {
             head.createSpan({ cls: "eo-badge eo-badge-warn", text: "无邮箱" });
         }
