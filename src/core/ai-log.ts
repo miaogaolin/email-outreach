@@ -28,6 +28,9 @@ export interface AILogUsage {
 	promptTokens: number | null;
 	completionTokens: number | null;
 	totalTokens: number | null;
+	/** DeepSeek 自动前缀缓存命中的输入 token；网关不返回时为 null。 */
+	promptCacheHitTokens: number | null;
+	promptCacheMissTokens: number | null;
 }
 
 export interface AILogRequest {
@@ -106,6 +109,48 @@ function emptyUsage(): AILogUsage {
 		promptTokens: null,
 		completionTokens: null,
 		totalTokens: null,
+		promptCacheHitTokens: null,
+		promptCacheMissTokens: null,
+	};
+}
+
+/** 从 OpenAI 兼容接口的原始 usage（snake_case）读出 token 与缓存命中统计。 */
+export function parseAIUsage(value: unknown): AILogUsage | null {
+	if (!value || typeof value !== "object") return null;
+	const record = value as Record<string, unknown>;
+	const number = (input: unknown): number | null =>
+		typeof input === "number" && Number.isFinite(input) ? input : null;
+	const promptTokens = number(record.prompt_tokens);
+	const completionTokens = number(record.completion_tokens);
+	const totalTokens = number(record.total_tokens);
+	const details = record.prompt_tokens_details;
+	const cachedFromDetails =
+		details && typeof details === "object"
+			? number((details as Record<string, unknown>).cached_tokens)
+			: null;
+	const cacheHit =
+		number(record.prompt_cache_hit_tokens) ?? cachedFromDetails;
+	const cacheMissRaw = number(record.prompt_cache_miss_tokens);
+	const cacheMiss =
+		cacheMissRaw ??
+		(cacheHit !== null && promptTokens !== null
+			? Math.max(0, promptTokens - cacheHit)
+			: null);
+	if (
+		promptTokens === null &&
+		completionTokens === null &&
+		totalTokens === null &&
+		cacheHit === null &&
+		cacheMiss === null
+	) {
+		return null;
+	}
+	return {
+		promptTokens,
+		completionTokens,
+		totalTokens,
+		promptCacheHitTokens: cacheHit,
+		promptCacheMissTokens: cacheMiss,
 	};
 }
 
@@ -118,6 +163,8 @@ function normalizeUsage(value: unknown): AILogUsage | null {
 		["promptTokens", "promptTokens"],
 		["completionTokens", "completionTokens"],
 		["totalTokens", "totalTokens"],
+		["promptCacheHitTokens", "promptCacheHitTokens"],
+		["promptCacheMissTokens", "promptCacheMissTokens"],
 	] as const) {
 		const number = record[key];
 		if (typeof number === "number" && Number.isFinite(number)) {
@@ -126,6 +173,19 @@ function normalizeUsage(value: unknown): AILogUsage | null {
 		}
 	}
 	return found ? usage : null;
+}
+
+/** 日志文本与设置页共用的 usage 描述；无缓存字段时与旧格式一致。 */
+export function formatAILogUsage(usage: AILogUsage): string {
+	const base = `prompt ${usage.promptTokens ?? "—"} / completion ${usage.completionTokens ?? "—"} / total ${usage.totalTokens ?? "—"}`;
+	const hit = usage.promptCacheHitTokens;
+	const miss = usage.promptCacheMissTokens;
+	if (hit === null && miss === null) return base;
+	let cache = `缓存命中 ${hit ?? "—"} / 未命中 ${miss ?? "—"}`;
+	if (hit !== null && usage.promptTokens !== null && usage.promptTokens > 0) {
+		cache += `（命中率 ${Math.round((hit / usage.promptTokens) * 100)}%）`;
+	}
+	return `${base} · ${cache}`;
 }
 
 function normalizeResponse(value: Partial<AILogResponse> | null | undefined): AILogResponse {
@@ -374,10 +434,7 @@ export function formatAILogEntry(entry: AILogEntry): string {
 	if (response.status !== null) lines.push(`HTTP 状态：${response.status}`);
 	if (response.finishReason) lines.push(`finish_reason：${response.finishReason}`);
 	if (response.usage) {
-		const usage = response.usage;
-		lines.push(
-			`tokens：prompt ${usage.promptTokens ?? "—"} / completion ${usage.completionTokens ?? "—"} / total ${usage.totalTokens ?? "—"}`,
-		);
+		lines.push(`tokens：${formatAILogUsage(response.usage)}`);
 	}
 	if (response.error) lines.push(`错误：${response.error}`);
 

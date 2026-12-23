@@ -7,7 +7,9 @@ import {
 	formatAILogEntries,
 	formatAILogEntry,
 	formatAILogTime,
+	formatAILogUsage,
 	parseAILogEntry,
+	parseAIUsage,
 	parseAILogLines,
 	serializeAILogEntry,
 	trimAILog,
@@ -46,6 +48,8 @@ function sampleEntry(overrides: Partial<Parameters<typeof createAILogEntry>[0]> 
 				promptTokens: 8000,
 				completionTokens: 600,
 				totalTokens: 8600,
+				promptCacheHitTokens: null,
+				promptCacheMissTokens: null,
 			},
 			rawBody: '{"choices":[{"message":{"content":"{\\"emails\\":[]}"}}]}',
 		},
@@ -154,6 +158,71 @@ test("formatAILogEntry：包含完整提示词、参数、返回和错误", () =
 	const failedText = formatAILogEntry(failed);
 	assert(failedText.includes("失败"), "错误状态");
 	assert(failedText.includes("AI 接口返回 401：无效 Key"), "错误详情");
+});
+
+test("parseAIUsage：读 DeepSeek 缓存命中字段并容忍网关缺字段", () => {
+	const deepseek = parseAIUsage({
+		prompt_tokens: 4892,
+		completion_tokens: 2434,
+		total_tokens: 7326,
+		prompt_cache_hit_tokens: 4352,
+		prompt_cache_miss_tokens: 540,
+	});
+	assertEqual(deepseek?.promptCacheHitTokens, 4352, "命中 token");
+	assertEqual(deepseek?.promptCacheMissTokens, 540, "未命中 token");
+
+	const openaiShape = parseAIUsage({
+		prompt_tokens: 1000,
+		completion_tokens: 10,
+		total_tokens: 1010,
+		prompt_tokens_details: { cached_tokens: 640 },
+	});
+	assertEqual(openaiShape?.promptCacheHitTokens, 640, "从 cached_tokens 取命中");
+	assertEqual(openaiShape?.promptCacheMissTokens, 360, "未命中按 prompt - cached 推导");
+
+	const noCache = parseAIUsage({
+		prompt_tokens: 10,
+		completion_tokens: 2,
+		total_tokens: 12,
+	});
+	assertEqual(noCache?.promptCacheHitTokens, null, "无缓存字段保持 null");
+	assertEqual(noCache?.promptCacheMissTokens, null, "无缓存字段保持 null");
+	assertEqual(parseAIUsage(null), null, "非对象返回 null");
+});
+
+test("缓存命中字段往返与格式化", () => {
+	const entry = sampleEntry({
+		response: {
+			status: 200,
+			content: "{}",
+			finishReason: "stop",
+			usage: {
+				promptTokens: 8000,
+				completionTokens: 600,
+				totalTokens: 8600,
+				promptCacheHitTokens: 6000,
+				promptCacheMissTokens: 2000,
+			},
+		},
+	});
+	const parsed = parseAILogEntry(JSON.parse(serializeAILogEntry(entry)));
+	assertEqual(parsed?.response.usage?.promptCacheHitTokens, 6000, "命中字段往返");
+	assertEqual(parsed?.response.usage?.promptCacheMissTokens, 2000, "未命中字段往返");
+	assertEqual(
+		formatAILogUsage(entry.response.usage!),
+		"prompt 8000 / completion 600 / total 8600 · 缓存命中 6000 / 未命中 2000（命中率 75%）",
+		"格式化带命中率",
+	);
+	assert(
+		formatAILogEntry(entry).includes("缓存命中 6000 / 未命中 2000（命中率 75%）"),
+		"日志文本包含缓存信息",
+	);
+	const legacy = sampleEntry();
+	assertEqual(
+		formatAILogUsage(legacy.response.usage!),
+		"prompt 8000 / completion 600 / total 8600",
+		"无缓存字段时与旧格式一致",
+	);
 });
 
 test("formatAILogEntry：提示词很长时也不截断", () => {

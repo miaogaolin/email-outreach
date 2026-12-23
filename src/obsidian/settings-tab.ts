@@ -8,6 +8,7 @@ import {
 	formatAILogEntries,
 	formatAILogEntry,
 	formatAILogTime,
+	formatAILogUsage,
 	type AILogEntry,
 } from "../core/ai-log";
 import {
@@ -1398,11 +1399,7 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 			fact("finish_reason", entry.response.finishReason);
 		}
 		if (entry.response.usage) {
-			const usage = entry.response.usage;
-			fact(
-				"tokens",
-				`prompt ${usage.promptTokens ?? "—"} / completion ${usage.completionTokens ?? "—"} / total ${usage.totalTokens ?? "—"}`,
-			);
+			fact("tokens", formatAILogUsage(entry.response.usage));
 		}
 
 		if (entry.response.error) {

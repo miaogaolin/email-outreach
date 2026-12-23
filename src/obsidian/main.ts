@@ -19,6 +19,7 @@ import {
 	type EmailMetaPatch,
 } from "../core/ai-file";
 import type { AILogEntry } from "../core/ai-log";
+import { buildAttachmentCatalog } from "../core/attachments";
 import { normalizeTableColumnWidths } from "../core/column-widths";
 import {
 	findContactByEmail,
@@ -167,7 +168,7 @@ import { EmailListView } from "./email-list-view";
 import { InvalidEmailIndex } from "./invalid-email-index";
 import { KnowledgeLoader } from "./knowledge-loader";
 import type { OutreachPluginApi } from "./plugin-api";
-import { Pipeline } from "./pipeline";
+import { Pipeline, attachmentCatalogSources } from "./pipeline";
 import {
 	DEFAULT_SETTINGS,
 	getConfigProblems,
@@ -1788,6 +1789,13 @@ export default class EmailOutreachPlugin
 			analysis: analysisRecordToResult(parsed.file.analysis),
 			language,
 			maxEmails: MAX_EMAILS_PER_CUSTOMER,
+			attachmentCatalog: buildAttachmentCatalog(
+				attachmentCatalogSources(
+					this.adapter,
+					loaded.bundle,
+					this.settings.outputDir,
+				),
+			),
 			focusContactId: focusContact.id,
 			emailHistory: parsed.file.emails.filter(
 				(item) => item.id !== record.id,

@@ -331,15 +331,62 @@ test("官网公共 / 无姓名联系人不把保留字当人名交给 AI", () =>
 	const payload = JSON.parse(
 		prompt.slice(
 			prompt.indexOf("## CONTACTS"),
-			prompt.indexOf("## 可选附件清单"),
+			prompt.indexOf("## 本次生成范围"),
 		).replace(/^[^\[]*/, ""),
-	) as { id: string; name: string; name_kind: string }[];
+	) as { id: string; name: string; name_kind: string; raw?: string }[];
 	assertEqual(payload[0]!.name, "", "官网公共的 name 为空");
 	assertEqual(payload[0]!.name_kind, "generic", "官网公共的 name_kind");
 	assertEqual(payload[1]!.name, "", "无姓名的 name 为空");
 	assertEqual(payload[1]!.name_kind, "missing", "无姓名的 name_kind");
 	assertEqual(payload[2]!.name, "Daniel Mueller", "真人姓名原样给 AI");
 	assertEqual(payload[2]!.name_kind, "person", "真人 name_kind");
+	assertEqual(payload[0]!.raw, undefined, "CONTACTS 不再重复携带 raw");
+	assertEqual(payload[1]!.raw, undefined, "CONTACTS 不再重复携带 raw");
+});
+
+test("固定前缀稳定：批量与重新生成在客户资料之前逐字节一致", () => {
+	const common = {
+		knowledge: EMPTY_KNOWLEDGE,
+		customer: EMPTY_CUSTOMER,
+		contacts: [contactFixture("Daniel Mueller", "C1")],
+		analysis: null,
+		language: null,
+		maxEmails: 5,
+		attachmentCatalog: ["附件/目录.pdf"],
+	};
+	const batch = buildEmailUserPrompt({ ...common, focusContactId: null });
+	const focus = buildEmailUserPrompt({ ...common, focusContactId: "C1" });
+	const cut = batch.indexOf("## 客户资料");
+	assert(cut > 0, "有客户资料区段");
+	assertEqual(
+		focus.slice(0, cut),
+		batch.slice(0, cut),
+		"固定前缀逐字节一致（含知识库、附件清单与静态规则）",
+	);
+	assert(
+		focus.indexOf("只针对联系人 C1") > cut,
+		"聚焦联系人文案在变量后缀里"
+	);
+});
+
+test("变量段 JSON 为紧凑单行", () => {
+	const prompt = buildEmailUserPrompt({
+		knowledge: EMPTY_KNOWLEDGE,
+		customer: EMPTY_CUSTOMER,
+		contacts: [contactFixture("Daniel Mueller", "C1")],
+		analysis: null,
+		language: null,
+		maxEmails: 5,
+		focusContactId: null,
+	});
+	const contactsLine = prompt
+		.slice(prompt.indexOf("## CONTACTS"), prompt.indexOf("## 本次生成范围"))
+		.split("\n")
+		.map((line) => line.trim())
+		.find((line) => line.startsWith("["));
+	assert(Boolean(contactsLine), "CONTACTS 是单行 JSON");
+	const payload = JSON.parse(contactsLine!) as { id: string }[];
+	assertEqual(payload[0]!.id, "C1", "紧凑 JSON 仍可解析");
 });
 
 test("传 sendTime 时提示词给出当地日期与节假日要求", () => {
@@ -380,6 +427,14 @@ test("渠道破冰提示词也带称呼规则与 name_kind", () => {
 	});
 	assert(prompt.includes("称呼规则"), "破冰也有称呼规则");
 	assert(prompt.includes("name_kind"), "破冰 CONTACTS 带 name_kind");
+	const greetingContacts = prompt
+		.slice(prompt.indexOf("## CONTACTS"), prompt.indexOf("## 语言要求"))
+		.split("\n")
+		.map((line) => line.trim())
+		.find((line) => line.startsWith("["));
+	assert(Boolean(greetingContacts), "破冰 CONTACTS 是单行紧凑 JSON");
+	const parsed = JSON.parse(greetingContacts!) as { raw?: string }[];
+	assertEqual(parsed[0]!.raw, undefined, "破冰 CONTACTS 不再携带 raw");
 	assert(
 		prompt.includes("对方公司/团队名称称呼"),
 		"非真人用公司/团队称呼",

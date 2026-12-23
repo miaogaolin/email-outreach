@@ -109,6 +109,38 @@ interface GreetingRequestOutcome {
 	warnings: string[];
 }
 
+/**
+ * 附件候选来源（无需任何设置）：
+ * ① 输出目录下 `附件/` 的文件；② 知识库正文里点名的文件。
+ * 两者合并去重后交给 AI。批量生成与重新生成共用，保证提示词前缀一致。
+ */
+export function attachmentCatalogSources(
+	adapter: VaultAdapter,
+	knowledge: KnowledgeBundle,
+	outputDir: string,
+): { dirFiles: string[]; knowledgeFiles: string[] } {
+	const dir = normalizeDir(outputDir);
+	const attachmentDir = dir ? joinPath(dir, "附件") : "";
+	const dirFiles = attachmentDir
+		? adapter
+				.listFiles(attachmentDir)
+				.map((file) => file.path)
+				.filter((path) => !/\.md$/i.test(path))
+		: [];
+	const knowledgeFiles: string[] = [];
+	for (const content of [
+		knowledge.mainContent,
+		...knowledge.articles.map((article) => article.content),
+	]) {
+		for (const ref of extractKnowledgeFileRefs(content)) {
+			// 只把能解析成真实文件的引用列给 AI，避免候选里混进已改名的路径。
+			const resolved = adapter.resolveLinkPath(ref, knowledge.mainPath);
+			if (resolved) knowledgeFiles.push(resolved);
+		}
+	}
+	return { dirFiles, knowledgeFiles };
+}
+
 export class Pipeline {
 	constructor(private deps: PipelineDeps) {}
 
@@ -124,45 +156,59 @@ export class Pipeline {
 		);
 		let nextIndex = 0;
 
+		const processAt = async (index: number): Promise<boolean> => {
+			if (options.token.canceled) return false;
+			const customer = customers[index]!;
+			options.onProgress?.({
+				index,
+				total: customers.length,
+				phase: "准备客户资料",
+				customerName: customer.name,
+			});
+			let result: EmailRunResult;
+			try {
+				result = await this.processCustomer(customer, options, batchId);
+			} catch (error) {
+				if (error instanceof CanceledError) return false;
+				result = this.failedResult(customer, error);
+			}
+			results[index] = result;
+			if (result.emailPath) writtenFiles.push(result.emailPath);
+			completed++;
+			options.onProgress?.({
+				index,
+				total: customers.length,
+				phase: `完成 ${completed}/${customers.length}`,
+				customerName: customer.name,
+			});
+			options.onResult?.(result);
+			return true;
+		};
+
 		const worker = async (): Promise<void> => {
 			while (true) {
 				if (options.token.canceled) return;
 				const index = nextIndex++;
 				if (index >= customers.length) return;
-				const customer = customers[index]!;
-				options.onProgress?.({
-					index,
-					total: customers.length,
-					phase: "准备客户资料",
-					customerName: customer.name,
-				});
-				let result: EmailRunResult;
-				try {
-					result = await this.processCustomer(
-						customer,
-						options,
-						batchId,
-					);
-				} catch (error) {
-					if (error instanceof CanceledError) return;
-					result = this.failedResult(customer, error);
-				}
-				results[index] = result;
-				if (result.emailPath) writtenFiles.push(result.emailPath);
-				completed++;
-				options.onProgress?.({
-					index,
-					total: customers.length,
-					phase: `完成 ${completed}/${customers.length}`,
-					customerName: customer.name,
-				});
-				options.onResult?.(result);
+				if (!(await processAt(index))) return;
 			}
 		};
 
+		// 先单独跑第一个客户把 DeepSeek 前缀缓存热起来，再按并发处理其余客户，
+		// 避免首批并发请求在缓存建立前全部按全价 miss。
+		if (customers.length >= 2 && concurrency > 1) {
+			await processAt(0);
+			nextIndex = 1;
+		}
+
 		await Promise.all(
 			Array.from(
-				{ length: Math.min(concurrency, Math.max(1, customers.length)) },
+				{
+					length: Math.min(
+						concurrency,
+						Math.max(0, customers.length - nextIndex),
+					),
+				},
 				() => worker(),
 			),
 		);
@@ -258,30 +304,11 @@ export class Pipeline {
 	 */
 	private catalogSources(): { dirFiles: string[]; knowledgeFiles: string[] } {
 		if (this.catalogCache) return this.catalogCache;
-		const dir = normalizeDir(this.deps.settings.outputDir);
-		const attachmentDir = dir ? joinPath(dir, "附件") : "";
-		const dirFiles = attachmentDir
-			? this.deps.adapter
-					.listFiles(attachmentDir)
-					.map((file) => file.path)
-					.filter((path) => !/\.md$/i.test(path))
-			: [];
-		const knowledgeFiles: string[] = [];
-		const bundle = this.deps.knowledge;
-		for (const content of [
-			bundle.mainContent,
-			...bundle.articles.map((article) => article.content),
-		]) {
-			for (const ref of extractKnowledgeFileRefs(content)) {
-				// 只把能解析成真实文件的引用列给 AI，避免候选里混进已改名的路径。
-				const resolved = this.deps.adapter.resolveLinkPath(
-					ref,
-					bundle.mainPath,
-				);
-				if (resolved) knowledgeFiles.push(resolved);
-			}
-		}
-		this.catalogCache = { dirFiles, knowledgeFiles };
+		this.catalogCache = attachmentCatalogSources(
+			this.deps.adapter,
+			this.deps.knowledge,
+			this.deps.settings.outputDir,
+		);
 		return this.catalogCache;
 	}
 

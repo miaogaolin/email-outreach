@@ -112,7 +112,6 @@ function renderContacts(contacts: Contact[]): string {
 		const emails = usableEmails(contact);
 		return {
 			id: contact.id,
-			raw: contact.raw,
 			// 官网公共 / 无姓名这类保留字对 AI 来说等于没有姓名，见 contact-name.ts。
 			name: contactNameForPrompt(contact.name),
 			name_kind: contactNameKind(contact.name),
@@ -124,7 +123,7 @@ function renderContacts(contacts: Contact[]): string {
 			has_email: emails.length > 0,
 		};
 	});
-	return JSON.stringify(payload, null, 2);
+	return JSON.stringify(payload);
 }
 
 function renderCustomer(customer: PromptCustomer): string {
@@ -164,9 +163,15 @@ export interface EmailPromptArgs {
 	sendTime?: SendTimeBrief;
 }
 
+const SEND_TIME_RULE =
+	"选择日期时要避开客户所在国家/地区的公共节假日与当地长假（例如新年、圣诞节、感恩节、复活节、开斋节/宰牲节、农历新年、国庆节、泼水节等，按该国/地区实际情况判断），也要避开节前节后的连休；遇到节假日就向后顺延到下一个合适的当地工作日。同一客户的多封邮件尽量错开日期，不要都挤在同一天。";
+
+const LANGUAGE_CONSISTENCY_RULE =
+	"language 必须与 subject/body 的实际语言一致，使用该市场商务场合自然的表达；品牌名、产品名、标准号保持原文。";
+
+/** 发送日期里只随客户变化的字段；固定规则段落放在前缀里，避免破坏缓存。 */
 function renderSendTime(brief: SendTimeBrief): string[] {
 	const parts: string[] = [];
-	parts.push("## 发送日期要求（send_time）");
 	const region = brief.regionText ? `，地区：${brief.regionText}` : "";
 	parts.push(
 		`- 当前：客户当地时间 ${brief.localNow}（${brief.localWeekday}，时区 ${brief.timezone}${region}）；北京时间 ${brief.beijingNow}`,
@@ -180,30 +185,48 @@ function renderSendTime(brief: SendTimeBrief): string[] {
 	if (brief.baselineReason) {
 		parts.push(`- 程序基准说明：${brief.baselineReason}`);
 	}
-	parts.push(
-		"选择日期时要避开客户所在国家/地区的公共节假日与当地长假（例如新年、圣诞节、感恩节、复活节、开斋节/宰牲节、农历新年、国庆节、泼水节等，按该国/地区实际情况判断），也要避开节前节后的连休；遇到节假日就向后顺延到下一个合适的当地工作日。同一客户的多封邮件尽量错开日期，不要都挤在同一天。",
-	);
 	return parts;
 }
 
+/**
+ * 邮件提示词布局：固定前缀（任务/知识库/附件清单/静态规则）在前，
+ * 客户相关变量全部放在 `## 客户资料` 之后，保证同一批客户与重新生成
+ * 都能命中 DeepSeek 的自动前缀缓存。
+ */
 export function buildEmailUserPrompt(args: EmailPromptArgs): string {
 	const focus = args.focusContactId ?? null;
 	const history = (args.emailHistory ?? []).slice(-20);
 	const parts: string[] = [];
 	parts.push("## 本次任务");
-	if (focus) {
-		parts.push(`- 只针对联系人 ${focus} 生成 1 封开发邮件（重新生成）`);
-	} else {
-		parts.push(
-			`- 为这个客户生成开发邮件：每位带邮箱的联系人一封，最多 ${args.maxEmails} 封`,
-		);
-		parts.push("- 不要跳过任何有邮箱的联系人；按适合程度排序");
-	}
+	parts.push("- 根据下面的客户资料与业务知识库，为这个客户生成开发邮件");
 	parts.push("");
 	parts.push("## 业务知识库");
 	parts.push(DELIMITER_OPEN);
 	parts.push(renderKnowledge(args.knowledge));
 	parts.push(DELIMITER_CLOSE);
+	parts.push("");
+	parts.push("## 可选附件清单（attachments 只能从这里选，路径原样输出）");
+	const catalog = args.attachmentCatalog ?? [];
+	if (catalog.length === 0) {
+		parts.push("（无可选附件）→ attachments 必须返回 []");
+	} else {
+		for (const path of catalog) parts.push(`- ${path}`);
+	}
+	parts.push("");
+	parts.push("## 联系人选择");
+	parts.push(
+		"每个 has_email=true 的联系人都要生成一封邮件，不要跳过；按适合程度排序（优先采购、品类经理、老板/总经理等能影响采购的人）。",
+	);
+	parts.push(
+		"同一客户的不同邮件要体现联系人职责差异，不要复制同一封；没有任何带邮箱的联系人时返回 emails: [] 并写 no_suitable_contact_reason。",
+	);
+	parts.push(ADDRESS_RULE);
+	parts.push("");
+	parts.push("## 发送日期规则（通用）");
+	parts.push(SEND_TIME_RULE);
+	parts.push("");
+	parts.push("## 语言通用规则");
+	parts.push(LANGUAGE_CONSISTENCY_RULE);
 	parts.push("");
 	parts.push("## 客户资料");
 	parts.push(DATA_OPEN);
@@ -213,17 +236,19 @@ export function buildEmailUserPrompt(args: EmailPromptArgs): string {
 	parts.push("## CONTACTS（本地程序解析结果，只能使用这些 id）");
 	parts.push(renderContacts(args.contacts));
 	parts.push("");
-	parts.push("## 可选附件清单（attachments 只能从这里选，路径原样输出）");
-	const catalog = args.attachmentCatalog ?? [];
-	if (catalog.length === 0) {
-		parts.push("（无可选附件）→ attachments 必须返回 []");
+	parts.push("## 本次生成范围");
+	if (focus) {
+		parts.push(`- 只针对联系人 ${focus} 生成 1 封开发邮件（重新生成）`);
 	} else {
-		for (const path of catalog) parts.push(`- ${path}`);
+		parts.push(
+			`- 每位带邮箱的联系人一封，最多 ${args.maxEmails} 封`,
+		);
+		parts.push("- 不要跳过任何有邮箱的联系人；按适合程度排序");
 	}
 	if (args.analysis) {
 		parts.push("");
 		parts.push("## 已有客户分析（可作为写作依据，不需要你重新输出分析字段）");
-		parts.push(JSON.stringify(args.analysis, null, 2));
+		parts.push(JSON.stringify(args.analysis));
 	}
 	if (history.length > 0) {
 		parts.push("");
@@ -235,19 +260,11 @@ export function buildEmailUserPrompt(args: EmailPromptArgs): string {
 			subject: email.subject.slice(0, 200),
 			summary_zh: email.summaryZh.slice(0, 200),
 		}));
-		parts.push(JSON.stringify(compact, null, 2));
+		parts.push(JSON.stringify(compact));
 	}
-	parts.push("");
-	parts.push("## 联系人选择");
-	parts.push(
-		"每个 has_email=true 的联系人都要生成一封邮件，不要跳过；按适合程度排序（优先采购、品类经理、老板/总经理等能影响采购的人）。",
-	);
-	parts.push(
-		"同一客户的不同邮件要体现联系人职责差异，不要复制同一封；没有任何带邮箱的联系人时返回 emails: [] 并写 no_suitable_contact_reason。",
-	);
-	parts.push(ADDRESS_RULE);
 	if (args.sendTime) {
 		parts.push("");
+		parts.push("## 发送日期要求（send_time）");
 		parts.push(...renderSendTime(args.sendTime));
 	}
 	parts.push("");
@@ -262,9 +279,6 @@ export function buildEmailUserPrompt(args: EmailPromptArgs): string {
 			"地区无法可靠判断语言：请根据客户资料选择该市场商务场合常用的语言。",
 		);
 	}
-	parts.push(
-		"language 必须与 subject/body 的实际语言一致，使用该市场商务场合自然的表达；品牌名、产品名、标准号保持原文。",
-	);
 	return parts.join("\n");
 }
 
@@ -401,6 +415,12 @@ export function buildGreetingUserPrompt(args: GreetingPromptArgs): string {
 	parts.push(renderKnowledge(args.knowledge));
 	parts.push(DELIMITER_CLOSE);
 	parts.push("");
+	parts.push("## 通用规则");
+	parts.push(ADDRESS_RULE);
+	parts.push(
+		"language 必须与 text 的实际语言一致，使用该市场在对应渠道上自然的表达；品牌名、产品名、标准号保持原文。",
+	);
+	parts.push("");
 	parts.push("## 客户资料");
 	parts.push(DATA_OPEN);
 	parts.push(renderCustomer(args.customer));
@@ -411,7 +431,6 @@ export function buildGreetingUserPrompt(args: GreetingPromptArgs): string {
 	);
 	const payload = args.contacts.map((item) => ({
 		id: item.contact.id,
-		raw: item.contact.raw,
 		name: contactNameForPrompt(item.contact.name),
 		name_kind: contactNameKind(item.contact.name),
 		role: item.contact.role,
@@ -420,7 +439,7 @@ export function buildGreetingUserPrompt(args: GreetingPromptArgs): string {
 		channel_content: item.channel.content,
 		notes: item.contact.notes,
 	}));
-	parts.push(JSON.stringify(payload, null, 2));
+	parts.push(JSON.stringify(payload));
 	const existing = (args.existingTexts ?? [])
 		.map((text) => text.trim())
 		.filter((text) => text !== "")
@@ -428,10 +447,8 @@ export function buildGreetingUserPrompt(args: GreetingPromptArgs): string {
 	if (existing.length > 0) {
 		parts.push("");
 		parts.push("## 已有破冰文案（避免重复同一个开头和措辞）");
-		parts.push(JSON.stringify(existing, null, 2));
+		parts.push(JSON.stringify(existing));
 	}
-	parts.push("");
-	parts.push(ADDRESS_RULE);
 	parts.push("");
 	parts.push("## 语言要求");
 	if (args.language) {
@@ -444,8 +461,5 @@ export function buildGreetingUserPrompt(args: GreetingPromptArgs): string {
 			"地区无法可靠判断语言：根据客户资料选择该市场商务场合常用的语言。",
 		);
 	}
-	parts.push(
-		"language 必须与 text 的实际语言一致，使用该市场在对应渠道上自然的表达；品牌名、产品名、标准号保持原文。",
-	);
 	return parts.join("\n");
 }

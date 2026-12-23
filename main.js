@@ -19,6 +19,7 @@ __modules["src/obsidian/main.ts"] = function(module, exports, require) {
 Object.defineProperty(exports, "__esModule", { value: true });
 const obsidian_1 = require("obsidian");
 const ai_file_1 = require("src/core/ai-file.ts");
+const attachments_1 = require("src/core/attachments.ts");
 const column_widths_1 = require("src/core/column-widths.ts");
 const contact_parser_1 = require("src/core/contact-parser.ts");
 const contact_status_1 = require("src/core/contact-status.ts");
@@ -1462,6 +1463,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             analysis: (0, ai_file_1.analysisRecordToResult)(parsed.file.analysis),
             language,
             maxEmails: types_1.MAX_EMAILS_PER_CUSTOMER,
+            attachmentCatalog: (0, attachments_1.buildAttachmentCatalog)((0, pipeline_1.attachmentCatalogSources)(this.adapter, loaded.bundle, this.settings.outputDir)),
             focusContactId: focusContact.id,
             emailHistory: parsed.file.emails.filter((item) => item.id !== record.id),
             sendTime: (0, send_time_1.sendTimeBrief)({
@@ -3652,6 +3654,8 @@ __modules["src/core/ai-log.ts"] = function(module, exports, require) {
  */
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.AI_LOG_FILE_NAME = exports.AI_LOG_STATE_DIR = exports.AI_LOG_MAX_ENTRIES = void 0;
+exports.parseAIUsage = parseAIUsage;
+exports.formatAILogUsage = formatAILogUsage;
 exports.createAILogEntry = createAILogEntry;
 exports.parseAILogEntry = parseAILogEntry;
 exports.parseAILogLines = parseAILogLines;
@@ -3673,6 +3677,42 @@ function emptyUsage() {
         promptTokens: null,
         completionTokens: null,
         totalTokens: null,
+        promptCacheHitTokens: null,
+        promptCacheMissTokens: null,
+    };
+}
+/** 从 OpenAI 兼容接口的原始 usage（snake_case）读出 token 与缓存命中统计。 */
+function parseAIUsage(value) {
+    var _a;
+    if (!value || typeof value !== "object")
+        return null;
+    const record = value;
+    const number = (input) => typeof input === "number" && Number.isFinite(input) ? input : null;
+    const promptTokens = number(record.prompt_tokens);
+    const completionTokens = number(record.completion_tokens);
+    const totalTokens = number(record.total_tokens);
+    const details = record.prompt_tokens_details;
+    const cachedFromDetails = details && typeof details === "object"
+        ? number(details.cached_tokens)
+        : null;
+    const cacheHit = (_a = number(record.prompt_cache_hit_tokens)) !== null && _a !== void 0 ? _a : cachedFromDetails;
+    const cacheMissRaw = number(record.prompt_cache_miss_tokens);
+    const cacheMiss = cacheMissRaw !== null && cacheMissRaw !== void 0 ? cacheMissRaw : (cacheHit !== null && promptTokens !== null
+        ? Math.max(0, promptTokens - cacheHit)
+        : null);
+    if (promptTokens === null &&
+        completionTokens === null &&
+        totalTokens === null &&
+        cacheHit === null &&
+        cacheMiss === null) {
+        return null;
+    }
+    return {
+        promptTokens,
+        completionTokens,
+        totalTokens,
+        promptCacheHitTokens: cacheHit,
+        promptCacheMissTokens: cacheMiss,
     };
 }
 function normalizeUsage(value) {
@@ -3685,6 +3725,8 @@ function normalizeUsage(value) {
         ["promptTokens", "promptTokens"],
         ["completionTokens", "completionTokens"],
         ["totalTokens", "totalTokens"],
+        ["promptCacheHitTokens", "promptCacheHitTokens"],
+        ["promptCacheMissTokens", "promptCacheMissTokens"],
     ]) {
         const number = record[key];
         if (typeof number === "number" && Number.isFinite(number)) {
@@ -3693,6 +3735,20 @@ function normalizeUsage(value) {
         }
     }
     return found ? usage : null;
+}
+/** 日志文本与设置页共用的 usage 描述；无缓存字段时与旧格式一致。 */
+function formatAILogUsage(usage) {
+    var _a, _b, _c;
+    const base = `prompt ${(_a = usage.promptTokens) !== null && _a !== void 0 ? _a : "—"} / completion ${(_b = usage.completionTokens) !== null && _b !== void 0 ? _b : "—"} / total ${(_c = usage.totalTokens) !== null && _c !== void 0 ? _c : "—"}`;
+    const hit = usage.promptCacheHitTokens;
+    const miss = usage.promptCacheMissTokens;
+    if (hit === null && miss === null)
+        return base;
+    let cache = `缓存命中 ${hit !== null && hit !== void 0 ? hit : "—"} / 未命中 ${miss !== null && miss !== void 0 ? miss : "—"}`;
+    if (hit !== null && usage.promptTokens !== null && usage.promptTokens > 0) {
+        cache += `（命中率 ${Math.round((hit / usage.promptTokens) * 100)}%）`;
+    }
+    return `${base} · ${cache}`;
 }
 function normalizeResponse(value) {
     const record = (value !== null && value !== void 0 ? value : {});
@@ -3900,7 +3956,7 @@ function section(title, content) {
 }
 /** 单条日志的完整纯文本，用于复制给他人或在控制台里查看。 */
 function formatAILogEntry(entry) {
-    var _a, _b, _c, _d, _e;
+    var _a, _b;
     const request = entry.request;
     const response = entry.response;
     const lines = [];
@@ -3915,8 +3971,7 @@ function formatAILogEntry(entry) {
     if (response.finishReason)
         lines.push(`finish_reason：${response.finishReason}`);
     if (response.usage) {
-        const usage = response.usage;
-        lines.push(`tokens：prompt ${(_c = usage.promptTokens) !== null && _c !== void 0 ? _c : "—"} / completion ${(_d = usage.completionTokens) !== null && _d !== void 0 ? _d : "—"} / total ${(_e = usage.totalTokens) !== null && _e !== void 0 ? _e : "—"}`);
+        lines.push(`tokens：${formatAILogUsage(response.usage)}`);
     }
     if (response.error)
         lines.push(`错误：${response.error}`);
@@ -10781,7 +10836,6 @@ function renderContacts(contacts) {
         const emails = (0, contact_parser_1.usableEmails)(contact);
         return {
             id: contact.id,
-            raw: contact.raw,
             // 官网公共 / 无姓名这类保留字对 AI 来说等于没有姓名，见 contact-name.ts。
             name: (0, contact_name_1.contactNameForPrompt)(contact.name),
             name_kind: (0, contact_name_1.contactNameKind)(contact.name),
@@ -10793,7 +10847,7 @@ function renderContacts(contacts) {
             has_email: emails.length > 0,
         };
     });
-    return JSON.stringify(payload, null, 2);
+    return JSON.stringify(payload);
 }
 function renderCustomer(customer) {
     const parts = [];
@@ -10813,9 +10867,11 @@ function renderCustomer(customer) {
     }
     return parts.join("\n");
 }
+const SEND_TIME_RULE = "选择日期时要避开客户所在国家/地区的公共节假日与当地长假（例如新年、圣诞节、感恩节、复活节、开斋节/宰牲节、农历新年、国庆节、泼水节等，按该国/地区实际情况判断），也要避开节前节后的连休；遇到节假日就向后顺延到下一个合适的当地工作日。同一客户的多封邮件尽量错开日期，不要都挤在同一天。";
+const LANGUAGE_CONSISTENCY_RULE = "language 必须与 subject/body 的实际语言一致，使用该市场商务场合自然的表达；品牌名、产品名、标准号保持原文。";
+/** 发送日期里只随客户变化的字段；固定规则段落放在前缀里，避免破坏缓存。 */
 function renderSendTime(brief) {
     const parts = [];
-    parts.push("## 发送日期要求（send_time）");
     const region = brief.regionText ? `，地区：${brief.regionText}` : "";
     parts.push(`- 当前：客户当地时间 ${brief.localNow}（${brief.localWeekday}，时区 ${brief.timezone}${region}）；北京时间 ${brief.beijingNow}`);
     parts.push(`- 各封最早日期：${brief.earliestDates
@@ -10825,35 +10881,25 @@ function renderSendTime(brief) {
     if (brief.baselineReason) {
         parts.push(`- 程序基准说明：${brief.baselineReason}`);
     }
-    parts.push("选择日期时要避开客户所在国家/地区的公共节假日与当地长假（例如新年、圣诞节、感恩节、复活节、开斋节/宰牲节、农历新年、国庆节、泼水节等，按该国/地区实际情况判断），也要避开节前节后的连休；遇到节假日就向后顺延到下一个合适的当地工作日。同一客户的多封邮件尽量错开日期，不要都挤在同一天。");
     return parts;
 }
+/**
+ * 邮件提示词布局：固定前缀（任务/知识库/附件清单/静态规则）在前，
+ * 客户相关变量全部放在 `## 客户资料` 之后，保证同一批客户与重新生成
+ * 都能命中 DeepSeek 的自动前缀缓存。
+ */
 function buildEmailUserPrompt(args) {
     var _a, _b, _c;
     const focus = (_a = args.focusContactId) !== null && _a !== void 0 ? _a : null;
     const history = ((_b = args.emailHistory) !== null && _b !== void 0 ? _b : []).slice(-20);
     const parts = [];
     parts.push("## 本次任务");
-    if (focus) {
-        parts.push(`- 只针对联系人 ${focus} 生成 1 封开发邮件（重新生成）`);
-    }
-    else {
-        parts.push(`- 为这个客户生成开发邮件：每位带邮箱的联系人一封，最多 ${args.maxEmails} 封`);
-        parts.push("- 不要跳过任何有邮箱的联系人；按适合程度排序");
-    }
+    parts.push("- 根据下面的客户资料与业务知识库，为这个客户生成开发邮件");
     parts.push("");
     parts.push("## 业务知识库");
     parts.push(DELIMITER_OPEN);
     parts.push(renderKnowledge(args.knowledge));
     parts.push(DELIMITER_CLOSE);
-    parts.push("");
-    parts.push("## 客户资料");
-    parts.push(DATA_OPEN);
-    parts.push(renderCustomer(args.customer));
-    parts.push(DATA_CLOSE);
-    parts.push("");
-    parts.push("## CONTACTS（本地程序解析结果，只能使用这些 id）");
-    parts.push(renderContacts(args.contacts));
     parts.push("");
     parts.push("## 可选附件清单（attachments 只能从这里选，路径原样输出）");
     const catalog = (_c = args.attachmentCatalog) !== null && _c !== void 0 ? _c : [];
@@ -10864,10 +10910,38 @@ function buildEmailUserPrompt(args) {
         for (const path of catalog)
             parts.push(`- ${path}`);
     }
+    parts.push("");
+    parts.push("## 联系人选择");
+    parts.push("每个 has_email=true 的联系人都要生成一封邮件，不要跳过；按适合程度排序（优先采购、品类经理、老板/总经理等能影响采购的人）。");
+    parts.push("同一客户的不同邮件要体现联系人职责差异，不要复制同一封；没有任何带邮箱的联系人时返回 emails: [] 并写 no_suitable_contact_reason。");
+    parts.push(ADDRESS_RULE);
+    parts.push("");
+    parts.push("## 发送日期规则（通用）");
+    parts.push(SEND_TIME_RULE);
+    parts.push("");
+    parts.push("## 语言通用规则");
+    parts.push(LANGUAGE_CONSISTENCY_RULE);
+    parts.push("");
+    parts.push("## 客户资料");
+    parts.push(DATA_OPEN);
+    parts.push(renderCustomer(args.customer));
+    parts.push(DATA_CLOSE);
+    parts.push("");
+    parts.push("## CONTACTS（本地程序解析结果，只能使用这些 id）");
+    parts.push(renderContacts(args.contacts));
+    parts.push("");
+    parts.push("## 本次生成范围");
+    if (focus) {
+        parts.push(`- 只针对联系人 ${focus} 生成 1 封开发邮件（重新生成）`);
+    }
+    else {
+        parts.push(`- 每位带邮箱的联系人一封，最多 ${args.maxEmails} 封`);
+        parts.push("- 不要跳过任何有邮箱的联系人；按适合程度排序");
+    }
     if (args.analysis) {
         parts.push("");
         parts.push("## 已有客户分析（可作为写作依据，不需要你重新输出分析字段）");
-        parts.push(JSON.stringify(args.analysis, null, 2));
+        parts.push(JSON.stringify(args.analysis));
     }
     if (history.length > 0) {
         parts.push("");
@@ -10879,15 +10953,11 @@ function buildEmailUserPrompt(args) {
             subject: email.subject.slice(0, 200),
             summary_zh: email.summaryZh.slice(0, 200),
         }));
-        parts.push(JSON.stringify(compact, null, 2));
+        parts.push(JSON.stringify(compact));
     }
-    parts.push("");
-    parts.push("## 联系人选择");
-    parts.push("每个 has_email=true 的联系人都要生成一封邮件，不要跳过；按适合程度排序（优先采购、品类经理、老板/总经理等能影响采购的人）。");
-    parts.push("同一客户的不同邮件要体现联系人职责差异，不要复制同一封；没有任何带邮箱的联系人时返回 emails: [] 并写 no_suitable_contact_reason。");
-    parts.push(ADDRESS_RULE);
     if (args.sendTime) {
         parts.push("");
+        parts.push("## 发送日期要求（send_time）");
         parts.push(...renderSendTime(args.sendTime));
     }
     parts.push("");
@@ -10899,7 +10969,6 @@ function buildEmailUserPrompt(args) {
     else {
         parts.push("地区无法可靠判断语言：请根据客户资料选择该市场商务场合常用的语言。");
     }
-    parts.push("language 必须与 subject/body 的实际语言一致，使用该市场商务场合自然的表达；品牌名、产品名、标准号保持原文。");
     return parts.join("\n");
 }
 function emailEditIntent(comment) {
@@ -10981,6 +11050,10 @@ function buildGreetingUserPrompt(args) {
     parts.push(renderKnowledge(args.knowledge));
     parts.push(DELIMITER_CLOSE);
     parts.push("");
+    parts.push("## 通用规则");
+    parts.push(ADDRESS_RULE);
+    parts.push("language 必须与 text 的实际语言一致，使用该市场在对应渠道上自然的表达；品牌名、产品名、标准号保持原文。");
+    parts.push("");
     parts.push("## 客户资料");
     parts.push(DATA_OPEN);
     parts.push(renderCustomer(args.customer));
@@ -10989,7 +11062,6 @@ function buildGreetingUserPrompt(args) {
     parts.push(`## CONTACTS（本地解析结果，channel 固定为 ${args.channelLabel}，只能使用这些 id）`);
     const payload = args.contacts.map((item) => ({
         id: item.contact.id,
-        raw: item.contact.raw,
         name: (0, contact_name_1.contactNameForPrompt)(item.contact.name),
         name_kind: (0, contact_name_1.contactNameKind)(item.contact.name),
         role: item.contact.role,
@@ -10998,7 +11070,7 @@ function buildGreetingUserPrompt(args) {
         channel_content: item.channel.content,
         notes: item.contact.notes,
     }));
-    parts.push(JSON.stringify(payload, null, 2));
+    parts.push(JSON.stringify(payload));
     const existing = ((_a = args.existingTexts) !== null && _a !== void 0 ? _a : [])
         .map((text) => text.trim())
         .filter((text) => text !== "")
@@ -11006,10 +11078,8 @@ function buildGreetingUserPrompt(args) {
     if (existing.length > 0) {
         parts.push("");
         parts.push("## 已有破冰文案（避免重复同一个开头和措辞）");
-        parts.push(JSON.stringify(existing, null, 2));
+        parts.push(JSON.stringify(existing));
     }
-    parts.push("");
-    parts.push(ADDRESS_RULE);
     parts.push("");
     parts.push("## 语言要求");
     if (args.language) {
@@ -11019,7 +11089,6 @@ function buildGreetingUserPrompt(args) {
     else {
         parts.push("地区无法可靠判断语言：根据客户资料选择该市场商务场合常用的语言。");
     }
-    parts.push("language 必须与 text 的实际语言一致，使用该市场在对应渠道上自然的表达；品牌名、产品名、标准号保持原文。");
     return parts.join("\n");
 }
 
@@ -13879,26 +13948,11 @@ const obsidian_1 = require("obsidian");
 const ai_log_1 = require("src/core/ai-log.ts");
 const filenames_1 = require("src/core/filenames.ts");
 const models_1 = require("src/core/models.ts");
-/** 从 OpenAI 兼容返回里读 token 统计；没有就返回 null。 */
+/** 从 OpenAI 兼容返回里读 token 统计（含 DeepSeek 缓存命中字段）；没有就返回 null。 */
 function readUsage(data) {
     if (!data || typeof data !== "object")
         return null;
-    const usage = data.usage;
-    if (!usage || typeof usage !== "object")
-        return null;
-    const record = usage;
-    const number = (value) => typeof value === "number" && Number.isFinite(value) ? value : null;
-    const result = {
-        promptTokens: number(record.prompt_tokens),
-        completionTokens: number(record.completion_tokens),
-        totalTokens: number(record.total_tokens),
-    };
-    if (result.promptTokens === null &&
-        result.completionTokens === null &&
-        result.totalTokens === null) {
-        return null;
-    }
-    return result;
+    return (0, ai_log_1.parseAIUsage)(data.usage);
 }
 class AIError extends Error {
     constructor(message, retryable) {
@@ -20260,6 +20314,7 @@ __modules["src/obsidian/pipeline.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.Pipeline = void 0;
+exports.attachmentCatalogSources = attachmentCatalogSources;
 exports.describeCustomerFile = describeCustomerFile;
 exports.batchFileName = batchFileName;
 const contact_parser_1 = require("src/core/contact-parser.ts");
@@ -20277,6 +20332,34 @@ const send_time_1 = require("src/core/send-time.ts");
 const types_1 = require("src/core/types.ts");
 const ai_client_1 = require("src/obsidian/ai-client.ts");
 const EMAIL_MAX_CHARS = 8000;
+/**
+ * 附件候选来源（无需任何设置）：
+ * ① 输出目录下 `附件/` 的文件；② 知识库正文里点名的文件。
+ * 两者合并去重后交给 AI。批量生成与重新生成共用，保证提示词前缀一致。
+ */
+function attachmentCatalogSources(adapter, knowledge, outputDir) {
+    const dir = (0, filenames_1.normalizeDir)(outputDir);
+    const attachmentDir = dir ? (0, filenames_1.joinPath)(dir, "附件") : "";
+    const dirFiles = attachmentDir
+        ? adapter
+            .listFiles(attachmentDir)
+            .map((file) => file.path)
+            .filter((path) => !/\.md$/i.test(path))
+        : [];
+    const knowledgeFiles = [];
+    for (const content of [
+        knowledge.mainContent,
+        ...knowledge.articles.map((article) => article.content),
+    ]) {
+        for (const ref of (0, attachments_1.extractKnowledgeFileRefs)(content)) {
+            // 只把能解析成真实文件的引用列给 AI，避免候选里混进已改名的路径。
+            const resolved = adapter.resolveLinkPath(ref, knowledge.mainPath);
+            if (resolved)
+                knowledgeFiles.push(resolved);
+        }
+    }
+    return { dirFiles, knowledgeFiles };
+}
 class Pipeline {
     constructor(deps) {
         this.deps = deps;
@@ -20290,44 +20373,59 @@ class Pipeline {
         let completed = 0;
         const concurrency = Math.max(1, Math.min(5, this.deps.settings.concurrency || 1));
         let nextIndex = 0;
-        const worker = async () => {
+        const processAt = async (index) => {
             var _a, _b, _c;
+            if (options.token.canceled)
+                return false;
+            const customer = customers[index];
+            (_a = options.onProgress) === null || _a === void 0 ? void 0 : _a.call(options, {
+                index,
+                total: customers.length,
+                phase: "准备客户资料",
+                customerName: customer.name,
+            });
+            let result;
+            try {
+                result = await this.processCustomer(customer, options, batchId);
+            }
+            catch (error) {
+                if (error instanceof ai_client_1.CanceledError)
+                    return false;
+                result = this.failedResult(customer, error);
+            }
+            results[index] = result;
+            if (result.emailPath)
+                writtenFiles.push(result.emailPath);
+            completed++;
+            (_b = options.onProgress) === null || _b === void 0 ? void 0 : _b.call(options, {
+                index,
+                total: customers.length,
+                phase: `完成 ${completed}/${customers.length}`,
+                customerName: customer.name,
+            });
+            (_c = options.onResult) === null || _c === void 0 ? void 0 : _c.call(options, result);
+            return true;
+        };
+        const worker = async () => {
             while (true) {
                 if (options.token.canceled)
                     return;
                 const index = nextIndex++;
                 if (index >= customers.length)
                     return;
-                const customer = customers[index];
-                (_a = options.onProgress) === null || _a === void 0 ? void 0 : _a.call(options, {
-                    index,
-                    total: customers.length,
-                    phase: "准备客户资料",
-                    customerName: customer.name,
-                });
-                let result;
-                try {
-                    result = await this.processCustomer(customer, options, batchId);
-                }
-                catch (error) {
-                    if (error instanceof ai_client_1.CanceledError)
-                        return;
-                    result = this.failedResult(customer, error);
-                }
-                results[index] = result;
-                if (result.emailPath)
-                    writtenFiles.push(result.emailPath);
-                completed++;
-                (_b = options.onProgress) === null || _b === void 0 ? void 0 : _b.call(options, {
-                    index,
-                    total: customers.length,
-                    phase: `完成 ${completed}/${customers.length}`,
-                    customerName: customer.name,
-                });
-                (_c = options.onResult) === null || _c === void 0 ? void 0 : _c.call(options, result);
+                if (!(await processAt(index)))
+                    return;
             }
         };
-        await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, customers.length)) }, () => worker()));
+        // 先单独跑第一个客户把 DeepSeek 前缀缓存热起来，再按并发处理其余客户，
+        // 避免首批并发请求在缓存建立前全部按全价 miss。
+        if (customers.length >= 2 && concurrency > 1) {
+            await processAt(0);
+            nextIndex = 1;
+        }
+        await Promise.all(Array.from({
+            length: Math.min(concurrency, Math.max(0, customers.length - nextIndex)),
+        }, () => worker()));
         const ordered = results.filter((item) => Boolean(item));
         await this.deps.state.saveRun(batchId, {
             at: (0, filenames_1.isoNow)(),
@@ -20392,28 +20490,7 @@ class Pipeline {
     catalogSources() {
         if (this.catalogCache)
             return this.catalogCache;
-        const dir = (0, filenames_1.normalizeDir)(this.deps.settings.outputDir);
-        const attachmentDir = dir ? (0, filenames_1.joinPath)(dir, "附件") : "";
-        const dirFiles = attachmentDir
-            ? this.deps.adapter
-                .listFiles(attachmentDir)
-                .map((file) => file.path)
-                .filter((path) => !/\.md$/i.test(path))
-            : [];
-        const knowledgeFiles = [];
-        const bundle = this.deps.knowledge;
-        for (const content of [
-            bundle.mainContent,
-            ...bundle.articles.map((article) => article.content),
-        ]) {
-            for (const ref of (0, attachments_1.extractKnowledgeFileRefs)(content)) {
-                // 只把能解析成真实文件的引用列给 AI，避免候选里混进已改名的路径。
-                const resolved = this.deps.adapter.resolveLinkPath(ref, bundle.mainPath);
-                if (resolved)
-                    knowledgeFiles.push(resolved);
-            }
-        }
-        this.catalogCache = { dirFiles, knowledgeFiles };
+        this.catalogCache = attachmentCatalogSources(this.deps.adapter, this.deps.knowledge, this.deps.settings.outputDir);
         return this.catalogCache;
     }
     async processCustomer(customer, options, batchId) {
@@ -22259,7 +22336,7 @@ class EmailOutreachSettingTab extends obsidian_1.PluginSettingTab {
         });
     }
     renderAILogBody(parent, entry) {
-        var _a, _b, _c, _d, _e;
+        var _a, _b;
         const body = parent.createDiv({ cls: "eo-log-body" });
         const facts = body.createDiv({ cls: "eo-log-facts" });
         const fact = (key, value) => {
@@ -22283,8 +22360,7 @@ class EmailOutreachSettingTab extends obsidian_1.PluginSettingTab {
             fact("finish_reason", entry.response.finishReason);
         }
         if (entry.response.usage) {
-            const usage = entry.response.usage;
-            fact("tokens", `prompt ${(_c = usage.promptTokens) !== null && _c !== void 0 ? _c : "—"} / completion ${(_d = usage.completionTokens) !== null && _d !== void 0 ? _d : "—"} / total ${(_e = usage.totalTokens) !== null && _e !== void 0 ? _e : "—"}`);
+            fact("tokens", (0, ai_log_1.formatAILogUsage)(entry.response.usage));
         }
         if (entry.response.error) {
             body.createDiv({

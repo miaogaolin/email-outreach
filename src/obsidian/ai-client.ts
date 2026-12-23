@@ -1,6 +1,7 @@
 import { requestUrl } from "obsidian";
 import {
 	createAILogEntry,
+	parseAIUsage,
 	type AILogEntry,
 	type AILogKind,
 	type AILogStatus,
@@ -19,27 +20,10 @@ export interface AIRequestMeta {
 	customerPath?: string | null;
 }
 
-/** 从 OpenAI 兼容返回里读 token 统计；没有就返回 null。 */
+/** 从 OpenAI 兼容返回里读 token 统计（含 DeepSeek 缓存命中字段）；没有就返回 null。 */
 function readUsage(data: unknown): AILogUsage | null {
 	if (!data || typeof data !== "object") return null;
-	const usage = (data as { usage?: unknown }).usage;
-	if (!usage || typeof usage !== "object") return null;
-	const record = usage as Record<string, unknown>;
-	const number = (value: unknown): number | null =>
-		typeof value === "number" && Number.isFinite(value) ? value : null;
-	const result: AILogUsage = {
-		promptTokens: number(record.prompt_tokens),
-		completionTokens: number(record.completion_tokens),
-		totalTokens: number(record.total_tokens),
-	};
-	if (
-		result.promptTokens === null &&
-		result.completionTokens === null &&
-		result.totalTokens === null
-	) {
-		return null;
-	}
-	return result;
+	return parseAIUsage((data as { usage?: unknown }).usage);
 }
 
 export class AIError extends Error {
