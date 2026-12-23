@@ -20,6 +20,8 @@ import {
 	type CustomerTableHandle,
 } from "./table";
 import { DEV_STATUS_COLUMN_ID, renderDevStatusCell } from "./dev-status-cell";
+import { renderWebsiteCell } from "./website-cell";
+import { isWebsiteProperty } from "../core/website";
 import { captureViewScroll, restoreViewScroll } from "./scroll-preserve";
 
 export const BASES_VIEW_TYPE = "email-outreach-customers";
@@ -218,11 +220,16 @@ function renderBasesRoot(
 			const entryFor = new Map(
 				filtered.map(({ entry, record }) => [record.path, entry]),
 			);
+			const website = isWebsiteProperty(propertyId);
 			columns.push({
 				id: propertyId,
 				label: view.config.getDisplayName(propertyId) || propertyId,
-				width: 120,
+				width: website ? 190 : 120,
 				render: (row) => {
+					if (website) {
+						const cell = renderWebsiteCell(row.record.fm[propertyId]);
+						if (cell) return cell;
+					}
 					const entry = entryFor.get(row.record.path);
 					return entry ? propertyCell(view, entry, propertyId) : "";
 				},

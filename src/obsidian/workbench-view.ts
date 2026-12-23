@@ -27,6 +27,8 @@ import { summarizeRunStatuses, statusLabel } from "../core/run-status";
 import { ColumnsModal } from "./modals/columns";
 import { FilterModal } from "./modals/filter";
 import { DEV_STATUS_COLUMN_ID, renderDevStatusCell } from "./dev-status-cell";
+import { renderWebsiteCell } from "./website-cell";
+import { isWebsiteProperty } from "../core/website";
 import { captureViewScroll, restoreViewScroll } from "./scroll-preserve";
 
 const DEFAULT_COLUMNS = [
@@ -391,11 +393,20 @@ export class WorkbenchView extends ItemView {
 		];
 		for (const key of keys) {
 			if (key === "name") continue;
+			const website = isWebsiteProperty(key);
 			columns.push({
 				id: key,
 				label: key,
-				width: inferPropertyType(records, key) === "number" ? 70 : 130,
-				render: (row) => formatCell(row.record.fm[key]),
+				width: website
+					? 190
+					: inferPropertyType(records, key) === "number"
+						? 70
+						: 130,
+				render: (row) =>
+					website
+						? (renderWebsiteCell(row.record.fm[key]) ??
+							formatCell(row.record.fm[key]))
+						: formatCell(row.record.fm[key]),
 			});
 		}
 		return columns;

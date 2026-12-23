@@ -428,7 +428,8 @@ export function parseContacts(markdown: string): ContactParseResult {
 			name = fallbackEmail ?? "未命名联系人";
 			warnings.push({
 				line: current.line,
-				message: "联系人名称为空，已使用邮箱或占位名称代替",
+				message:
+					"联系人姓名为空，已用邮箱或占位名称代替；可在「管理当前客户联系人」里把姓名写成「无姓名」",
 				text: current.raw,
 			});
 		}

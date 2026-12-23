@@ -14,6 +14,7 @@ import {
 	findContactByEmail,
 	statusOf,
 } from "../src/core/contact-parser";
+import { contactNameKind } from "../src/core/contact-name";
 import { suite, test, assert, assertEqual } from "./harness";
 
 const GALLOWAY = `---
@@ -335,6 +336,28 @@ test("空小括号表示岗位未知：姓名与备注分开，raw 不带空括�
 	assertEqual(ana.role, null, "没有岗位");
 	assertEqual(ana.notes, [], "没有备注");
 	assertEqual(ana.raw, "Ana Lopez", "raw 去掉空括号");
+});
+
+test("「官网公共」「无姓名」保留字按原文解析，不会触发邮箱 fallback", () => {
+	const result = parseContacts(`## Contact
+- 官网公共()
+	- info@acme.com
+- 无姓名(采购)
+	- +56 9 1234 5678 #Contact/WA
+`);
+	const generic = result.contacts[0]!;
+	assertEqual(generic.name, "官网公共", "官网公共保留原文");
+	assertEqual(generic.role, null, "没有岗位");
+	assertEqual(generic.emails, ["info@acme.com"], "邮箱仍在");
+	assertEqual(contactNameKind(generic.name), "generic", "算官网公共");
+	const missing = result.contacts[1]!;
+	assertEqual(missing.name, "无姓名", "无姓名保留原文");
+	assertEqual(missing.role, "采购", "岗位");
+	assertEqual(contactNameKind(missing.name), "missing", "算无姓名");
+	assert(
+		!result.warnings.some((item) => item.message.includes("姓名为空")),
+		"不产生姓名为空的提示",
+	);
 });
 
 test("岗位是数字/符号时括号也不会漏进姓名", () => {

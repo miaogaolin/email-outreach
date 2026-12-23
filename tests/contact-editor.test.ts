@@ -263,6 +263,32 @@ test("validateContactDraft 拦截空姓名、非法邮箱与非法标签", () =>
 	assertEqual(validateContactDraft(emptyContactDraft()).length, 1, "空草稿只差姓名");
 });
 
+test("「无姓名」「官网公共」保留字能写入并往返一致", () => {
+	for (const name of ["无姓名", "官网公共"]) {
+		const lines = renderContactBlock({
+			...DRAFT,
+			name,
+			role: null,
+			note: "",
+			phones: [],
+		});
+		assertEqual(lines, [`- ${name}()`, "\t- don@sway-collective.com"], `${name} 首行`);
+		const contact = parseContacts(`## Contact\n${lines.join("\n")}\n`).contacts[0]!;
+		assertEqual(contact.name, name, `${name} 保留`);
+		assertEqual(contact.role, null, `${name} 无岗位`);
+		assertEqual(contact.emails, ["don@sway-collective.com"], `${name} 邮箱仍在`);
+		assertEqual(contactDraftFromContact(contact).name, name, `${name} 回填`);
+	}
+});
+
+test("旧数据里用邮箱当名字的，回填编辑时统一成「无姓名」", () => {
+	// 旧写法：首行只写邮箱，解析端用邮箱当名字并给提示。
+	const parsed = parseContacts("## Contact\n- info@acme.com\n");
+	const contact = parsed.contacts[0]!;
+	assertEqual(contact.name, "info@acme.com", "解析端仍用邮箱当名字");
+	assertEqual(contactDraftFromContact(contact).name, "无姓名", "回填成无姓名");
+});
+
 test("渠道/岗位下拉选项", () => {
 	const tags = contactTagOptions(["#Contact/WA", "#Contact/Line"]);
 	assertEqual(tags[0], CONTACT_TAG_OPTIONS[0], "固定选项在前");

@@ -4,6 +4,7 @@ import type {
 	EmailRecord,
 } from "./types";
 import { usableEmails, usableLinks, usablePhones } from "./contact-parser";
+import { contactNameForPrompt, contactNameKind } from "./contact-name";
 
 export interface KnowledgeArticle {
 	path: string;
@@ -35,6 +36,11 @@ export interface LanguageRequirement {
 	confidence: "high" | "medium" | "low";
 	source: string;
 }
+
+/** 称呼规则：只放用户提示词；非真人联系人（官网公共 / 无姓名）一律用公司或团队称呼。 */
+const ADDRESS_RULE =
+	"称呼规则：如果联系人姓名或职位信息不完整（例如只有邮箱、缺少姓名或职位），用对方公司/团队名称称呼（如 `Dear [客户名称] Team` 或该语言的等价表达），不要编造姓名或职位；姓名与职位都完整时才用姓名称呼。" +
+	"CONTACTS 里 name 为空或 name_kind 不是 person 的联系人（`官网公共` 公共邮箱 / `无姓名`）同样只能用对方公司/团队名称称呼，不得把 `官网公共`、`无姓名` 或邮箱地址当作人名写进正文。";
 
 const DELIMITER_OPEN = "<<<BUSINESS_KNOWLEDGE>>>";
 const DELIMITER_CLOSE = "<<<END_BUSINESS_KNOWLEDGE>>>";
@@ -105,7 +111,9 @@ function renderContacts(contacts: Contact[]): string {
 		return {
 			id: contact.id,
 			raw: contact.raw,
-			name: contact.name,
+			// 官网公共 / 无姓名这类保留字对 AI 来说等于没有姓名，见 contact-name.ts。
+			name: contactNameForPrompt(contact.name),
+			name_kind: contactNameKind(contact.name),
 			role: contact.role,
 			emails,
 			phones: usablePhones(contact),
@@ -211,9 +219,7 @@ export function buildEmailUserPrompt(args: EmailPromptArgs): string {
 	parts.push(
 		"同一客户的不同邮件要体现联系人职责差异，不要复制同一封；没有任何带邮箱的联系人时返回 emails: [] 并写 no_suitable_contact_reason。",
 	);
-	parts.push(
-		"称呼规则：如果联系人姓名或职位信息不完整（例如只有邮箱、缺少姓名或职位），用对方公司/团队名称称呼（如 `Dear [客户名称] Team` 或该语言的等价表达），不要编造姓名或职位；姓名与职位都完整时才用姓名称呼。",
-	);
+	parts.push(ADDRESS_RULE);
 	parts.push("");
 	parts.push("## 语言要求");
 	if (args.language) {
@@ -376,7 +382,8 @@ export function buildGreetingUserPrompt(args: GreetingPromptArgs): string {
 	const payload = args.contacts.map((item) => ({
 		id: item.contact.id,
 		raw: item.contact.raw,
-		name: item.contact.name,
+		name: contactNameForPrompt(item.contact.name),
+		name_kind: contactNameKind(item.contact.name),
 		role: item.contact.role,
 		channel: item.channel.label,
 		channel_tag: item.channel.tag,
@@ -393,6 +400,8 @@ export function buildGreetingUserPrompt(args: GreetingPromptArgs): string {
 		parts.push("## 已有破冰文案（避免重复同一个开头和措辞）");
 		parts.push(JSON.stringify(existing, null, 2));
 	}
+	parts.push("");
+	parts.push(ADDRESS_RULE);
 	parts.push("");
 	parts.push("## 语言要求");
 	if (args.language) {

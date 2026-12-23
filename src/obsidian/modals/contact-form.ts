@@ -1,5 +1,6 @@
 import { App, Modal } from "obsidian";
 import { channelDisplayLabel } from "../../core/channel-labels";
+import { CONTACT_NAME_OPTIONS } from "../../core/contact-name";
 import { buildCombo } from "../combo-input";
 import {
 	validateContactDraft,
@@ -59,12 +60,7 @@ export class ContactFormModal extends Modal {
 		contentEl.addClass("eo-modal", "eo-contact-form");
 		contentEl.createEl("h2", { text: this.options.title });
 
-		const nameInput = this.textField(
-			contentEl,
-			"姓名",
-			this.draft.name,
-			"必填，例如 Don Swope",
-		);
+		const nameInput = this.nameField(contentEl);
 		const roleInput = this.roleField(contentEl);
 		const noteInput = this.textField(
 			contentEl,
@@ -96,6 +92,29 @@ export class ContactFormModal extends Modal {
 			});
 		});
 		nameInput.focus();
+	}
+
+	/**
+	 * 姓名：必填，但下拉里先把「无姓名」「官网公共」两个常用选项放在最前面，
+	 * 也可以直接打字写真实姓名（或选新的写法）。
+	 */
+	private nameField(container: HTMLElement): HTMLInputElement {
+		const wrap = container.createDiv({ cls: "eo-form-field" });
+		wrap.createEl("label", { text: "姓名" });
+		const name = this.draft.name.trim();
+		const combo = buildCombo(wrap, {
+			suggestions: CONTACT_NAME_OPTIONS,
+			values: name ? [name] : [],
+			placeholder: "必填，例如 Don Swope；不知道就选「无姓名」或「官网公共」",
+			onChange: () => {},
+		});
+		wrap.createDiv({
+			cls: "eo-muted",
+			text:
+				"不知道对方姓名选「无姓名」；info@ / sales@ 这类公司公共邮箱选「官网公共」。" +
+				"这两种情况 AI 会用对方公司/团队名称称呼，不会编造姓名。",
+		});
+		return combo.input;
 	}
 
 	private textField(

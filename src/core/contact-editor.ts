@@ -9,6 +9,7 @@ import {
 	type ContactStatusKind,
 } from "./contact-status";
 import { parseContacts } from "./contact-parser";
+import { canonicalContactName } from "./contact-name";
 import type { Contact } from "./types";
 
 const EMAIL_RE = /^[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
@@ -217,7 +218,8 @@ export function contactDraftFromContact(contact: Contact): ContactDraft {
 		mark: statusMarkOf(contact, "link", value),
 	}));
 	return {
-		name: contact.name,
+		// 「官网公共」「无姓名」及其别名、旧数据里用邮箱当名字的，回填时统一成规范写法。
+		name: canonicalContactName(contact.name),
 		role: contact.role,
 		note: contact.notes.join("；"),
 		emails: contact.emails.map((email) => ({
@@ -236,7 +238,9 @@ export function contactDraftFromContact(contact: Contact): ContactDraft {
 
 export function validateContactDraft(draft: ContactDraft): string[] {
 	const errors: string[] = [];
-	if (!draft.name.trim()) errors.push("姓名不能为空");
+	if (!draft.name.trim()) {
+		errors.push("姓名不能为空（不知道就填「无姓名」，公司公共邮箱填「官网公共」）");
+	}
 	for (const row of draft.emails) {
 		const value = row.value.trim();
 		if (!value) continue;

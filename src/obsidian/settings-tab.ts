@@ -23,6 +23,7 @@ import type { OutreachPluginApi } from "./plugin-api";
 import { confirm } from "./modals/confirm";
 import { VaultPathSuggest } from "./path-suggest";
 import { ChannelInputSuggest } from "./channel-suggest";
+import { copyText } from "./clipboard";
 import type { PathSuggestMode } from "../core/path-suggest";
 
 export interface SettingsHost extends OutreachPluginApi {
@@ -46,33 +47,6 @@ export interface SettingsHost extends OutreachPluginApi {
 	/** 读取本机 AI 日志（最新在前）。 */
 	loadAILogs(): Promise<AILogEntry[]>;
 	clearAILogs(): Promise<void>;
-}
-
-/** 复制文本；Electron 里 navigator.clipboard 偶尔不可用，回退到 textarea。 */
-async function copyText(text: string): Promise<void> {
-	try {
-		if (
-			navigator.clipboard &&
-			typeof navigator.clipboard.writeText === "function"
-		) {
-			await navigator.clipboard.writeText(text);
-			return;
-		}
-	} catch {
-		// 继续走回退方案
-	}
-	const textarea = document.createElement("textarea");
-	textarea.value = text;
-	textarea.style.position = "fixed";
-	textarea.style.opacity = "0";
-	document.body.appendChild(textarea);
-	textarea.select();
-	try {
-		const ok = document.execCommand("copy");
-		if (!ok) throw new Error("浏览器拒绝了复制请求");
-	} finally {
-		document.body.removeChild(textarea);
-	}
 }
 
 export class EmailOutreachSettingTab extends PluginSettingTab {

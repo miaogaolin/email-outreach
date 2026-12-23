@@ -1,11 +1,14 @@
 import { currentEmailVersion, parseCustomerAIFile } from "../src/core/ai-file";
 import {
 	EMAIL_SYSTEM_PROMPT,
+	GREETING_SYSTEM_PROMPT,
 	buildEmailRevisionPrompt,
 	buildEmailUserPrompt,
+	buildGreetingUserPrompt,
 	emailEditIntent,
 } from "../src/core/prompt";
 import { assert, assertEqual, suite, test } from "./harness";
+import type { Contact } from "../src/core/types";
 
 const BASE_PROMPT = "## 本次任务\n- 为这个客户生成 1 封开发邮件";
 
@@ -258,5 +261,95 @@ test("普通生成时要求为每位带邮箱的联系人各生成一封并含�
 	assert(
 		!prompt.includes("不要同时放进 attachments"),
 		"附件说明不重复",
+	);
+	assert(prompt.includes("官网公共"), "称呼规则涵盖官网公共邮箱");
+	assert(prompt.includes("无姓名"), "称呼规则涵盖无姓名联系人");
+	assert(prompt.includes("name_kind"), "称呼规则引用 name_kind 字段");
+});
+
+const EMPTY_KNOWLEDGE = {
+	mainPath: "instructions.md",
+	mainContent: "业务知识",
+	articles: [],
+	missingLinks: [],
+	truncated: false,
+	totalChars: 4,
+};
+
+const EMPTY_CUSTOMER = {
+	name: "Airgas Store",
+	path: "Airgas Store.md",
+	frontmatterText: "",
+	contactSection: "",
+	bodyExcerpt: "",
+	bodyTruncated: false,
+};
+
+function contactFixture(name: string, id: string): Contact {
+	return {
+		id,
+		raw: name,
+		name,
+		role: null,
+		emails: [`${id.toLowerCase()}@airgas.com`],
+		statuses: [],
+		phones: [],
+		links: [],
+		notes: [],
+		channels: [],
+		line: 1,
+	};
+}
+
+test("官网公共 / 无姓名联系人不把保留字当人名交给 AI", () => {
+	const prompt = buildEmailUserPrompt({
+		knowledge: EMPTY_KNOWLEDGE,
+		customer: EMPTY_CUSTOMER,
+		contacts: [
+			contactFixture("官网公共", "C1"),
+			contactFixture("无姓名", "C2"),
+			contactFixture("Daniel Mueller", "C3"),
+		],
+		analysis: null,
+		language: null,
+		maxEmails: 5,
+		focusContactId: null,
+	});
+	const payload = JSON.parse(
+		prompt.slice(
+			prompt.indexOf("## CONTACTS"),
+			prompt.indexOf("## 可选附件清单"),
+		).replace(/^[^\[]*/, ""),
+	) as { id: string; name: string; name_kind: string }[];
+	assertEqual(payload[0]!.name, "", "官网公共的 name 为空");
+	assertEqual(payload[0]!.name_kind, "generic", "官网公共的 name_kind");
+	assertEqual(payload[1]!.name, "", "无姓名的 name 为空");
+	assertEqual(payload[1]!.name_kind, "missing", "无姓名的 name_kind");
+	assertEqual(payload[2]!.name, "Daniel Mueller", "真人姓名原样给 AI");
+	assertEqual(payload[2]!.name_kind, "person", "真人 name_kind");
+});
+
+test("渠道破冰提示词也带称呼规则与 name_kind", () => {
+	const prompt = buildGreetingUserPrompt({
+		knowledge: EMPTY_KNOWLEDGE,
+		customer: EMPTY_CUSTOMER,
+		channelLabel: "WhatsApp",
+		contacts: [
+			{
+				contact: contactFixture("官网公共", "C1"),
+				channel: { tag: "#Contact/WA", label: "WhatsApp", content: "+56 9 1234 5678" },
+			},
+		],
+		language: null,
+	});
+	assert(prompt.includes("称呼规则"), "破冰也有称呼规则");
+	assert(prompt.includes("name_kind"), "破冰 CONTACTS 带 name_kind");
+	assert(
+		prompt.includes("对方公司/团队名称称呼"),
+		"非真人用公司/团队称呼",
+	);
+	assert(
+		!GREETING_SYSTEM_PROMPT.includes("称呼规则"),
+		"称呼规则不进破冰系统提示词",
 	);
 });

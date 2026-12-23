@@ -5991,6 +5991,7 @@ exports.appendContactToContent = appendContactToContent;
 const channel_labels_1 = require("src/core/channel-labels.ts");
 const contact_status_1 = require("src/core/contact-status.ts");
 const contact_parser_1 = require("src/core/contact-parser.ts");
+const contact_name_1 = require("src/core/contact-name.ts");
 const EMAIL_RE = /^[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
 const CHANNEL_TAG_RE = /^#Contact(?:\/[A-Za-z0-9_-]+)?$/i;
 const HEADING_LINE_RE = /^#{1,2}[ \t]+\S/;
@@ -6135,7 +6136,8 @@ function contactDraftFromContact(contact) {
         mark: statusMarkOf(contact, "link", value),
     }));
     return {
-        name: contact.name,
+        // 「官网公共」「无姓名」及其别名、旧数据里用邮箱当名字的，回填时统一成规范写法。
+        name: (0, contact_name_1.canonicalContactName)(contact.name),
         role: contact.role,
         note: contact.notes.join("；"),
         emails: contact.emails.map((email) => ({
@@ -6156,8 +6158,9 @@ function contactDraftFromContact(contact) {
 }
 function validateContactDraft(draft) {
     const errors = [];
-    if (!draft.name.trim())
-        errors.push("姓名不能为空");
+    if (!draft.name.trim()) {
+        errors.push("姓名不能为空（不知道就填「无姓名」，公司公共邮箱填「官网公共」）");
+    }
     for (const row of draft.emails) {
         const value = row.value.trim();
         if (!value)
@@ -6434,6 +6437,59 @@ function applyContactLogToFrontmatter(frontmatter, now = new Date()) {
         frontmatter[exports.CONTACT_LOG_PROGRESS_KEY] = advanced.value;
     }
     return { lastContact, progressAdvanced: advanced.changed };
+}
+
+};
+__modules["src/core/contact-name.ts"] = function(module, exports, require) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.CONTACT_NAME_OPTIONS = exports.MISSING_CONTACT_NAME = exports.GENERIC_CONTACT_NAME = void 0;
+exports.contactNameKind = contactNameKind;
+exports.isReservedContactName = isReservedContactName;
+exports.contactNameForPrompt = contactNameForPrompt;
+exports.canonicalContactName = canonicalContactName;
+/** 写入端正使用的规范写法。 */
+exports.GENERIC_CONTACT_NAME = "官网公共";
+exports.MISSING_CONTACT_NAME = "无姓名";
+/** 姓名输入框的下拉常用选项（写进文件的就是这两个词）。 */
+exports.CONTACT_NAME_OPTIONS = [exports.MISSING_CONTACT_NAME, exports.GENERIC_CONTACT_NAME];
+/** 读取端认的写法（含别名），一律按整串姓名精确匹配。 */
+const GENERIC_NAMES = new Set(["官网公共", "官网公共邮箱", "公共邮箱", "公司公共邮箱"]);
+const MISSING_NAMES = new Set(["无姓名", "未具名", "未命名联系人"]);
+const EMAIL_LIKE_RE = /^[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
+/** 把姓名归为真人 / 官网公共 / 无姓名。空名字与「名字其实是邮箱」都算无姓名。 */
+function contactNameKind(name) {
+    const value = (name !== null && name !== void 0 ? name : "").trim().replace(/\s+/g, " ");
+    if (!value)
+        return "missing";
+    if (MISSING_NAMES.has(value))
+        return "missing";
+    if (GENERIC_NAMES.has(value))
+        return "generic";
+    // 旧解析端在姓名为空时会用首个邮箱当名字，这里一并当无姓名处理。
+    if (EMAIL_LIKE_RE.test(value))
+        return "missing";
+    return "person";
+}
+/** 姓名是不是保留字（`官网公共` / `无姓名` 及其别名）。 */
+function isReservedContactName(name) {
+    return contactNameKind(name) !== "person";
+}
+/** 给 AI 的姓名：非真人一律给空串，避免它把保留字当人名去称呼。 */
+function contactNameForPrompt(name) {
+    return contactNameKind(name) === "person" ? (name !== null && name !== void 0 ? name : "").trim() : "";
+}
+/**
+ * 回填到编辑表单里的姓名：保留字（含别名、「名字其实是邮箱」的旧数据）统一成规范写法，
+ * 真人姓名原样保留。
+ */
+function canonicalContactName(name) {
+    const kind = contactNameKind(name);
+    if (kind === "generic")
+        return exports.GENERIC_CONTACT_NAME;
+    if (kind === "missing")
+        return exports.MISSING_CONTACT_NAME;
+    return (name !== null && name !== void 0 ? name : "").trim();
 }
 
 };
@@ -6822,7 +6878,7 @@ function parseContacts(markdown) {
             name = fallbackEmail !== null && fallbackEmail !== void 0 ? fallbackEmail : "未命名联系人";
             warnings.push({
                 line: current.line,
-                message: "联系人名称为空，已使用邮箱或占位名称代替",
+                message: "联系人姓名为空，已用邮箱或占位名称代替；可在「管理当前客户联系人」里把姓名写成「无姓名」",
                 text: current.raw,
             });
         }
@@ -10644,6 +10700,10 @@ exports.buildEmailRevisionPrompt = buildEmailRevisionPrompt;
 exports.describeEmailTask = describeEmailTask;
 exports.buildGreetingUserPrompt = buildGreetingUserPrompt;
 const contact_parser_1 = require("src/core/contact-parser.ts");
+const contact_name_1 = require("src/core/contact-name.ts");
+/** 称呼规则：只放用户提示词；非真人联系人（官网公共 / 无姓名）一律用公司或团队称呼。 */
+const ADDRESS_RULE = "称呼规则：如果联系人姓名或职位信息不完整（例如只有邮箱、缺少姓名或职位），用对方公司/团队名称称呼（如 `Dear [客户名称] Team` 或该语言的等价表达），不要编造姓名或职位；姓名与职位都完整时才用姓名称呼。" +
+    "CONTACTS 里 name 为空或 name_kind 不是 person 的联系人（`官网公共` 公共邮箱 / `无姓名`）同样只能用对方公司/团队名称称呼，不得把 `官网公共`、`无姓名` 或邮箱地址当作人名写进正文。";
 const DELIMITER_OPEN = "<<<BUSINESS_KNOWLEDGE>>>";
 const DELIMITER_CLOSE = "<<<END_BUSINESS_KNOWLEDGE>>>";
 const DATA_OPEN = "<<<CUSTOMER_DATA>>>";
@@ -10709,7 +10769,9 @@ function renderContacts(contacts) {
         return {
             id: contact.id,
             raw: contact.raw,
-            name: contact.name,
+            // 官网公共 / 无姓名这类保留字对 AI 来说等于没有姓名，见 contact-name.ts。
+            name: (0, contact_name_1.contactNameForPrompt)(contact.name),
+            name_kind: (0, contact_name_1.contactNameKind)(contact.name),
             role: contact.role,
             emails,
             phones: (0, contact_parser_1.usablePhones)(contact),
@@ -10795,7 +10857,7 @@ function buildEmailUserPrompt(args) {
     parts.push("## 联系人选择");
     parts.push("每个 has_email=true 的联系人都要生成一封邮件，不要跳过；按适合程度排序（优先采购、品类经理、老板/总经理等能影响采购的人）。");
     parts.push("同一客户的不同邮件要体现联系人职责差异，不要复制同一封；没有任何带邮箱的联系人时返回 emails: [] 并写 no_suitable_contact_reason。");
-    parts.push("称呼规则：如果联系人姓名或职位信息不完整（例如只有邮箱、缺少姓名或职位），用对方公司/团队名称称呼（如 `Dear [客户名称] Team` 或该语言的等价表达），不要编造姓名或职位；姓名与职位都完整时才用姓名称呼。");
+    parts.push(ADDRESS_RULE);
     parts.push("");
     parts.push("## 语言要求");
     if (args.language) {
@@ -10896,7 +10958,8 @@ function buildGreetingUserPrompt(args) {
     const payload = args.contacts.map((item) => ({
         id: item.contact.id,
         raw: item.contact.raw,
-        name: item.contact.name,
+        name: (0, contact_name_1.contactNameForPrompt)(item.contact.name),
+        name_kind: (0, contact_name_1.contactNameKind)(item.contact.name),
         role: item.contact.role,
         channel: item.channel.label,
         channel_tag: item.channel.tag,
@@ -10913,6 +10976,8 @@ function buildGreetingUserPrompt(args) {
         parts.push("## 已有破冰文案（避免重复同一个开头和措辞）");
         parts.push(JSON.stringify(existing, null, 2));
     }
+    parts.push("");
+    parts.push(ADDRESS_RULE);
     parts.push("");
     parts.push("## 语言要求");
     if (args.language) {
@@ -13340,6 +13405,71 @@ function isPosition(value) {
 }
 
 };
+__modules["src/core/website.ts"] = function(module, exports, require) {
+"use strict";
+/**
+ * 客户属性「官网」单元格用到的纯逻辑：把 frontmatter 里的原始值
+ * 归一成可点击跳转的地址（`href`）和展示文字（`text`）。
+ * 不依赖 Obsidian，方便单测。
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.isWebsiteProperty = isWebsiteProperty;
+exports.parseWebsiteValue = parseWebsiteValue;
+/** 被视为「官网」列的属性名（大小写不敏感）。 */
+const WEBSITE_KEYS = new Set(["官网", "网址", "website", "websiteurl", "url", "site"]);
+function isWebsiteProperty(key) {
+    const bare = normalizeKey(key);
+    return WEBSITE_KEYS.has(bare);
+}
+function normalizeKey(key) {
+    return key
+        .trim()
+        .toLowerCase()
+        .replace(/^(note|file|formula)\./, "")
+        .replace(/[\s_-]/g, "");
+}
+/** 从 frontmatter 值里取出第一个非空字符串（支持数组）。 */
+function firstString(value) {
+    if (Array.isArray(value)) {
+        for (const item of value) {
+            const text = firstString(item);
+            if (text)
+                return text;
+        }
+        return "";
+    }
+    if (typeof value === "string")
+        return value.trim();
+    if (typeof value === "number" && Number.isFinite(value))
+        return String(value);
+    return "";
+}
+/**
+ * 把官网属性值解析成可跳转链接。不是网址（空值、纯文字等）返回 null，
+ * 由调用方按普通文本渲染。
+ */
+function parseWebsiteValue(value) {
+    const text = firstString(value);
+    if (!text)
+        return null;
+    if (/^https?:\/\//i.test(text)) {
+        return { text, href: text };
+    }
+    // 其它协议（mailto: / ftp: / javascript: 等）不当官网链接。
+    if (/^[a-z][a-z0-9+.-]*:/i.test(text))
+        return null;
+    if (text.startsWith("//"))
+        return { text, href: `https:${text}` };
+    // 没有协议时只接受看起来像域名/主机的写法：至少一个点、不含空白和 @。
+    if (/\s/.test(text) || text.includes("@"))
+        return null;
+    if (!/^[a-z0-9\u00a1-\uffff-]+(\.[a-z0-9\u00a1-\uffff-]+)+(:\d+)?([/?#].*)?$/i.test(text)) {
+        return null;
+    }
+    return { text, href: `https://${text}` };
+}
+
+};
 __modules["src/core/whatsapp-line.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -14029,6 +14159,8 @@ const contact_counts_1 = require("src/obsidian/contact-counts.ts");
 const run_bar_1 = require("src/obsidian/run-bar.ts");
 const table_1 = require("src/obsidian/table.ts");
 const dev_status_cell_1 = require("src/obsidian/dev-status-cell.ts");
+const website_cell_1 = require("src/obsidian/website-cell.ts");
+const website_1 = require("src/core/website.ts");
 const scroll_preserve_1 = require("src/obsidian/scroll-preserve.ts");
 exports.BASES_VIEW_TYPE = "email-outreach-customers";
 exports.BASES_VIEW_NAME = "Email Outreach 客户工作台";
@@ -14181,11 +14313,17 @@ function renderBasesRoot(root, view, plugin) {
         ];
         for (const propertyId of propertyColumns) {
             const entryFor = new Map(filtered.map(({ entry, record }) => [record.path, entry]));
+            const website = (0, website_1.isWebsiteProperty)(propertyId);
             columns.push({
                 id: propertyId,
                 label: view.config.getDisplayName(propertyId) || propertyId,
-                width: 120,
+                width: website ? 190 : 120,
                 render: (row) => {
+                    if (website) {
+                        const cell = (0, website_cell_1.renderWebsiteCell)(row.record.fm[propertyId]);
+                        if (cell)
+                            return cell;
+                    }
                     const entry = entryFor.get(row.record.path);
                     return entry ? propertyCell(view, entry, propertyId) : "";
                 },
@@ -15023,6 +15161,39 @@ class ChannelInputSuggest extends obsidian_1.AbstractInputSuggest {
     }
 }
 exports.ChannelInputSuggest = ChannelInputSuggest;
+
+};
+__modules["src/obsidian/clipboard.ts"] = function(module, exports, require) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.copyText = copyText;
+/** 复制文本；Electron 里 navigator.clipboard 偶尔不可用，回退到 textarea。 */
+async function copyText(text) {
+    try {
+        if (navigator.clipboard &&
+            typeof navigator.clipboard.writeText === "function") {
+            await navigator.clipboard.writeText(text);
+            return;
+        }
+    }
+    catch (_a) {
+        // 继续走回退方案
+    }
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    document.body.appendChild(textarea);
+    textarea.select();
+    try {
+        const ok = document.execCommand("copy");
+        if (!ok)
+            throw new Error("浏览器拒绝了复制请求");
+    }
+    finally {
+        document.body.removeChild(textarea);
+    }
+}
 
 };
 __modules["src/obsidian/column-resize.ts"] = function(module, exports, require) {
@@ -17975,6 +18146,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.ContactFormModal = void 0;
 const obsidian_1 = require("obsidian");
 const channel_labels_1 = require("src/core/channel-labels.ts");
+const contact_name_1 = require("src/core/contact-name.ts");
 const combo_input_1 = require("src/obsidian/combo-input.ts");
 const contact_editor_1 = require("src/core/contact-editor.ts");
 const contact_status_1 = require("src/core/contact-status.ts");
@@ -18001,7 +18173,7 @@ class ContactFormModal extends obsidian_1.Modal {
         const { contentEl } = this;
         contentEl.addClass("eo-modal", "eo-contact-form");
         contentEl.createEl("h2", { text: this.options.title });
-        const nameInput = this.textField(contentEl, "姓名", this.draft.name, "必填，例如 Don Swope");
+        const nameInput = this.nameField(contentEl);
         const roleInput = this.roleField(contentEl);
         const noteInput = this.textField(contentEl, "备注", this.draft.note, "显示在 姓名(职位) 后面，可空");
         this.emailRowsEl = this.emailSection(contentEl);
@@ -18026,6 +18198,27 @@ class ContactFormModal extends obsidian_1.Modal {
             });
         });
         nameInput.focus();
+    }
+    /**
+     * 姓名：必填，但下拉里先把「无姓名」「官网公共」两个常用选项放在最前面，
+     * 也可以直接打字写真实姓名（或选新的写法）。
+     */
+    nameField(container) {
+        const wrap = container.createDiv({ cls: "eo-form-field" });
+        wrap.createEl("label", { text: "姓名" });
+        const name = this.draft.name.trim();
+        const combo = (0, combo_input_1.buildCombo)(wrap, {
+            suggestions: contact_name_1.CONTACT_NAME_OPTIONS,
+            values: name ? [name] : [],
+            placeholder: "必填，例如 Don Swope；不知道就选「无姓名」或「官网公共」",
+            onChange: () => { },
+        });
+        wrap.createDiv({
+            cls: "eo-muted",
+            text: "不知道对方姓名选「无姓名」；info@ / sales@ 这类公司公共邮箱选「官网公共」。" +
+                "这两种情况 AI 会用对方公司/团队名称称呼，不会编造姓名。",
+        });
+        return combo.input;
     }
     textField(container, label, value, placeholder) {
         const wrap = container.createDiv({ cls: "eo-form-field" });
@@ -20768,33 +20961,7 @@ const channel_config_1 = require("src/core/channel-config.ts");
 const confirm_1 = require("src/obsidian/modals/confirm.ts");
 const path_suggest_1 = require("src/obsidian/path-suggest.ts");
 const channel_suggest_1 = require("src/obsidian/channel-suggest.ts");
-/** 复制文本；Electron 里 navigator.clipboard 偶尔不可用，回退到 textarea。 */
-async function copyText(text) {
-    try {
-        if (navigator.clipboard &&
-            typeof navigator.clipboard.writeText === "function") {
-            await navigator.clipboard.writeText(text);
-            return;
-        }
-    }
-    catch (_a) {
-        // 继续走回退方案
-    }
-    const textarea = document.createElement("textarea");
-    textarea.value = text;
-    textarea.style.position = "fixed";
-    textarea.style.opacity = "0";
-    document.body.appendChild(textarea);
-    textarea.select();
-    try {
-        const ok = document.execCommand("copy");
-        if (!ok)
-            throw new Error("浏览器拒绝了复制请求");
-    }
-    finally {
-        document.body.removeChild(textarea);
-    }
-}
+const clipboard_1 = require("src/obsidian/clipboard.ts");
 class EmailOutreachSettingTab extends obsidian_1.PluginSettingTab {
     constructor(app, host) {
         super(app, host);
@@ -21837,7 +22004,7 @@ class EmailOutreachSettingTab extends obsidian_1.PluginSettingTab {
                     new obsidian_1.Notice("还没有 AI 日志");
                     return;
                 }
-                await copyText((0, ai_log_1.formatAILogEntries)(entries));
+                await (0, clipboard_1.copyText)((0, ai_log_1.formatAILogEntries)(entries));
                 new obsidian_1.Notice(`已复制 ${entries.length} 条 AI 日志`);
             }
             catch (error) {
@@ -21951,7 +22118,7 @@ class EmailOutreachSettingTab extends obsidian_1.PluginSettingTab {
             .createEl("button", { text: "复制这条日志" })
             .addEventListener("click", async () => {
             try {
-                await copyText((0, ai_log_1.formatAILogEntry)(entry));
+                await (0, clipboard_1.copyText)((0, ai_log_1.formatAILogEntry)(entry));
                 new obsidian_1.Notice("已复制这条日志");
             }
             catch (error) {
@@ -23111,6 +23278,54 @@ class VaultAdapter {
 exports.VaultAdapter = VaultAdapter;
 
 };
+__modules["src/obsidian/website-cell.ts"] = function(module, exports, require) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.renderWebsiteCell = renderWebsiteCell;
+const obsidian_1 = require("obsidian");
+const website_1 = require("src/core/website.ts");
+const clipboard_1 = require("src/obsidian/clipboard.ts");
+/**
+ * 「官网」列单元格：地址本身是可点击的外部链接，旁边带一个复制按钮。
+ * 解析不出网址时返回 null，调用方按普通文本渲染。
+ */
+function renderWebsiteCell(value) {
+    const site = (0, website_1.parseWebsiteValue)(value);
+    if (!site)
+        return null;
+    const cell = document.createElement("span");
+    cell.className = "eo-website-cell";
+    const link = document.createElement("a");
+    link.className = "external-link eo-website-link";
+    link.href = site.href;
+    link.target = "_blank";
+    link.rel = "noopener";
+    link.textContent = site.text;
+    (0, obsidian_1.setTooltip)(link, `打开官网：${site.href}`);
+    link.addEventListener("click", (event) => {
+        event.stopPropagation();
+    });
+    cell.appendChild(link);
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.className = "eo-copy-btn";
+    (0, obsidian_1.setIcon)(copy, "copy");
+    (0, obsidian_1.setTooltip)(copy, "复制官网地址");
+    copy.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        void (0, clipboard_1.copyText)(site.href).then(() => {
+            (0, obsidian_1.setIcon)(copy, "check");
+            window.setTimeout(() => (0, obsidian_1.setIcon)(copy, "copy"), 1200);
+        }, () => {
+            new obsidian_1.Notice("复制失败，请手动选择官网地址复制");
+        });
+    });
+    cell.appendChild(copy);
+    return cell;
+}
+
+};
 __modules["src/obsidian/whatsapp-editor.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -23346,6 +23561,8 @@ const run_status_1 = require("src/core/run-status.ts");
 const columns_1 = require("src/obsidian/modals/columns.ts");
 const filter_1 = require("src/obsidian/modals/filter.ts");
 const dev_status_cell_1 = require("src/obsidian/dev-status-cell.ts");
+const website_cell_1 = require("src/obsidian/website-cell.ts");
+const website_1 = require("src/core/website.ts");
 const scroll_preserve_1 = require("src/obsidian/scroll-preserve.ts");
 const DEFAULT_COLUMNS = [
     "客户类型",
@@ -23662,11 +23879,21 @@ class WorkbenchView extends obsidian_1.ItemView {
         for (const key of keys) {
             if (key === "name")
                 continue;
+            const website = (0, website_1.isWebsiteProperty)(key);
             columns.push({
                 id: key,
                 label: key,
-                width: (0, filters_1.inferPropertyType)(records, key) === "number" ? 70 : 130,
-                render: (row) => formatCell(row.record.fm[key]),
+                width: website
+                    ? 190
+                    : (0, filters_1.inferPropertyType)(records, key) === "number"
+                        ? 70
+                        : 130,
+                render: (row) => {
+                    var _a;
+                    return website
+                        ? ((_a = (0, website_cell_1.renderWebsiteCell)(row.record.fm[key])) !== null && _a !== void 0 ? _a : formatCell(row.record.fm[key]))
+                        : formatCell(row.record.fm[key]);
+                },
             });
         }
         return columns;

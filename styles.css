@@ -476,6 +476,48 @@
 	color: var(--text-faint);
 }
 
+/* 官网列：可点击外链 + 旁边的快速复制按钮 */
+.eo-website-cell {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	width: 100%;
+	min-width: 0;
+}
+
+.eo-website-link {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.eo-copy-btn {
+	flex: 0 0 auto;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 22px;
+	height: 22px;
+	padding: 0;
+	border: none;
+	border-radius: 4px;
+	background: transparent;
+	box-shadow: none;
+	color: var(--text-muted);
+	cursor: pointer;
+}
+
+.eo-copy-btn:hover {
+	color: var(--text-accent);
+	background: var(--background-modifier-hover);
+}
+
+.eo-copy-btn svg {
+	width: 14px;
+	height: 14px;
+}
+
 /* 邮件列表：客户筛选 chip 与同邮箱待审合并开关 */
 .eo-customer-filter {
 	margin-bottom: 6px;
