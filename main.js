@@ -6451,6 +6451,8 @@ exports.isChannelUsable = isChannelUsable;
 exports.usableChannels = usableChannels;
 exports.invalidStatusOf = invalidStatusOf;
 exports.contactsWithUsableEmail = contactsWithUsableEmail;
+exports.isUsableContact = isUsableContact;
+exports.countContacts = countContacts;
 exports.isEffectiveEmail = isEffectiveEmail;
 exports.extractContactSection = extractContactSection;
 exports.stripFrontmatter = stripFrontmatter;
@@ -7101,6 +7103,21 @@ function invalidStatusOf(contact, email) {
 /** 还有可用邮箱的联系人。 */
 function contactsWithUsableEmail(contacts) {
     return contacts.filter((contact) => usableEmails(contact).length > 0);
+}
+/**
+ * 有效联系人：还有可用邮箱，或有带 `#Contact/…` 标签的渠道。
+ * 只有电话 / 链接（没有 `#Contact` 标签）的不算有效。
+ */
+function isUsableContact(contact) {
+    return (usableEmails(contact).length > 0 ||
+        usableChannels(contact).length > 0);
+}
+/** 数一份客户笔记的联系人：有效数 + 总条目数。 */
+function countContacts(contacts) {
+    return {
+        usable: contacts.filter(isUsableContact).length,
+        total: contacts.length,
+    };
 }
 /** 某个邮箱是否被标了 `#联系状态/有效沟通`。 */
 function isEffectiveEmail(contact, email) {
@@ -15653,12 +15670,12 @@ class CustomerRepo {
         var _a;
         return (_a = this.list().find((record) => record.path === path)) !== null && _a !== void 0 ? _a : null;
     }
-    /** 已缓存的联系人数量；null 表示还没读取或文件已变化。 */
+    /** 已缓存的联系人数量（有效数 + 总条目数）；null 表示还没读取或文件已变化。 */
     getContactCount(record) {
         const cached = this.contactCounts.get(record.path);
         if (!cached || cached.mtime !== record.mtime)
             return null;
-        return cached.count;
+        return cached.counts;
     }
     /** 读取并缓存一个客户的联系人数量。并发调用同一个文件时只读一次。 */
     async loadContactCount(record) {
@@ -15683,9 +15700,9 @@ class CustomerRepo {
         const content = file
             ? await this.app.vault.cachedRead(file)
             : await this.adapter.read(record.path);
-        const count = (0, contact_parser_1.parseContacts)(content).contacts.length;
-        this.contactCounts.set(record.path, { mtime: record.mtime, count });
-        return count;
+        const counts = (0, contact_parser_1.countContacts)((0, contact_parser_1.parseContacts)(content).contacts);
+        this.contactCounts.set(record.path, { mtime: record.mtime, counts });
+        return counts;
     }
     async load(record, truncateChars) {
         const file = this.adapter.getFile(record.path);
@@ -15695,7 +15712,7 @@ class CustomerRepo {
         const contacts = (0, contact_parser_1.parseContacts)(content);
         this.contactCounts.set(record.path, {
             mtime: record.mtime,
-            count: contacts.contacts.length,
+            counts: (0, contact_parser_1.countContacts)(contacts.contacts),
         });
         const contactSection = (0, contact_parser_1.extractContactSection)(content);
         let body = (0, contact_parser_1.stripFrontmatter)(content);
@@ -22718,6 +22735,7 @@ function renderCustomerTable(container, options) {
         cls: "eo-col-contacts",
         text: "联系人",
     });
+    contactsHead.setAttr("title", "数字只数有效联系人（有可用邮箱或带 #Contact 标签的渠道）；悬停看总条目数");
     const headerCells = [selectAll, contactsHead];
     for (const column of options.columns) {
         const th = headRow.createEl("th", {
@@ -22841,17 +22859,17 @@ function renderCustomerTable(container, options) {
             selectAllInput.checked = summary.checked;
             selectAllInput.indeterminate = summary.indeterminate;
         },
-        setContactCount(key, count) {
+        setContactCount(key, counts) {
             const button = contactCounts.get(key);
             if (button)
-                renderContactCount(button, count);
+                renderContactCount(button, counts);
         },
         isConnected: () => table.isConnected,
         destroy: () => resizer.destroy(),
     };
 }
-function renderContactCount(button, count, loading = false) {
-    if (count === null) {
+function renderContactCount(button, counts, loading = false) {
+    if (counts === null) {
         button.setText(loading ? "…" : "—");
         button.classList.toggle("is-loading", loading);
         button.classList.remove("is-zero");
@@ -22859,13 +22877,18 @@ function renderContactCount(button, count, loading = false) {
             button.setAttr("title", "联系人读取失败");
         return;
     }
-    button.setText(String(count));
+    button.setText(String(counts.usable));
     button.classList.remove("is-loading");
-    button.classList.toggle("is-zero", count === 0);
-    if (count === 0)
+    button.classList.toggle("is-zero", counts.usable === 0);
+    if (counts.total === 0) {
         button.setAttr("title", "没有解析到联系人，点击查看");
-    else
-        button.setAttr("title", "点击查看联系人");
+    }
+    else if (counts.usable === 0) {
+        button.setAttr("title", `没有有效联系人（共 ${counts.total} 个条目），点击查看`);
+    }
+    else {
+        button.setAttr("title", `有效 ${counts.usable} / 共 ${counts.total}，点击查看联系人`);
+    }
 }
 
 };

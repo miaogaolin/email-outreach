@@ -191,6 +191,9 @@
 }
 
 .eo-combo-option {
+	/* 列方向 flex + 固定 max-height：不锁 flex-shrink 时 overflow:hidden 会把行高压扁，
+	   候选项一多文字就叠在一起。*/
+	flex: 0 0 auto;
 	padding: 3px 6px;
 	border-radius: 4px;
 	font-size: 12px;
@@ -215,6 +218,7 @@
 }
 
 .eo-combo-empty {
+	flex: 0 0 auto;
 	padding: 3px 6px;
 	font-size: 12px;
 	color: var(--text-muted);

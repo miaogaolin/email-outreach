@@ -2,6 +2,8 @@ import {
 	parseContacts,
 	contactsWithEmail,
 	contactsWithUsableEmail,
+	countContacts,
+	isUsableContact,
 	emailStatusOf,
 	invalidStatusOf,
 	usableChannels,
@@ -479,4 +481,54 @@ test("渠道内容里不带状态标签", () => {
 	assertEqual(channel.content, "+17242639379", "content 只剩值");
 	assertEqual(channel.status, "有效沟通", "status 记在渠道上");
 	assertEqual(channel.statusTag, "#联系状态/有效沟通", "原文标签保留");
+});
+
+test("有效联系人计数：有可用邮箱或带 #Contact 标签的渠道才算", () => {
+	const result = parseContacts(`## Contact
+- Mary Gallaway 副总裁
+	- maryann@gallawaysafety.com
+	- +17242639379 #Contact/WA
+- Kim Lucas 采购
+	- kim.lucas@gallawaysafety.com #联系状态/失效
+	- +17242636507 #Contact/WA
+- Ann Lee
+	- ann@airgas.com #联系状态/不存在
+	- backup@airgas.com
+- Ben Wu
+	- ben@airgas.com #联系状态/已满
+	- wechat: ben_wx #Contact/WeChat
+- Carl Zhou
+	- carl@airgas.com #联系状态/拒收
+- Dana Fox
+	- dana@airgas.com #邮箱状态/失效
+- Evan Liu
+	- +17242630001
+	- linkedin.com/in/evan-liu
+- Fiona Ma
+	- +17242630002 #Contact/WA
+`);
+	const counts = countContacts(result.contacts);
+	// 有效：Mary（邮箱+渠道）、Kim（失效邮箱但带 #Contact/WA）、Ann（还有一个可用邮箱）、
+	// Ben（失效邮箱但带 #Contact/WeChat）、Fiona（只有 #Contact/WA）。
+	// 不算：Carl / Dana（唯一邮箱标了失效，含旧写法）、Evan（只有电话/链接，没 #Contact 标签）。
+	assertEqual(counts, { usable: 5, total: 8 }, "只数有效联系人，总数仍是条目数");
+	assertEqual(
+		result.contacts.map(isUsableContact),
+		[true, true, true, true, false, false, false, true],
+		"逐个联系人的有效判定",
+	);
+});
+
+test("有效联系人计数：没有联系人区段时都是 0", () => {
+	assertEqual(
+		countContacts(parseContacts("# 客户\n正文").contacts),
+		{ usable: 0, total: 0 },
+		"没有 Contact 区段",
+	);
+	assertEqual(
+		countContacts(parseContacts("## Contact\n").contacts),
+		{ usable: 0, total: 0 },
+		"空的 Contact 区段",
+	);
+	assertEqual(countContacts([]), { usable: 0, total: 0 }, "空数组");
 });

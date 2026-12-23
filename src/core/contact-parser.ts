@@ -750,6 +750,32 @@ export function contactsWithUsableEmail(contacts: Contact[]): Contact[] {
 	return contacts.filter((contact) => usableEmails(contact).length > 0);
 }
 
+/**
+ * 有效联系人：还有可用邮箱，或有带 `#Contact/…` 标签的渠道。
+ * 只有电话 / 链接（没有 `#Contact` 标签）的不算有效。
+ */
+export function isUsableContact(contact: Contact): boolean {
+	return (
+		usableEmails(contact).length > 0 ||
+		usableChannels(contact).length > 0
+	);
+}
+
+export interface ContactCounts {
+	/** 有效联系人数量（有可用邮箱或带 `#Contact` 标签的渠道）。 */
+	usable: number;
+	/** 解析出的联系人条目总数。 */
+	total: number;
+}
+
+/** 数一份客户笔记的联系人：有效数 + 总条目数。 */
+export function countContacts(contacts: Contact[]): ContactCounts {
+	return {
+		usable: contacts.filter(isUsableContact).length,
+		total: contacts.length,
+	};
+}
+
 /** 某个邮箱是否被标了 `#联系状态/有效沟通`。 */
 export function isEffectiveEmail(
 	contact: Contact,

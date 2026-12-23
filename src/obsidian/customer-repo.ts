@@ -1,9 +1,11 @@
 import { App, TFile } from "obsidian";
 import {
+	countContacts,
 	extractContactSection,
 	parseContacts,
 	stripFrontmatter,
 } from "../core/contact-parser";
+import type { ContactCounts } from "../core/contact-parser";
 import { normalizeDir } from "../core/filenames";
 import type { ContactParseResult, CustomerRecord } from "../core/types";
 import { VaultAdapter } from "./vault-adapter";
@@ -55,8 +57,11 @@ export class CustomerRepo {
 	private cacheKey = "";
 	private cacheTime = 0;
 	/** 联系人数量按 path + mtime 缓存，避免每次刷新工作台都重读所有客户笔记。 */
-	private contactCounts = new Map<string, { mtime: number; count: number }>();
-	private contactCountLoads = new Map<string, Promise<number>>();
+	private contactCounts = new Map<
+		string,
+		{ mtime: number; counts: ContactCounts }
+	>();
+	private contactCountLoads = new Map<string, Promise<ContactCounts>>();
 
 	constructor(
 		private app: App,
@@ -118,15 +123,15 @@ export class CustomerRepo {
 		return this.list().find((record) => record.path === path) ?? null;
 	}
 
-	/** 已缓存的联系人数量；null 表示还没读取或文件已变化。 */
-	getContactCount(record: CustomerRecord): number | null {
+	/** 已缓存的联系人数量（有效数 + 总条目数）；null 表示还没读取或文件已变化。 */
+	getContactCount(record: CustomerRecord): ContactCounts | null {
 		const cached = this.contactCounts.get(record.path);
 		if (!cached || cached.mtime !== record.mtime) return null;
-		return cached.count;
+		return cached.counts;
 	}
 
 	/** 读取并缓存一个客户的联系人数量。并发调用同一个文件时只读一次。 */
-	async loadContactCount(record: CustomerRecord): Promise<number> {
+	async loadContactCount(record: CustomerRecord): Promise<ContactCounts> {
 		const cached = this.getContactCount(record);
 		if (cached !== null) return cached;
 		// key 里带上 mtime：文件刚改过时不能复用旧内容的读取任务。
@@ -142,14 +147,16 @@ export class CustomerRepo {
 		return promise;
 	}
 
-	private async readContactCount(record: CustomerRecord): Promise<number> {
+	private async readContactCount(
+		record: CustomerRecord,
+	): Promise<ContactCounts> {
 		const file = this.adapter.getFile(record.path) as TFile | null;
 		const content = file
 			? await this.app.vault.cachedRead(file)
 			: await this.adapter.read(record.path);
-		const count = parseContacts(content).contacts.length;
-		this.contactCounts.set(record.path, { mtime: record.mtime, count });
-		return count;
+		const counts = countContacts(parseContacts(content).contacts);
+		this.contactCounts.set(record.path, { mtime: record.mtime, counts });
+		return counts;
 	}
 
 	async load(
@@ -163,7 +170,7 @@ export class CustomerRepo {
 		const contacts = parseContacts(content);
 		this.contactCounts.set(record.path, {
 			mtime: record.mtime,
-			count: contacts.contacts.length,
+			counts: countContacts(contacts.contacts),
 		});
 		const contactSection = extractContactSection(content);
 		let body = stripFrontmatter(content);

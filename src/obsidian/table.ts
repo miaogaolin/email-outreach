@@ -1,4 +1,5 @@
 import { mergeColumnWidths } from "../core/column-widths";
+import type { ContactCounts } from "../core/contact-parser";
 import { selectionSummary } from "../core/selection";
 import type { CustomerRecord } from "../core/types";
 import { attachColumnResize } from "./column-resize";
@@ -25,7 +26,7 @@ export interface CustomerColumn {
 export interface CustomerTableHandle {
 	updateSelection(selected: Set<string>): void;
 	/** null 表示读取失败（显示「—」）；初始未加载时显示「…」。 */
-	setContactCount(key: string, count: number | null): void;
+	setContactCount(key: string, counts: ContactCounts | null): void;
 	isConnected(): boolean;
 	/** 表格即将移除时调用：断开列宽 ResizeObserver。 */
 	destroy(): void;
@@ -37,8 +38,8 @@ export interface CustomerTableOptions {
 	selected: Set<string>;
 	onToggle: (key: string, checked: boolean) => void;
 	onToggleAll: (checked: boolean) => void;
-	/** 联系人数量；null 表示还没读取完成。 */
-	contactCount: (row: CustomerRow) => number | null;
+	/** 联系人数量（有效数 + 总条目数）；null 表示还没读取完成。 */
+	contactCount: (row: CustomerRow) => ContactCounts | null;
 	onOpenContacts: (row: CustomerRow) => void;
 	sort?: { columnId: string; dir: 1 | -1 } | null;
 	onSort?: (columnId: string) => void;
@@ -92,6 +93,10 @@ export function renderCustomerTable(
 		cls: "eo-col-contacts",
 		text: "联系人",
 	});
+	contactsHead.setAttr(
+		"title",
+		"数字只数有效联系人（有可用邮箱或带 #Contact 标签的渠道）；悬停看总条目数",
+	);
 
 	const headerCells: HTMLElement[] = [selectAll, contactsHead];
 	for (const column of options.columns) {
@@ -218,9 +223,9 @@ export function renderCustomerTable(
 			selectAllInput.checked = summary.checked;
 			selectAllInput.indeterminate = summary.indeterminate;
 		},
-		setContactCount(key: string, count: number | null): void {
+		setContactCount(key: string, counts: ContactCounts | null): void {
 			const button = contactCounts.get(key);
-			if (button) renderContactCount(button, count);
+			if (button) renderContactCount(button, counts);
 		},
 		isConnected: () => table.isConnected,
 		destroy: () => resizer.destroy(),
@@ -229,19 +234,30 @@ export function renderCustomerTable(
 
 function renderContactCount(
 	button: HTMLButtonElement,
-	count: number | null,
+	counts: ContactCounts | null,
 	loading = false,
 ): void {
-	if (count === null) {
+	if (counts === null) {
 		button.setText(loading ? "…" : "—");
 		button.classList.toggle("is-loading", loading);
 		button.classList.remove("is-zero");
 		if (!loading) button.setAttr("title", "联系人读取失败");
 		return;
 	}
-	button.setText(String(count));
+	button.setText(String(counts.usable));
 	button.classList.remove("is-loading");
-	button.classList.toggle("is-zero", count === 0);
-	if (count === 0) button.setAttr("title", "没有解析到联系人，点击查看");
-	else button.setAttr("title", "点击查看联系人");
+	button.classList.toggle("is-zero", counts.usable === 0);
+	if (counts.total === 0) {
+		button.setAttr("title", "没有解析到联系人，点击查看");
+	} else if (counts.usable === 0) {
+		button.setAttr(
+			"title",
+			`没有有效联系人（共 ${counts.total} 个条目），点击查看`,
+		);
+	} else {
+		button.setAttr(
+			"title",
+			`有效 ${counts.usable} / 共 ${counts.total}，点击查看联系人`,
+		);
+	}
 }
