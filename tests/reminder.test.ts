@@ -384,6 +384,80 @@ test("reconcile 只修正已发送邮件的提醒", () => {
 	assertEqual(reconcileSentEmailRemindersInContent(fixed), fixed, "幂等");
 });
 
+test("提醒任务行前有 1–3 个空格时仍按顶级任务解析", () => {
+	const content = withReminders().replace(
+		"- [ ] 发送邮件给 Ron Downing(采购)",
+		"  - [ ] 发送邮件给 Ron Downing(采购)",
+	);
+	const tasks = listEmailReminderTasks(content);
+	assertEqual(tasks.length, 3, "主任务与两条渠道任务都能识别");
+	const main = tasks.find((task) => task.kind === "email" && task.emailId === "001");
+	assert(main !== undefined, "缩进的主任务能解析");
+	assertEqual(main?.checked, false, "未勾选");
+
+	const marked = markEmailReminderSentInContent(content, "001");
+	assert(
+		marked.includes("  - [x] 发送邮件给 Ron Downing(采购)"),
+		"补勾时保留原有前导空格",
+	);
+	assert(marked.includes(reminderSentMarker("001")), "写入 sent 标记");
+	assertEqual(markEmailReminderSentInContent(marked, "001"), marked, "幂等");
+});
+
+test("已发送主提醒丢了隐藏标记、行首多一个空格时仍补勾并补回标记", () => {
+	const record = parseCustomerAIFile(withReminders()).file.emails[0]!;
+	const sent = updateEmailInContent(
+		withReminders(),
+		setEmailSent(record, new Date("2026-11-17T14:30:00Z")),
+	);
+	// 复现 2026-12-24 Balmoral：标记被删、任务行首多了一个空格。
+	const broken = sent
+		.replace("<!-- eo-reminder: 001 -->\n", "")
+		.replace(
+			"- [ ] 发送邮件给 Ron Downing(采购)",
+			" - [ ] 发送邮件给 Ron Downing(采购)",
+		);
+	assert(broken.includes("<!-- eo-reminder: 001 -->") === false, "标记确实丢失");
+	assert(
+		!listEmailReminderTasks(broken).some(
+			(task) => task.kind === "email" && task.emailId === "001",
+		),
+		"复现：坏掉的主任务不在解析结果里",
+	);
+	const fixed = reconcileSentEmailRemindersInContent(broken);
+	assert(
+		fixed.includes(" - [x] 发送邮件给 Ron Downing(采购)"),
+		"已发送邮件的主任务补勾",
+	);
+	assert(fixed.includes(reminderMarker("001")), "补回邮件标记");
+	assert(fixed.includes(reminderSentMarker("001")), "补 sent 标记");
+	const task = listEmailReminderTasks(fixed).find(
+		(item) => item.kind === "email" && item.emailId === "001",
+	);
+	assert(task?.checked === true, "解析为已勾选");
+	assert(task?.done === true, "解析为已处理");
+	assert(fixed.includes("- [ ] WhatsApp 联系"), "渠道任务不误勾");
+	assert(fixed.includes("<!-- eo-reminder-contact: 001 -->"), "渠道标记保留");
+	assertEqual(reconcileSentEmailRemindersInContent(fixed), fixed, "幂等");
+});
+
+test("已发送主任务只丢了隐藏标记也能按同文件邮件标题链接认回", () => {
+	const record = parseCustomerAIFile(withReminders()).file.emails[0]!;
+	const sent = updateEmailInContent(
+		withReminders(),
+		setEmailSent(record, new Date("2026-11-17T14:30:00Z")),
+	);
+	const broken = sent.replace("<!-- eo-reminder: 001 -->\n", "");
+	const fixed = reconcileSentEmailRemindersInContent(broken);
+	const task = listEmailReminderTasks(fixed).find(
+		(item) => item.kind === "email" && item.emailId === "001",
+	);
+	assert(task?.checked === true, "按标题链接认回后补勾");
+	assert(task?.done === true, "带 sent 标记");
+	assert(fixed.includes("- [ ] WhatsApp 联系"), "渠道任务不误勾");
+	assertEqual(reconcileSentEmailRemindersInContent(fixed), fixed, "幂等");
+});
+
 test("取消勾选只影响目标任务，其他提醒保留", () => {
 	let content = withReminders();
 	content = upsertEmailRemindersInContent(

@@ -11129,8 +11129,11 @@ const wikilinks_1 = require("src/core/wikilinks.ts");
  */
 exports.REMINDER_SECTION_HEADING = "## 发送提醒";
 const SECTION_HEADING_RE = /^##\s+发送提醒\s*$/;
-const TASK_LINE_RE = /^- \[[ xX]\] /;
-const CHECKED_TASK_RE = /^- \[[xX]\] /;
+// CommonMark 允许顶级列表项前有最多 3 个空格；Reminder 插件或手工编辑
+// 偶尔会留下这种缩进（2026-12-24 Balmoral 就出现了一行一个空格）。
+// 4 个空格以上仍视为子项，不当作顶级任务。
+const TASK_LINE_RE = /^ {0,3}- \[[ xX]\] /;
+const CHECKED_TASK_RE = /^ {0,3}- \[[xX]\] /;
 const EMAIL_MARKER_PREFIX = "<!-- eo-reminder:";
 const CONTACT_MARKER_PREFIX = "<!-- eo-reminder-contact:";
 const DONE_MARKER_PREFIX = "<!-- eo-reminder-sent:";
@@ -11162,6 +11165,74 @@ function isAnyMarkerLine(line) {
     return (markerId(trimmed, EMAIL_MARKER_PREFIX) !== null ||
         markerId(trimmed, CONTACT_MARKER_PREFIX) !== null ||
         markerId(trimmed, DONE_MARKER_PREFIX) !== null);
+}
+/** 是否带「邮件/渠道任务」的关联标记（不含 sent 完成标记）。 */
+function isAssociationMarkerLine(line) {
+    const trimmed = line.trim();
+    return (markerId(trimmed, EMAIL_MARKER_PREFIX) !== null ||
+        markerId(trimmed, CONTACT_MARKER_PREFIX) !== null);
+}
+/** 去掉复选框后的任务标题。 */
+function taskTitle(line) {
+    return line.replace(TASK_LINE_RE, "").trim();
+}
+/** 是否是邮件主提醒（新格式「发送邮件给 …」或旧格式「[[客户]] · 发送邮件给 …」）。 */
+function isEmailMainTaskLine(line) {
+    const title = taskTitle(line);
+    return (/^发送(?:开发)?邮件给\s/.test(title) ||
+        /·\s*发送(?:开发)?邮件给\s/.test(title));
+}
+/** 从主任务块里的同文件标题链接 `- 邮件：[[#邮件 001 · …]]` 取邮件的 ID。 */
+function reminderEmailId(lines) {
+    for (const line of lines) {
+        const match = /^\s*[-*+]\s*邮件：\s*\[\[#邮件\s+([^\s·|\]]+)/.exec(line);
+        if (match === null || match === void 0 ? void 0 : match[1])
+            return match[1];
+    }
+    return null;
+}
+/**
+ * 给丢失了 `<!-- eo-reminder: ID -->` 的已发送邮件主提醒补回标记。
+ *
+ * 外部编辑（例如 Reminder 插件/手工）可能只留下任务正文，隐藏注释被误删，
+ * 单靠标记对账会认为这封邮件没有提醒。这里按任务标题 + 同文件邮件标题链接
+ * 认回主提醒：只认主任务（渠道任务标题是「WhatsApp 联系 …」），只认没有
+ * 任何关联标记的块，不会误改用户自己写的任务或还在等待验收的提醒。
+ */
+function adoptMarkerlessEmailReminder(content, emailId) {
+    var _a, _b;
+    const parsed = (0, ai_file_1.parseCustomerAIFile)(content);
+    const lines = parsed.file.trailing
+        ? parsed.file.trailing.split("\n")
+        : [];
+    if (lines.length === 0)
+        return content;
+    if (findMarkerRefs(lines).some((ref) => ref.kind === "email" && ref.emailId === emailId)) {
+        return content;
+    }
+    const section = findSection(lines);
+    if (!section)
+        return content;
+    for (let i = section.start + 1; i < section.end; i++) {
+        const line = (_a = lines[i]) !== null && _a !== void 0 ? _a : "";
+        if (!TASK_LINE_RE.test(line))
+            continue;
+        const end = findTaskEnd(lines, i);
+        const block = lines.slice(i, end);
+        if (!block.some(isAssociationMarkerLine) &&
+            isEmailMainTaskLine(line) &&
+            reminderEmailId(block) === emailId) {
+            let insertAt = end;
+            while (insertAt > i + 1 && ((_b = lines[insertAt - 1]) !== null && _b !== void 0 ? _b : "").trim() === "") {
+                insertAt--;
+            }
+            lines.splice(insertAt, 0, reminderMarker(emailId));
+            parsed.file.trailing = joinTrailing(lines);
+            return (0, ai_file_1.renderCustomerAIFile)(parsed.file);
+        }
+        i = end - 1;
+    }
+    return content;
 }
 function customerTarget(input) {
     return oneLine(input.customerLink) || oneLine(input.customerName) || "客户";
@@ -11633,20 +11704,23 @@ function removePendingRemindersInContent(content) {
  */
 function markEmailReminderSentInContent(content, emailId) {
     var _a, _b;
-    const parsed = (0, ai_file_1.parseCustomerAIFile)(content);
+    // 标记被外部编辑删掉时先按任务标题 + 邮件链接认回，否则已发送邮件会
+    // 因为没有 `eo-reminder: ID` 而被当成「没有提醒」静默跳过。
+    const adopted = adoptMarkerlessEmailReminder(content, emailId);
+    const parsed = (0, ai_file_1.parseCustomerAIFile)(adopted);
     const lines = parsed.file.trailing
         ? parsed.file.trailing.split("\n")
         : [];
     const doneMarker = reminderSentMarker(emailId);
     const ref = findMarkerRefs(lines).find((item) => item.kind === "email" && item.emailId === emailId);
     if (!ref)
-        return content;
+        return adopted;
     const start = findTaskStart(lines, ref.index);
     if (start < 0)
-        return content;
+        return adopted;
     let changed = false;
     if (!CHECKED_TASK_RE.test((_a = lines[start]) !== null && _a !== void 0 ? _a : "")) {
-        lines[start] = ((_b = lines[start]) !== null && _b !== void 0 ? _b : "").replace(/^- \[ \] /, "- [x] ");
+        lines[start] = ((_b = lines[start]) !== null && _b !== void 0 ? _b : "").replace(/^( {0,3})- \[ \] /, "$1- [x] ");
         changed = true;
     }
     if (!lines.some((line) => line.trim() === doneMarker)) {
@@ -11654,7 +11728,7 @@ function markEmailReminderSentInContent(content, emailId) {
         changed = true;
     }
     if (!changed)
-        return content;
+        return adopted;
     parsed.file.trailing = joinTrailing(lines);
     return (0, ai_file_1.renderCustomerAIFile)(parsed.file);
 }
@@ -11697,7 +11771,7 @@ function uncheckEmailReminderInContent(content, emailId) {
         if (start >= 0) {
             const line = (_a = lines[start]) !== null && _a !== void 0 ? _a : "";
             if (CHECKED_TASK_RE.test(line)) {
-                lines[start] = line.replace(/^- \[[xX]\] /, "- [ ] ");
+                lines[start] = line.replace(/^( {0,3})- \[[xX]\] /, "$1- [ ] ");
                 changed = true;
             }
         }
