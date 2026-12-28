@@ -816,13 +816,10 @@ export function countContactReach(contacts: Contact[]): ContactReachCounts {
 		if (channels.some((channel) => channelKey(channel.tag) === "whatsapp")) {
 			counts.whatsapp++;
 		}
-		const hasLinkedInChannel = channels.some(
-			(channel) => channelKey(channel.tag) === "linkedin",
-		);
-		const hasLinkedInLink = usableLinks(contact).some((link) =>
-			/(?:^|\/\/|\.)linkedin\.com\//i.test(link),
-		);
-		if (hasLinkedInChannel || hasLinkedInLink) counts.linkedin++;
+		// 只数显式加了 #Contact/LinkedIn 标签的联系人；普通 LinkedIn 链接不算开发对象。
+		if (channels.some((channel) => channelKey(channel.tag) === "linkedin")) {
+			counts.linkedin++;
+		}
 	}
 	return counts;
 }
