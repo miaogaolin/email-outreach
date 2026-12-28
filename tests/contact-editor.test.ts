@@ -8,6 +8,9 @@ import {
 	contactRoleOptions,
 	contactTagOptions,
 	CONTACT_TAG_OPTIONS,
+	detectLinkPlatformTag,
+	phoneChannelTagOptions,
+	phoneWhatsAppLink,
 	deleteContactFromContent,
 	emptyContactDraft,
 	renderContactBlock,
@@ -470,6 +473,91 @@ test("电话/链接/其它渠道都能标有效沟通，往返一致", () => {
 		parseContacts(`## Contact\n${rendered}\n`).contacts[0]!,
 	);
 	assertEqual(renderContactBlock(again), renderContactBlock(draft), "二次渲染一致");
+});
+
+test("电话行渠道选项：去掉不能按手机号联系的平台，保留旧冲突标签", () => {
+	const options = phoneChannelTagOptions(CONTACT_TAG_OPTIONS);
+	assert(options.includes("#Contact/WA"), "保留 WhatsApp");
+	assert(options.includes("#Contact/Telegram"), "保留 Telegram");
+	assert(options.includes("#Contact/WeChat"), "保留 WeChat");
+	assert(options.includes("#Contact/Line"), "保留 Line");
+	for (const tag of [
+		"#Contact/LinkedIn",
+		"#Contact/Facebook",
+		"#Contact/Instagram",
+		"#Contact/Email",
+	]) {
+		assert(!options.includes(tag), `电话行不应出现 ${tag}`);
+	}
+	const withCustom = phoneChannelTagOptions([
+		...CONTACT_TAG_OPTIONS,
+		"#Contact/Signal",
+	]);
+	assert(withCustom.includes("#Contact/Signal"), "自定义渠道保留");
+	const withLegacy = phoneChannelTagOptions(
+		CONTACT_TAG_OPTIONS,
+		"#Contact/LinkedIn",
+	);
+	assert(withLegacy.includes("#Contact/LinkedIn"), "旧冲突标签保留为可选项");
+	const alias = phoneChannelTagOptions(
+		CONTACT_TAG_OPTIONS,
+		"#Contact/WhatsApp",
+	);
+	assert(alias.includes("#Contact/WhatsApp"), "现有别名保留");
+});
+
+test("WhatsApp 电话验证链接只在 WA 标签且号码有效时生成", () => {
+	assertEqual(
+		phoneWhatsAppLink("+56 9 1234 5678", "#Contact/WA"),
+		"https://wa.me/56912345678",
+		"WA 标签生成 wa.me 链接",
+	);
+	assertEqual(
+		phoneWhatsAppLink("+56 9 1234 5678", "#Contact/WhatsApp"),
+		"https://wa.me/56912345678",
+		"WhatsApp 别名同样生成",
+	);
+	assertEqual(
+		phoneWhatsAppLink("+56 9 1234 5678", ""),
+		null,
+		"没有 WhatsApp 标签不生成",
+	);
+	assertEqual(
+		phoneWhatsAppLink("+56 9 1234 5678", "#Contact/Telegram"),
+		null,
+		"其它渠道不生成",
+	);
+	assertEqual(phoneWhatsAppLink("12345", "#Contact/WA"), null, "号码太短不生成");
+	assertEqual(
+		phoneWhatsAppLink("https://wa.me/56912345678", "#Contact/WA"),
+		null,
+		"链接不当作号码",
+	);
+});
+
+test("链接平台识别：常见域名命中，错误后缀与未知平台不误判", () => {
+	const cases: Array<[string, string | null]> = [
+		["https://www.linkedin.com/in/foo", "#Contact/LinkedIn"],
+		["linkedin.com/in/foo", "#Contact/LinkedIn"],
+		["https://lnkd.in/abc", "#Contact/LinkedIn"],
+		["HTTP://WWW.LINKEDIN.COM/in/foo", "#Contact/LinkedIn"],
+		["https://notlinkedin.com/in/foo", null],
+		["https://facebook.com/foo", "#Contact/Facebook"],
+		["https://fb.me/foo", "#Contact/Facebook"],
+		["https://instagram.com/foo", "#Contact/Instagram"],
+		["https://instagr.am/foo", "#Contact/Instagram"],
+		["https://t.me/foo", "#Contact/Telegram"],
+		["https://telegram.me/foo", "#Contact/Telegram"],
+		["https://wa.me/56912345678", "#Contact/WA"],
+		["https://api.whatsapp.com/send?phone=56912345678", "#Contact/WA"],
+		["https://line.me/ti/p/~foo", "#Contact/Line"],
+		["https://twitter.com/foo", null],
+		["mailto:buyer@example.com", null],
+		["", null],
+	];
+	for (const [url, expected] of cases) {
+		assertEqual(detectLinkPlatformTag(url), expected, url || "空链接");
+	}
 });
 
 test("任意一行标了有效沟通就算有效沟通，非法状态被拦住", () => {

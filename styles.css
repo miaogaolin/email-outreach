@@ -969,10 +969,14 @@ a.eo-dev-cell:focus-visible {
 }
 
 /* 联系人表单 */
+.modal:has(.eo-contact-form) {
+	width: min(720px, 92vw);
+}
+
 .eo-contact-form {
 	display: flex;
 	flex-direction: column;
-	gap: 6px;
+	gap: 10px;
 }
 
 .eo-form-field {
@@ -999,13 +1003,30 @@ a.eo-dev-cell:focus-visible {
 .eo-contact-rows {
 	display: flex;
 	flex-direction: column;
-	gap: 4px;
+	gap: 6px;
 }
 
 .eo-contact-row {
 	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding: 8px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 6px;
+	background: var(--background-secondary);
+}
+
+.eo-contact-row-main {
+	display: flex;
 	align-items: center;
 	gap: 6px;
+}
+
+.eo-contact-row-meta {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 6px 10px;
 }
 
 .eo-contact-row .eo-form-input {
@@ -1013,10 +1034,37 @@ a.eo-dev-cell:focus-visible {
 	min-width: 0;
 }
 
+.eo-tag-slot {
+	display: inline-flex;
+	align-items: center;
+	flex: 0 0 auto;
+}
+
 .eo-tag-select {
 	flex: 0 0 auto;
 	max-width: 170px;
 	font-size: 12px;
+}
+
+.eo-link-platform-toggle {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	font-size: 12px;
+	color: var(--text-muted);
+	cursor: pointer;
+	user-select: none;
+	white-space: nowrap;
+}
+
+.eo-link-platform-toggle input {
+	margin: 0;
+}
+
+.eo-contact-verify-link {
+	flex: 0 0 auto;
+	font-size: 12px;
+	white-space: nowrap;
 }
 
 .eo-contact-remove {

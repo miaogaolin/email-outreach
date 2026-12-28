@@ -52,6 +52,56 @@ test("开发状态不再同时设置原生 title 与 Obsidian tooltip", () => {
 	);
 });
 
+test("邮箱行把有效沟通与失效状态分开（复选框 + 失效状态下拉）", () => {
+	const form = readFileSync(
+		join(OBSIDIAN_SRC, "modals", "contact-form.ts"),
+		"utf8",
+	);
+	assert(
+		form.includes('statusOfTag(option.tag) !== EFFECTIVE_CONTACT_STATUS'),
+		"邮箱失效下拉不应包含有效沟通选项",
+	);
+	assert(
+		form.includes("this.statusToggle(meta, row.mark"),
+		"邮箱行有效沟通改用复选框",
+	);
+	assert(
+		form.includes("effectiveCheckbox.checked = false"),
+		"选择失效状态时要取消有效沟通勾选",
+	);
+	assert(
+		form.includes("invalidSelect.value = \"\""),
+		"勾选有效沟通时清空失效状态下拉",
+	);
+	assert(
+		!form.includes("不打状态标签") && !form.includes("打上 $"),
+		"复选框 tooltip 只说明功能，不写加标签",
+	);
+	assert(
+		form.includes("eo-contact-row-meta"),
+		"联系方式行分主行 + 控制行，避免横向拥挤",
+	);
+});
+
+test("联系人编辑里的 WhatsApp 验证链接与链接平台复选框", () => {
+	const form = readFileSync(
+		join(OBSIDIAN_SRC, "modals", "contact-form.ts"),
+		"utf8",
+	);
+	assert(form.includes("phoneWhatsAppLink("), "电话行使用 wa.me 验证链接");
+	assert(form.includes("验证 WhatsApp"), "显示人工验证入口");
+	assert(form.includes("phoneChannelTagOptions("), "电话行过滤不适用渠道");
+	assert(form.includes("detectLinkPlatformTag("), "链接行识别平台");
+	assert(form.includes("eo-link-platform-toggle"), "识别出平台后使用复选框");
+	assert(
+		form.includes("label.createSpan({ text: name })"),
+		"复选框可见文字只用英文平台名",
+	);
+	assert(form.includes("setTooltip("), "中文说明放在 Obsidian tooltip");
+	assert(!form.includes("requestUrl"), "联系人编辑不发起网络请求");
+	assert(!/\bfetch\s*\(/.test(form), "不自动查询 WhatsApp");
+});
+
 test("WhatsApp 链接在渲染层生成，不写进正文", () => {
 	const main = readFileSync(join(OBSIDIAN_SRC, "main.ts"), "utf8");
 	assert(
@@ -96,6 +146,70 @@ test("WhatsApp 链接在渲染层生成，不写进正文", () => {
 	assert(
 		editor.includes('from "@codemirror/view"'),
 		"编辑器扩展复用 Obsidian 提供的 CodeMirror",
+	);
+});
+
+test("双链入口复用 Obsidian 自带页面预览（默认 Ctrl/Cmd 悬停）", () => {
+	const main = readFileSync(join(OBSIDIAN_SRC, "main.ts"), "utf8");
+	assert(
+		main.includes("registerHoverPreviewSource(this)"),
+		"onload 应把插件注册为 Page preview 来源",
+	);
+
+	const helper = readFileSync(
+		join(OBSIDIAN_SRC, "hover-preview.ts"),
+		"utf8",
+	);
+	assert(
+		helper.includes("registerHoverLinkSource"),
+		"使用 Obsidian 原生 hover-link 来源注册",
+	);
+	assert(helper.includes("defaultMod: true"), "默认需要 Ctrl/Cmd 才预览");
+	assert(helper.includes('trigger("hover-link"'), "触发原生 hover-link 事件");
+	assert(
+		helper.includes('source: HOVER_LINK_SOURCE'),
+		"来源 ID 与注册时一致",
+	);
+
+	const workbench = readFileSync(
+		join(OBSIDIAN_SRC, "workbench-view.ts"),
+		"utf8",
+	);
+	const bases = readFileSync(join(OBSIDIAN_SRC, "bases-view.ts"), "utf8");
+	const emails = readFileSync(
+		join(OBSIDIAN_SRC, "email-list-view.ts"),
+		"utf8",
+	);
+	const bodyEditor = readFileSync(
+		join(OBSIDIAN_SRC, "body-live-editor.ts"),
+		"utf8",
+	);
+	for (const [name, source] of [
+		["工作台", workbench],
+		["Bases 工作台", bases],
+		["邮件列表", emails],
+		["审核弹窗正文", bodyEditor],
+	] as const) {
+		assert(
+			source.includes("attachInternalLinkHoverPreview"),
+			`${name}应绑定双链悬停预览`,
+		);
+	}
+	assert(
+		workbench.includes('link.setAttribute("data-href", row.record.path)'),
+		"工作台客户列提供 data-href",
+	);
+	assert(
+		bases.includes('link.setAttribute("data-href", row.record.path)'),
+		"Bases 客户列提供 data-href",
+	);
+	assert(
+		emails.includes('"data-href": row.customerLink'),
+		"邮件列表客户列提供 data-href",
+	);
+	assert(
+		bodyEditor.includes('anchor.setAttribute("data-href", this.openPath)'),
+		"审核弹窗里的双链 widget 提供 data-href",
 	);
 });
 

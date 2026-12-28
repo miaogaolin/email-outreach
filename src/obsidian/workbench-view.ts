@@ -1,4 +1,10 @@
-import { ItemView, type App, type WorkspaceLeaf } from "obsidian";
+import {
+	ItemView,
+	type App,
+	type HoverParent,
+	type HoverPopover,
+	type WorkspaceLeaf,
+} from "obsidian";
 import {
 	applyFilters,
 	collectPropertyKeys,
@@ -26,6 +32,10 @@ import { renderWebsiteCell } from "./website-cell";
 import { isWebsiteProperty } from "../core/website";
 import { captureViewScroll, restoreViewScroll } from "./scroll-preserve";
 import { filterCustomersBySearch } from "../core/workbench-search";
+import {
+	attachInternalLinkHoverPreview,
+	closeHoverPreview,
+} from "./hover-preview";
 
 const DEFAULT_COLUMNS = [
 	"客户类型",
@@ -59,7 +69,9 @@ function compareValues(a: unknown, b: unknown): number {
 	return left.localeCompare(right, "zh-CN");
 }
 
-export class WorkbenchView extends ItemView {
+export class WorkbenchView extends ItemView implements HoverParent {
+	hoverPopover: HoverPopover | null = null;
+	private disposeHoverPreview: (() => void) | null = null;
 	private appRef: App;
 	private plugin: OutreachPluginApi;
 	private sortState: { key: string; dir: 1 | -1 } | null;
@@ -92,6 +104,11 @@ export class WorkbenchView extends ItemView {
 	}
 
 	async onOpen(): Promise<void> {
+		this.disposeHoverPreview = attachInternalLinkHoverPreview(
+			this.contentEl,
+			this.app,
+			this,
+		);
 		this.render();
 		// 首次启动时 AI 开发信息文件可能还没读完：先画一版，读完再重绘，
 		// 否则「开发状态」会短暂全部显示「从未」。
@@ -100,6 +117,9 @@ export class WorkbenchView extends ItemView {
 
 	async onClose(): Promise<void> {
 		// 视图关闭后不再往已销毁的表格里补数据。
+		this.disposeHoverPreview?.();
+		this.disposeHoverPreview = null;
+		closeHoverPreview(this);
 		this.renderToken++;
 		this.tableHandle?.destroy();
 		this.tableHandle = null;
@@ -409,6 +429,7 @@ export class WorkbenchView extends ItemView {
 					link.textContent = row.name;
 					link.className = "internal-link";
 					link.href = "#";
+					link.setAttribute("data-href", row.record.path);
 					link.addEventListener("click", (event) => {
 						event.preventDefault();
 						event.stopPropagation();

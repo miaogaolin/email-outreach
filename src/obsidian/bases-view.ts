@@ -1,4 +1,4 @@
-import type { App, TFile } from "obsidian";
+import type { App, HoverParent, TFile } from "obsidian";
 import { isExcluded } from "../core/filters";
 import {
 	matchesGenerationFilter,
@@ -23,6 +23,7 @@ import { DEV_STATUS_COLUMN_ID, renderDevStatusCell } from "./dev-status-cell";
 import { renderWebsiteCell } from "./website-cell";
 import { isWebsiteProperty } from "../core/website";
 import { captureViewScroll, restoreViewScroll } from "./scroll-preserve";
+import { attachInternalLinkHoverPreview } from "./hover-preview";
 
 export const BASES_VIEW_TYPE = "email-outreach-customers";
 export const BASES_VIEW_NAME = "Email Outreach 客户工作台";
@@ -196,6 +197,7 @@ function renderBasesRoot(
 					link.textContent = row.name;
 					link.className = "internal-link";
 					link.href = "#";
+					link.setAttribute("data-href", row.record.path);
 					link.addEventListener("click", (event) => {
 						event.preventDefault();
 						event.stopPropagation();
@@ -537,6 +539,11 @@ export function registerBasesView(
 		) {
 			super(controller);
 			this.rootEl = parentEl.createDiv({ cls: "eo-bases-host" });
+			const app = this.pluginApi.app;
+			const hoverParent =
+				(app as unknown as { renderContext?: HoverParent }).renderContext ??
+				{ hoverPopover: null };
+			attachInternalLinkHoverPreview(this.rootEl, app, hoverParent);
 			liveBasesViews.add(this);
 			renderBasesRoot(
 				this.rootEl,

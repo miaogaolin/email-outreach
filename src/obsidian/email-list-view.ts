@@ -1,4 +1,10 @@
-import { ItemView, Notice, type WorkspaceLeaf } from "obsidian";
+import {
+	ItemView,
+	Notice,
+	type HoverParent,
+	type HoverPopover,
+	type WorkspaceLeaf,
+} from "obsidian";
 import {
 	emailAttachments,
 	emailDisplayStatus,
@@ -27,6 +33,10 @@ import {
 } from "./column-resize";
 import { confirm } from "./modals/confirm";
 import { PreviewController } from "./preview-popover";
+import {
+	attachInternalLinkHoverPreview,
+	closeHoverPreview,
+} from "./hover-preview";
 import { captureViewScroll, restoreViewScroll } from "./scroll-preserve";
 
 const STATUS_LABELS: Record<EmailDisplayStatus | "all", string> = {
@@ -54,7 +64,9 @@ const EMAIL_COLUMNS = [
 	{ id: "versions", label: "版本", width: 56 },
 ] as const;
 
-export class EmailListView extends ItemView {
+export class EmailListView extends ItemView implements HoverParent {
+	hoverPopover: HoverPopover | null = null;
+	private disposeHoverPreview: (() => void) | null = null;
 	private statusFilter: EmailDisplayStatus | "all" = "all";
 	private search = "";
 	private customerFilter: EmailCustomerFilter | null = null;
@@ -101,10 +113,18 @@ export class EmailListView extends ItemView {
 	}
 
 	async onOpen(): Promise<void> {
+		this.disposeHoverPreview = attachInternalLinkHoverPreview(
+			this.contentEl,
+			this.app,
+			this,
+		);
 		await this.refresh();
 	}
 
 	async onClose(): Promise<void> {
+		this.disposeHoverPreview?.();
+		this.disposeHoverPreview = null;
+		closeHoverPreview(this);
 		this.preview.destroy();
 		this.tableResizer?.destroy();
 		this.tableResizer = null;
@@ -436,7 +456,11 @@ export class EmailListView extends ItemView {
 				const link = customerCell.createEl("a", {
 					cls: "internal-link",
 					text: row.customerName || row.customerLink,
-					attr: { href: "#", "data-href": row.customerLink },
+					attr: {
+						href: "#",
+						"data-href": row.customerLink,
+						"data-source-path": row.filePath,
+					},
 				});
 				link.setAttr("title", `打开客户：${row.customerLink}`);
 				link.addEventListener("click", (event) => {

@@ -6,7 +6,7 @@ import {
 	WidgetType,
 } from "@codemirror/view";
 import type { DecorationSet, ViewUpdate } from "@codemirror/view";
-import { App, TFile } from "obsidian";
+import { TFile, type App, type HoverParent } from "obsidian";
 import {
 	extractBodyWikiLinks,
 	type BodyWikiLinkRef,
@@ -16,6 +16,10 @@ import { isImagePath } from "../core/mime-types";
 import { suggestPaths, type PathEntry } from "../core/path-suggest";
 import { wikiLinkTokenAt } from "../core/body-links";
 import { vaultPathEntries } from "./path-suggest";
+import {
+	attachInternalLinkHoverPreview,
+	closeHoverPreview,
+} from "./hover-preview";
 
 export interface BodyLiveEditorOptions {
 	app: App;
@@ -160,6 +164,7 @@ class InternalLinkWidget extends WidgetType {
 			? "internal-link eo-lp-wikilink"
 			: "eo-lp-wikilink is-missing";
 		anchor.href = "#";
+		if (this.openPath) anchor.setAttribute("data-href", this.openPath);
 		anchor.textContent = this.label;
 		anchor.title = this.openPath
 			? `打开 ${this.openPath}`
@@ -264,6 +269,8 @@ export class BodyLiveEditor {
 	private tokenStart = 0;
 	private tokenEnd = 0;
 	private tokenEmbed = false;
+	private readonly hoverParent: HoverParent = { hoverPopover: null };
+	private disposeHoverPreview: (() => void) | null = null;
 
 	constructor(private readonly options: BodyLiveEditorOptions) {
 		this.root = document.createElement("div");
@@ -294,6 +301,12 @@ export class BodyLiveEditor {
 			},
 		);
 
+		this.disposeHoverPreview = attachInternalLinkHoverPreview(
+			this.root,
+			options.app,
+			this.hoverParent,
+			{ sourcePath: options.sourcePath },
+		);
 		this.view = new EditorView({
 			parent: this.root,
 			state: EditorState.create({
@@ -350,6 +363,9 @@ export class BodyLiveEditor {
 	}
 
 	destroy(): void {
+		this.disposeHoverPreview?.();
+		this.disposeHoverPreview = null;
+		closeHoverPreview(this.hoverParent);
 		this.hideSuggestions();
 		this.view.destroy();
 		this.root.remove();

@@ -1,8 +1,11 @@
-import { App, Modal } from "obsidian";
-import { channelDisplayLabel } from "../../core/channel-labels";
+import { App, Modal, setTooltip } from "obsidian";
+import { channelDisplayLabel, channelKey } from "../../core/channel-labels";
 import { CONTACT_NAME_OPTIONS } from "../../core/contact-name";
 import { buildCombo } from "../combo-input";
 import {
+	detectLinkPlatformTag,
+	phoneChannelTagOptions,
+	phoneWhatsAppLink,
 	validateContactDraft,
 	type ContactChannelDraft,
 	type ContactDraft,
@@ -11,7 +14,9 @@ import {
 } from "../../core/contact-editor";
 import {
 	CONTACT_STATUS_OPTIONS,
-	CONTACT_STATUS_OPTIONS_EFFECTIVE,
+	EFFECTIVE_CONTACT_STATUS,
+	statusOfTag,
+	tagOfStatus,
 } from "../../core/contact-status";
 
 export interface ContactFormOptions {
@@ -145,13 +150,13 @@ export class ContactFormModal extends Modal {
 		return combo.input;
 	}
 
-	/** 邮箱：每行一个输入框 + 状态下拉（无标记 / 有效沟通 / 失效 / 不存在 / 已满 / 拒收）。 */
+	/** 邮箱：每行一个输入框 + 失效状态下拉（无标记 / 失效 / 不存在 / 已满 / 拒收）+ 有效沟通复选框。 */
 	private emailSection(container: HTMLElement): HTMLElement {
 		const wrap = container.createDiv({ cls: "eo-form-field" });
 		wrap.createEl("label", { text: "邮箱" });
 		wrap.createDiv({
 			cls: "eo-muted",
-			text: "标记「有效沟通」保存后会把客户进度改为 3.有效沟通；其余状态都算失效，该联系方式不会再生成、验收或发送（邮箱）。",
+			text: "勾选「有效沟通」保存后会把客户进度改为 3.有效沟通；下拉选择失效类状态（失效 / 不存在 / 已满 / 拒收）后该邮箱不会再生成、验收或发送。",
 		});
 		const rows = wrap.createDiv({ cls: "eo-contact-rows" });
 		const add = wrap.createEl("button", {
@@ -168,19 +173,17 @@ export class ContactFormModal extends Modal {
 	}
 
 	/**
-	 * 状态下拉。邮箱：无标记 / 有效沟通 / 失效 / 不存在 / 已满 / 拒收；
-	 * 电话 / 链接 / 其它渠道：只有 无标记 / 有效沟通（失效类状态只跟邮箱走）。
+	 * 邮箱失效状态下拉：无标记 / 失效 / 不存在 / 已满 / 拒收（不含有效沟通，
+	 * 那是单独的复选框）。
 	 */
 	private statusSelect(
 		line: HTMLElement,
 		value: string,
 		onChange: (value: string) => void,
-		kind: "email" | "other" = "email",
 	): HTMLSelectElement {
-		const options =
-			kind === "email"
-				? CONTACT_STATUS_OPTIONS
-				: CONTACT_STATUS_OPTIONS_EFFECTIVE;
+		const options = CONTACT_STATUS_OPTIONS.filter(
+			(option) => statusOfTag(option.tag) !== EFFECTIVE_CONTACT_STATUS,
+		);
 		const select = line.createEl("select", { cls: "eo-tag-select" });
 		for (const option of options) {
 			select.createEl("option", {
@@ -188,28 +191,65 @@ export class ContactFormModal extends Modal {
 				attr: { value: option.tag },
 			});
 		}
-		if (value && !options.some((option) => option.tag === value)) {
+		const isEffective = statusOfTag(value) === EFFECTIVE_CONTACT_STATUS;
+		if (
+			value &&
+			!isEffective &&
+			!options.some((option) => option.tag === value)
+		) {
 			select.createEl("option", { text: value, attr: { value } });
 		}
-		select.value = value;
+		select.value = isEffective ? "" : value;
 		select.addEventListener("change", () => onChange(select.value));
 		return select;
+	}
+
+	/**
+	 * 电话 / 链接 / 其它渠道只有「有效沟通」一个可选项（失效类状态只跟邮箱走），
+	 * 所以用复选框代替下拉框：勾选 = 标有效沟通，取消 = 无标记。
+	 */
+	private statusToggle(
+		line: HTMLElement,
+		value: string,
+		onChange: (value: string) => void,
+	): HTMLInputElement {
+		const effectiveTag = tagOfStatus(EFFECTIVE_CONTACT_STATUS);
+		const label = line.createEl("label", { cls: "eo-link-platform-toggle" });
+		const checkbox = label.createEl("input", { type: "checkbox" });
+		label.createSpan({ text: "有效沟通" });
+		setTooltip(
+			label,
+			"勾选表示这个联系方式可以联系（有效沟通），保存后客户进度会改为 3.有效沟通；取消勾选表示未确认可以联系。",
+		);
+		checkbox.checked = statusOfTag(value) === EFFECTIVE_CONTACT_STATUS;
+		checkbox.addEventListener("change", () => {
+			onChange(checkbox.checked ? effectiveTag : "");
+		});
+		return checkbox;
 	}
 
 	private renderEmailRows(rowsEl: HTMLElement): void {
 		rowsEl.empty();
 		this.draft.emails.forEach((row: ContactEmailDraft, index: number) => {
 			const line = rowsEl.createDiv({ cls: "eo-contact-row" });
-			const input = line.createEl("input", { cls: "eo-form-input", type: "text" });
+			const main = line.createDiv({ cls: "eo-contact-row-main" });
+			const input = main.createEl("input", { cls: "eo-form-input", type: "text" });
 			input.value = row.value;
 			input.placeholder = "buyer@example.com";
 			input.addEventListener("input", () => {
 				this.draft.emails[index]!.value = input.value;
 			});
-			this.statusSelect(line, row.mark, (value) => {
+			const meta = line.createDiv({ cls: "eo-contact-row-meta" });
+			let effectiveCheckbox!: HTMLInputElement;
+			const invalidSelect = this.statusSelect(meta, row.mark, (value) => {
 				this.draft.emails[index]!.mark = value;
+				if (value !== "") effectiveCheckbox.checked = false;
 			});
-			const remove = line.createEl("button", {
+			effectiveCheckbox = this.statusToggle(meta, row.mark, (value) => {
+				this.draft.emails[index]!.mark = value;
+				if (value !== "") invalidSelect.value = "";
+			});
+			const remove = main.createEl("button", {
 				cls: "eo-contact-remove",
 				type: "button",
 				text: "×",
@@ -227,7 +267,7 @@ export class ContactFormModal extends Modal {
 			.filter((row) => row.value !== "");
 	}
 
-	/** 电话 / 链接：每行一个输入框 + 渠道标签下拉框（可不选）+ 状态下拉。 */
+	/** 电话 / 链接：每行一个输入框 + 渠道标签下拉框（可不选）+ 有效沟通复选框。 */
 	private valueSection(
 		container: HTMLElement,
 		label: string,
@@ -251,7 +291,7 @@ export class ContactFormModal extends Modal {
 		return rows;
 	}
 
-	/** 其它渠道：把归不到电话/链接的 `#Contact/...` 行也列出来，可改内容与状态。 */
+	/** 其它渠道：把归不到电话/链接的 `#Contact/...` 行也列出来，可改内容与有效沟通标记。 */
 	private extraSection(container: HTMLElement): HTMLElement {
 		const wrap = container.createDiv({ cls: "eo-form-field" });
 		wrap.createEl("label", { text: "其它渠道" });
@@ -269,7 +309,8 @@ export class ContactFormModal extends Modal {
 		this.draft.extraChannels.forEach(
 			(row: ContactChannelDraft, index: number) => {
 				const line = rowsEl.createDiv({ cls: "eo-contact-row" });
-				const input = line.createEl("input", {
+				const main = line.createDiv({ cls: "eo-contact-row-main" });
+				const input = main.createEl("input", {
 					cls: "eo-form-input",
 					type: "text",
 				});
@@ -278,19 +319,15 @@ export class ContactFormModal extends Modal {
 				input.addEventListener("input", () => {
 					this.draft.extraChannels[index]!.content = input.value;
 				});
-				line.createSpan({
+				const meta = line.createDiv({ cls: "eo-contact-row-meta" });
+				meta.createSpan({
 					cls: "eo-muted",
 					text: channelDisplayLabel(row.tag),
 				});
-				this.statusSelect(
-					line,
-					row.mark,
-					(value) => {
-						this.draft.extraChannels[index]!.mark = value;
-					},
-					"other",
-				);
-				const remove = line.createEl("button", {
+				this.statusToggle(meta, row.mark, (value) => {
+					this.draft.extraChannels[index]!.mark = value;
+				});
+				const remove = main.createEl("button", {
 					cls: "eo-contact-remove",
 					type: "button",
 					text: "×",
@@ -320,39 +357,132 @@ export class ContactFormModal extends Modal {
 		container.empty();
 		this.draft[kind].forEach((row, index) => {
 			const line = container.createDiv({ cls: "eo-contact-row" });
-			const input = line.createEl("input", { cls: "eo-form-input", type: "text" });
+			const main = line.createDiv({ cls: "eo-contact-row-main" });
+			const input = main.createEl("input", { cls: "eo-form-input", type: "text" });
 			input.value = row.value;
 			input.placeholder = this.placeholders[kind];
+			const meta = line.createDiv({ cls: "eo-contact-row-meta" });
+			const tagSlot = meta.createSpan({ cls: "eo-tag-slot" });
+			let updateTagControl = (): void => {};
+			let updateVerifyLink = (): void => {};
+
+			if (kind === "phones") {
+				const select = tagSlot.createEl("select", { cls: "eo-tag-select" });
+				select.createEl("option", { text: "无", attr: { value: "" } });
+				for (const tag of phoneChannelTagOptions(
+					this.options.tagOptions,
+					row.tag,
+				)) {
+					select.createEl("option", {
+						text: channelDisplayLabel(tag),
+						attr: { value: tag },
+					});
+				}
+				select.value = row.tag;
+				const verify = meta.createEl("a", {
+					cls: "external-link eo-contact-verify-link eo-hidden",
+					text: "验证 WhatsApp",
+					attr: { href: "#", target: "_blank", rel: "noopener" },
+				});
+				setTooltip(verify, "打开 wa.me 人工确认该号码是否有 WhatsApp 账号");
+				verify.addEventListener("click", (event) => event.stopPropagation());
+				updateVerifyLink = () => {
+					const href = phoneWhatsAppLink(row.value, row.tag);
+					if (href) {
+						verify.setAttribute("href", href);
+						verify.removeClass("eo-hidden");
+					} else {
+						verify.setAttribute("href", "#");
+						verify.addClass("eo-hidden");
+					}
+				};
+				select.addEventListener("change", () => {
+					row.tag = select.value;
+					updateVerifyLink();
+				});
+				updateVerifyLink();
+			} else {
+				let mode: "none" | "checkbox" | "select" = "none";
+				let platform: string | null = null;
+				let select: HTMLSelectElement | null = null;
+				let checkbox: HTMLInputElement | null = null;
+				const buildSelect = (): void => {
+					tagSlot.empty();
+					select = tagSlot.createEl("select", { cls: "eo-tag-select" });
+					select.createEl("option", { text: "无", attr: { value: "" } });
+					for (const tag of this.options.tagOptions) {
+						select.createEl("option", {
+							text: channelDisplayLabel(tag),
+							attr: { value: tag },
+						});
+					}
+					if (row.tag && !this.options.tagOptions.includes(row.tag)) {
+						select.createEl("option", {
+							text: channelDisplayLabel(row.tag),
+							attr: { value: row.tag },
+						});
+					}
+					select.value = row.tag;
+					select.addEventListener("change", () => {
+						row.tag = select?.value ?? "";
+					});
+					mode = "select";
+					platform = null;
+					checkbox = null;
+				};
+				const buildCheckbox = (detectedTag: string): void => {
+					tagSlot.empty();
+					if (row.tag && channelKey(row.tag) !== channelKey(detectedTag)) {
+						row.tag = "";
+					}
+					const label = tagSlot.createEl("label", {
+						cls: "eo-link-platform-toggle",
+					});
+					checkbox = label.createEl("input", { type: "checkbox" });
+					const name = channelDisplayLabel(detectedTag);
+					label.createSpan({ text: name });
+					setTooltip(
+						label,
+						`勾选表示该链接可用于 ${name} 联系（提醒与渠道破冰会用到）；取消勾选表示不归入 ${name}。`,
+					);
+					checkbox.checked =
+						row.tag !== "" &&
+						channelKey(row.tag) === channelKey(detectedTag);
+					checkbox.addEventListener("change", () => {
+						row.tag = checkbox?.checked ? detectedTag : "";
+					});
+					mode = "checkbox";
+					platform = detectedTag;
+					select = null;
+				};
+				updateTagControl = () => {
+					const detected = detectLinkPlatformTag(row.value);
+					if (detected) {
+						if (mode !== "checkbox" || platform !== detected) {
+							buildCheckbox(detected);
+						} else if (checkbox) {
+							checkbox.checked =
+								row.tag !== "" &&
+								channelKey(row.tag) === channelKey(detected);
+						}
+					} else if (mode !== "select") {
+						buildSelect();
+					} else if (select) {
+						select.value = row.tag;
+					}
+				};
+				updateTagControl();
+			}
+
 			input.addEventListener("input", () => {
-				this.draft[kind][index]!.value = input.value;
+				row.value = input.value;
+				if (kind === "phones") updateVerifyLink();
+				else updateTagControl();
 			});
-			const select = line.createEl("select", { cls: "eo-tag-select" });
-			select.createEl("option", { text: "无", attr: { value: "" } });
-			for (const tag of this.options.tagOptions) {
-				select.createEl("option", {
-					text: channelDisplayLabel(tag),
-					attr: { value: tag },
-				});
-			}
-			if (row.tag && !this.options.tagOptions.includes(row.tag)) {
-				select.createEl("option", {
-					text: channelDisplayLabel(row.tag),
-					attr: { value: row.tag },
-				});
-			}
-			select.value = row.tag;
-			select.addEventListener("change", () => {
-				this.draft[kind][index]!.tag = select.value;
+			this.statusToggle(meta, row.mark, (value) => {
+				row.mark = value;
 			});
-			this.statusSelect(
-				line,
-				row.mark,
-				(value) => {
-					this.draft[kind][index]!.mark = value;
-				},
-				"other",
-			);
-			const remove = line.createEl("button", {
+			const remove = main.createEl("button", {
 				cls: "eo-contact-remove",
 				type: "button",
 				text: "×",

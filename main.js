@@ -53,6 +53,7 @@ const customer_links_1 = require("src/obsidian/customer-links.ts");
 const status_tags_1 = require("src/obsidian/status-tags.ts");
 const email_store_1 = require("src/obsidian/email-store.ts");
 const email_list_view_1 = require("src/obsidian/email-list-view.ts");
+const hover_preview_1 = require("src/obsidian/hover-preview.ts");
 const invalid_email_index_1 = require("src/obsidian/invalid-email-index.ts");
 const knowledge_loader_1 = require("src/obsidian/knowledge-loader.ts");
 const pipeline_1 = require("src/obsidian/pipeline.ts");
@@ -102,6 +103,8 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         }
         this.registerView(WORKBENCH_VIEW_TYPE, (leaf) => new workbench_view_1.WorkbenchView(leaf, this));
         this.registerView(EMAIL_LIST_VIEW_TYPE, (leaf) => new email_list_view_1.EmailListView(leaf, this));
+        // 双链预览复用 Obsidian 自带的 Page preview（默认 Ctrl/Cmd 悬停才触发）。
+        (0, hover_preview_1.registerHoverPreviewSource)(this);
         // 渲染时给 WhatsApp 电话旁加跳转链接，不改写 Markdown 正文。
         // 阅读视图用 Markdown 后处理器，Live Preview 用 CodeMirror 扩展。
         (0, whatsapp_links_1.registerWhatsAppLinkDecorator)(this);
@@ -6154,6 +6157,9 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.draftHasEffectiveEmail = exports.CONTACT_TAG_OPTIONS = void 0;
 exports.emptyContactDraft = emptyContactDraft;
 exports.contactTagOptions = contactTagOptions;
+exports.phoneChannelTagOptions = phoneChannelTagOptions;
+exports.detectLinkPlatformTag = detectLinkPlatformTag;
+exports.phoneWhatsAppLink = phoneWhatsAppLink;
 exports.contactRoleOptions = contactRoleOptions;
 exports.statusMarkOf = statusMarkOf;
 exports.emailMarkOf = emailMarkOf;
@@ -6181,6 +6187,34 @@ exports.CONTACT_TAG_OPTIONS = [
     "#Contact/Instagram",
     "#Contact/Line",
     "#Contact/Email",
+];
+/** 电话行不能用来联系的已知渠道：LinkedIn / Facebook / Instagram / Email。 */
+const PHONE_INCOMPATIBLE_CHANNELS = new Set([
+    "linkedin",
+    "facebook",
+    "instagram",
+    "email",
+]);
+/** 链接域名 → 渠道标签；只收录固定选项里已有的平台。 */
+const LINK_PLATFORM_TAGS = [
+    { tag: "#Contact/LinkedIn", domains: ["linkedin.com", "lnkd.in"] },
+    {
+        tag: "#Contact/Facebook",
+        domains: ["facebook.com", "fb.com", "fb.me"],
+    },
+    {
+        tag: "#Contact/Instagram",
+        domains: ["instagram.com", "instagr.am"],
+    },
+    {
+        tag: "#Contact/Telegram",
+        domains: ["t.me", "telegram.me", "telegram.org"],
+    },
+    {
+        tag: "#Contact/WA",
+        domains: ["wa.me", "whatsapp.com", "api.whatsapp.com"],
+    },
+    { tag: "#Contact/Line", domains: ["line.me"] },
 ];
 function emptyContactDraft() {
     return {
@@ -6216,6 +6250,58 @@ function contactTagOptions(used = []) {
     for (const tag of used)
         push(tag);
     return out;
+}
+/**
+ * 电话行的渠道下拉选项：去掉 LinkedIn / Facebook / Instagram / Email 这些
+ * 不能通过手机号联系的渠道；旧数据里已有的冲突标签仍保留为可选项。
+ */
+function phoneChannelTagOptions(allOptions, currentTag = "") {
+    const out = allOptions.filter((tag) => {
+        const key = (0, channel_labels_1.channelKey)(tag);
+        return !key || !PHONE_INCOMPATIBLE_CHANNELS.has(key);
+    });
+    const current = currentTag.trim();
+    if (current && !out.includes(current))
+        out.push(current);
+    return out;
+}
+/** 从链接 URL 的主机名识别平台标签；识别不出返回 null。 */
+function detectLinkPlatformTag(value) {
+    const host = linkHostname(value);
+    if (!host)
+        return null;
+    for (const platform of LINK_PLATFORM_TAGS) {
+        if (platform.domains.some((domain) => host === domain || host.endsWith(`.${domain}`))) {
+            return platform.tag;
+        }
+    }
+    return null;
+}
+function linkHostname(value) {
+    const raw = value.trim();
+    if (!raw)
+        return null;
+    let candidate = raw;
+    if (candidate.startsWith("//"))
+        candidate = `https:${candidate}`;
+    else if (!/^[a-z][a-z0-9+.-]*:/i.test(candidate)) {
+        candidate = `https://${candidate}`;
+    }
+    try {
+        const url = new URL(candidate);
+        if (url.protocol !== "http:" && url.protocol !== "https:")
+            return null;
+        return url.hostname.toLowerCase().replace(/\.$/, "").replace(/^www\./, "");
+    }
+    catch (_a) {
+        return null;
+    }
+}
+/** 电话行选了 WhatsApp 渠道且号码有效时给出 wa.me 人工验证链接。 */
+function phoneWhatsAppLink(value, tag) {
+    if (!(0, channel_labels_1.isWhatsAppChannel)(tag))
+        return null;
+    return (0, channel_labels_1.whatsAppLink)(value);
 }
 /** 岗位下拉选项 = 历史选项 + 当前笔记里已存在的岗位。 */
 function contactRoleOptions(history = [], current = []) {
@@ -7524,7 +7610,7 @@ const STATUS_SUB = "(?:\\/[^\\s,，。;；:：、|()（）[\\]【】\"']+)?";
 exports.CONTACT_STATUS_TAG_RE = new RegExp(`#(?:联系状态|邮箱状态)${STATUS_SUB}`, "g");
 /** 清理文本用：新标签 + 旧写法（`#邮箱失效…` / `#有效沟通`）一起剥掉。 */
 exports.CONTACT_MARK_TAG_RE = new RegExp(`#(?:联系状态|邮箱状态|邮箱失效)${STATUS_SUB}|#有效沟通`, "g");
-/** 编辑联系人里邮箱行「状态」下拉的选项（`""` 表示不标记）。 */
+/** 编辑联系人里邮箱行状态选项（`""` 表示不标记）；有效沟通在界面上单独用复选框。 */
 exports.CONTACT_STATUS_OPTIONS = [
     { tag: "", label: "无标记" },
     {
@@ -7536,7 +7622,7 @@ exports.CONTACT_STATUS_OPTIONS = [
     { tag: `${exports.CONTACT_STATUS_TAG}/已满`, label: "失效：已满" },
     { tag: `${exports.CONTACT_STATUS_TAG}/拒收`, label: "失效：拒收" },
 ];
-/** 电话 / 链接 / 其它渠道行「状态」下拉的选项：失效只跟邮箱走，这里只有有效沟通。 */
+/** 电话 / 链接 / 其它渠道行「有效沟通」的取值：失效只跟邮箱走，这里只有无标记 / 有效沟通。 */
 exports.CONTACT_STATUS_OPTIONS_EFFECTIVE = exports.CONTACT_STATUS_OPTIONS.slice(0, 2);
 function normalizeEmailAddress(value) {
     return (value !== null && value !== void 0 ? value : "").trim().toLowerCase();
@@ -14681,6 +14767,7 @@ const dev_status_cell_1 = require("src/obsidian/dev-status-cell.ts");
 const website_cell_1 = require("src/obsidian/website-cell.ts");
 const website_1 = require("src/core/website.ts");
 const scroll_preserve_1 = require("src/obsidian/scroll-preserve.ts");
+const hover_preview_1 = require("src/obsidian/hover-preview.ts");
 exports.BASES_VIEW_TYPE = "email-outreach-customers";
 exports.BASES_VIEW_NAME = "Email Outreach 客户工作台";
 function readRecord(entry) {
@@ -14812,6 +14899,7 @@ function renderBasesRoot(root, view, plugin) {
                     link.textContent = row.name;
                     link.className = "internal-link";
                     link.href = "#";
+                    link.setAttribute("data-href", row.record.path);
                     link.addEventListener("click", (event) => {
                         event.preventDefault();
                         event.stopPropagation();
@@ -15093,10 +15181,14 @@ function registerBasesView(plugin) {
     }
     class OutreachBasesView extends BaseClass {
         constructor(controller, parentEl, pluginApi) {
+            var _a;
             super(controller);
             this.pluginApi = pluginApi;
             this.type = exports.BASES_VIEW_TYPE;
             this.rootEl = parentEl.createDiv({ cls: "eo-bases-host" });
+            const app = this.pluginApi.app;
+            const hoverParent = (_a = app.renderContext) !== null && _a !== void 0 ? _a : { hoverPopover: null };
+            (0, hover_preview_1.attachInternalLinkHoverPreview)(this.rootEl, app, hoverParent);
             liveBasesViews.add(this);
             renderBasesRoot(this.rootEl, this, this.pluginApi);
         }
@@ -15137,6 +15229,7 @@ const mime_types_1 = require("src/core/mime-types.ts");
 const path_suggest_1 = require("src/core/path-suggest.ts");
 const body_links_2 = require("src/core/body-links.ts");
 const path_suggest_2 = require("src/obsidian/path-suggest.ts");
+const hover_preview_1 = require("src/obsidian/hover-preview.ts");
 function resolveVaultFile(app, target, sourcePath) {
     const trimmed = target.trim();
     if (!trimmed)
@@ -15247,6 +15340,8 @@ class InternalLinkWidget extends view_1.WidgetType {
             ? "internal-link eo-lp-wikilink"
             : "eo-lp-wikilink is-missing";
         anchor.href = "#";
+        if (this.openPath)
+            anchor.setAttribute("data-href", this.openPath);
         anchor.textContent = this.label;
         anchor.title = this.openPath
             ? `打开 ${this.openPath}`
@@ -15336,6 +15431,8 @@ class BodyLiveEditor {
         this.tokenStart = 0;
         this.tokenEnd = 0;
         this.tokenEmbed = false;
+        this.hoverParent = { hoverPopover: null };
+        this.disposeHoverPreview = null;
         this.root = document.createElement("div");
         this.root.className = "eo-live-editor";
         this.options.parent.appendChild(this.root);
@@ -15354,6 +15451,7 @@ class BodyLiveEditor {
         }, {
             decorations: (value) => value.decorations,
         });
+        this.disposeHoverPreview = (0, hover_preview_1.attachInternalLinkHoverPreview)(this.root, options.app, this.hoverParent, { sourcePath: options.sourcePath });
         this.view = new view_1.EditorView({
             parent: this.root,
             state: state_1.EditorState.create({
@@ -15402,6 +15500,10 @@ class BodyLiveEditor {
         this.view.focus();
     }
     destroy() {
+        var _a;
+        (_a = this.disposeHoverPreview) === null || _a === void 0 ? void 0 : _a.call(this);
+        this.disposeHoverPreview = null;
+        (0, hover_preview_1.closeHoverPreview)(this.hoverParent);
         this.hideSuggestions();
         this.view.destroy();
         this.root.remove();
@@ -16953,6 +17055,7 @@ const types_1 = require("src/core/types.ts");
 const column_resize_1 = require("src/obsidian/column-resize.ts");
 const confirm_1 = require("src/obsidian/modals/confirm.ts");
 const preview_popover_1 = require("src/obsidian/preview-popover.ts");
+const hover_preview_1 = require("src/obsidian/hover-preview.ts");
 const scroll_preserve_1 = require("src/obsidian/scroll-preserve.ts");
 const STATUS_LABELS = {
     all: "全部状态",
@@ -16981,6 +17084,8 @@ class EmailListView extends obsidian_1.ItemView {
     constructor(leaf, plugin) {
         super(leaf);
         this.plugin = plugin;
+        this.hoverPopover = null;
+        this.disposeHoverPreview = null;
         this.statusFilter = "all";
         this.search = "";
         this.customerFilter = null;
@@ -17012,12 +17117,16 @@ class EmailListView extends obsidian_1.ItemView {
         return "mail";
     }
     async onOpen() {
+        this.disposeHoverPreview = (0, hover_preview_1.attachInternalLinkHoverPreview)(this.contentEl, this.app, this);
         await this.refresh();
     }
     async onClose() {
-        var _a;
+        var _a, _b;
+        (_a = this.disposeHoverPreview) === null || _a === void 0 ? void 0 : _a.call(this);
+        this.disposeHoverPreview = null;
+        (0, hover_preview_1.closeHoverPreview)(this);
         this.preview.destroy();
-        (_a = this.tableResizer) === null || _a === void 0 ? void 0 : _a.destroy();
+        (_b = this.tableResizer) === null || _b === void 0 ? void 0 : _b.destroy();
         this.tableResizer = null;
     }
     async refresh() {
@@ -17307,7 +17416,11 @@ class EmailListView extends obsidian_1.ItemView {
                 const link = customerCell.createEl("a", {
                     cls: "internal-link",
                     text: row.customerName || row.customerLink,
-                    attr: { href: "#", "data-href": row.customerLink },
+                    attr: {
+                        href: "#",
+                        "data-href": row.customerLink,
+                        "data-source-path": row.filePath,
+                    },
                 });
                 link.setAttr("title", `打开客户：${row.customerLink}`);
                 link.addEventListener("click", (event) => {
@@ -17798,6 +17911,89 @@ class EmailStore {
     }
 }
 exports.EmailStore = EmailStore;
+
+};
+__modules["src/obsidian/hover-preview.ts"] = function(module, exports, require) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.HOVER_LINK_SOURCE_DISPLAY = exports.HOVER_LINK_SOURCE = void 0;
+exports.registerHoverPreviewSource = registerHoverPreviewSource;
+exports.triggerInternalLinkPreview = triggerInternalLinkPreview;
+exports.attachInternalLinkHoverPreview = attachInternalLinkHoverPreview;
+exports.closeHoverPreview = closeHoverPreview;
+/** 与 Page preview 设置里显示的来源 ID 一致；插件的所有双链视图共用一个来源。 */
+exports.HOVER_LINK_SOURCE = "email-outreach";
+exports.HOVER_LINK_SOURCE_DISPLAY = "Email Outreach 开发邮件";
+/**
+ * 把插件注册成 Obsidian 自带「页面预览」的一个来源。
+ * defaultMod=true 与编辑器里的双链一致：默认按住 Ctrl/Cmd 悬停才预览，
+ * 用户可以在 设置 → 核心插件 → 页面预览 里单独开关这个来源。
+ */
+function registerHoverPreviewSource(plugin) {
+    plugin.registerHoverLinkSource(exports.HOVER_LINK_SOURCE, {
+        display: exports.HOVER_LINK_SOURCE_DISPLAY,
+        defaultMod: true,
+    });
+}
+function linktextOf(link) {
+    const dataHref = link.getAttribute("data-href");
+    if (dataHref && dataHref !== "#")
+        return dataHref;
+    const href = link.getAttribute("href");
+    return href && href !== "#" ? href : null;
+}
+/** 触发一次 Obsidian 原生 hover-link 事件，交给 Page preview 核心插件处理。 */
+function triggerInternalLinkPreview(app, hoverParent, event, targetEl, linktext, sourcePath = "") {
+    if (!linktext)
+        return;
+    // 与 Obsidian 自己渲染的链接保持一致：鼠标只是在链接内部移动时不重复触发。
+    const related = event.relatedTarget;
+    if (related instanceof Node && targetEl.contains(related))
+        return;
+    app.workspace.trigger("hover-link", {
+        event,
+        source: exports.HOVER_LINK_SOURCE,
+        hoverParent,
+        targetEl,
+        linktext,
+        sourcePath,
+    });
+}
+/**
+ * 监听容器内所有双链元素（`a.internal-link` / `span.internal-link`）的悬停，
+ * 用 data-href 作为预览目标；没有双链元素时什么也不做。
+ */
+function attachInternalLinkHoverPreview(container, app, hoverParent, options = {}) {
+    const onMouseOver = (event) => {
+        var _a, _b;
+        const target = event.target;
+        if (!(target instanceof Element))
+            return;
+        const link = target.closest(".internal-link");
+        if (!(link instanceof HTMLElement) || !container.contains(link))
+            return;
+        const linktext = linktextOf(link);
+        if (!linktext)
+            return;
+        const sourcePath = (_b = (_a = link.getAttribute("data-source-path")) !== null && _a !== void 0 ? _a : options.sourcePath) !== null && _b !== void 0 ? _b : "";
+        triggerInternalLinkPreview(app, hoverParent, event, link, linktext, sourcePath);
+    };
+    container.addEventListener("mouseover", onMouseOver);
+    return () => container.removeEventListener("mouseover", onMouseOver);
+}
+/** 视图/弹窗关闭时收掉当前持有着的 Page preview 浮层，避免留下悬挂预览。 */
+function closeHoverPreview(hoverParent) {
+    const popover = hoverParent.hoverPopover;
+    hoverParent.hoverPopover = null;
+    if (!popover)
+        return;
+    try {
+        popover.unload();
+    }
+    catch (_a) {
+        // Page preview 可能已经自行关闭。
+    }
+}
 
 };
 __modules["src/obsidian/imap-transport.ts"] = function(module, exports, require) {
@@ -19096,13 +19292,13 @@ class ContactFormModal extends obsidian_1.Modal {
         });
         return combo.input;
     }
-    /** 邮箱：每行一个输入框 + 状态下拉（无标记 / 有效沟通 / 失效 / 不存在 / 已满 / 拒收）。 */
+    /** 邮箱：每行一个输入框 + 失效状态下拉（无标记 / 失效 / 不存在 / 已满 / 拒收）+ 有效沟通复选框。 */
     emailSection(container) {
         const wrap = container.createDiv({ cls: "eo-form-field" });
         wrap.createEl("label", { text: "邮箱" });
         wrap.createDiv({
             cls: "eo-muted",
-            text: "标记「有效沟通」保存后会把客户进度改为 3.有效沟通；其余状态都算失效，该联系方式不会再生成、验收或发送（邮箱）。",
+            text: "勾选「有效沟通」保存后会把客户进度改为 3.有效沟通；下拉选择失效类状态（失效 / 不存在 / 已满 / 拒收）后该邮箱不会再生成、验收或发送。",
         });
         const rows = wrap.createDiv({ cls: "eo-contact-rows" });
         const add = wrap.createEl("button", {
@@ -19118,13 +19314,11 @@ class ContactFormModal extends obsidian_1.Modal {
         return rows;
     }
     /**
-     * 状态下拉。邮箱：无标记 / 有效沟通 / 失效 / 不存在 / 已满 / 拒收；
-     * 电话 / 链接 / 其它渠道：只有 无标记 / 有效沟通（失效类状态只跟邮箱走）。
+     * 邮箱失效状态下拉：无标记 / 失效 / 不存在 / 已满 / 拒收（不含有效沟通，
+     * 那是单独的复选框）。
      */
-    statusSelect(line, value, onChange, kind = "email") {
-        const options = kind === "email"
-            ? contact_status_1.CONTACT_STATUS_OPTIONS
-            : contact_status_1.CONTACT_STATUS_OPTIONS_EFFECTIVE;
+    statusSelect(line, value, onChange) {
+        const options = contact_status_1.CONTACT_STATUS_OPTIONS.filter((option) => (0, contact_status_1.statusOfTag)(option.tag) !== contact_status_1.EFFECTIVE_CONTACT_STATUS);
         const select = line.createEl("select", { cls: "eo-tag-select" });
         for (const option of options) {
             select.createEl("option", {
@@ -19132,27 +19326,56 @@ class ContactFormModal extends obsidian_1.Modal {
                 attr: { value: option.tag },
             });
         }
-        if (value && !options.some((option) => option.tag === value)) {
+        const isEffective = (0, contact_status_1.statusOfTag)(value) === contact_status_1.EFFECTIVE_CONTACT_STATUS;
+        if (value &&
+            !isEffective &&
+            !options.some((option) => option.tag === value)) {
             select.createEl("option", { text: value, attr: { value } });
         }
-        select.value = value;
+        select.value = isEffective ? "" : value;
         select.addEventListener("change", () => onChange(select.value));
         return select;
+    }
+    /**
+     * 电话 / 链接 / 其它渠道只有「有效沟通」一个可选项（失效类状态只跟邮箱走），
+     * 所以用复选框代替下拉框：勾选 = 标有效沟通，取消 = 无标记。
+     */
+    statusToggle(line, value, onChange) {
+        const effectiveTag = (0, contact_status_1.tagOfStatus)(contact_status_1.EFFECTIVE_CONTACT_STATUS);
+        const label = line.createEl("label", { cls: "eo-link-platform-toggle" });
+        const checkbox = label.createEl("input", { type: "checkbox" });
+        label.createSpan({ text: "有效沟通" });
+        (0, obsidian_1.setTooltip)(label, "勾选表示这个联系方式可以联系（有效沟通），保存后客户进度会改为 3.有效沟通；取消勾选表示未确认可以联系。");
+        checkbox.checked = (0, contact_status_1.statusOfTag)(value) === contact_status_1.EFFECTIVE_CONTACT_STATUS;
+        checkbox.addEventListener("change", () => {
+            onChange(checkbox.checked ? effectiveTag : "");
+        });
+        return checkbox;
     }
     renderEmailRows(rowsEl) {
         rowsEl.empty();
         this.draft.emails.forEach((row, index) => {
             const line = rowsEl.createDiv({ cls: "eo-contact-row" });
-            const input = line.createEl("input", { cls: "eo-form-input", type: "text" });
+            const main = line.createDiv({ cls: "eo-contact-row-main" });
+            const input = main.createEl("input", { cls: "eo-form-input", type: "text" });
             input.value = row.value;
             input.placeholder = "buyer@example.com";
             input.addEventListener("input", () => {
                 this.draft.emails[index].value = input.value;
             });
-            this.statusSelect(line, row.mark, (value) => {
+            const meta = line.createDiv({ cls: "eo-contact-row-meta" });
+            let effectiveCheckbox;
+            const invalidSelect = this.statusSelect(meta, row.mark, (value) => {
                 this.draft.emails[index].mark = value;
+                if (value !== "")
+                    effectiveCheckbox.checked = false;
             });
-            const remove = line.createEl("button", {
+            effectiveCheckbox = this.statusToggle(meta, row.mark, (value) => {
+                this.draft.emails[index].mark = value;
+                if (value !== "")
+                    invalidSelect.value = "";
+            });
+            const remove = main.createEl("button", {
                 cls: "eo-contact-remove",
                 type: "button",
                 text: "×",
@@ -19168,7 +19391,7 @@ class ContactFormModal extends obsidian_1.Modal {
             .map((row) => ({ value: row.value.trim(), mark: row.mark.trim() }))
             .filter((row) => row.value !== "");
     }
-    /** 电话 / 链接：每行一个输入框 + 渠道标签下拉框（可不选）+ 状态下拉。 */
+    /** 电话 / 链接：每行一个输入框 + 渠道标签下拉框（可不选）+ 有效沟通复选框。 */
     valueSection(container, label, kind, placeholder) {
         const wrap = container.createDiv({ cls: "eo-form-field" });
         wrap.createEl("label", { text: label });
@@ -19186,7 +19409,7 @@ class ContactFormModal extends obsidian_1.Modal {
         this.renderRows(kind, rows);
         return rows;
     }
-    /** 其它渠道：把归不到电话/链接的 `#Contact/...` 行也列出来，可改内容与状态。 */
+    /** 其它渠道：把归不到电话/链接的 `#Contact/...` 行也列出来，可改内容与有效沟通标记。 */
     extraSection(container) {
         const wrap = container.createDiv({ cls: "eo-form-field" });
         wrap.createEl("label", { text: "其它渠道" });
@@ -19202,7 +19425,8 @@ class ContactFormModal extends obsidian_1.Modal {
         rowsEl.empty();
         this.draft.extraChannels.forEach((row, index) => {
             const line = rowsEl.createDiv({ cls: "eo-contact-row" });
-            const input = line.createEl("input", {
+            const main = line.createDiv({ cls: "eo-contact-row-main" });
+            const input = main.createEl("input", {
                 cls: "eo-form-input",
                 type: "text",
             });
@@ -19211,14 +19435,15 @@ class ContactFormModal extends obsidian_1.Modal {
             input.addEventListener("input", () => {
                 this.draft.extraChannels[index].content = input.value;
             });
-            line.createSpan({
+            const meta = line.createDiv({ cls: "eo-contact-row-meta" });
+            meta.createSpan({
                 cls: "eo-muted",
                 text: (0, channel_labels_1.channelDisplayLabel)(row.tag),
             });
-            this.statusSelect(line, row.mark, (value) => {
+            this.statusToggle(meta, row.mark, (value) => {
                 this.draft.extraChannels[index].mark = value;
-            }, "other");
-            const remove = line.createEl("button", {
+            });
+            const remove = main.createEl("button", {
                 cls: "eo-contact-remove",
                 type: "button",
                 text: "×",
@@ -19245,34 +19470,132 @@ class ContactFormModal extends obsidian_1.Modal {
         container.empty();
         this.draft[kind].forEach((row, index) => {
             const line = container.createDiv({ cls: "eo-contact-row" });
-            const input = line.createEl("input", { cls: "eo-form-input", type: "text" });
+            const main = line.createDiv({ cls: "eo-contact-row-main" });
+            const input = main.createEl("input", { cls: "eo-form-input", type: "text" });
             input.value = row.value;
             input.placeholder = this.placeholders[kind];
+            const meta = line.createDiv({ cls: "eo-contact-row-meta" });
+            const tagSlot = meta.createSpan({ cls: "eo-tag-slot" });
+            let updateTagControl = () => { };
+            let updateVerifyLink = () => { };
+            if (kind === "phones") {
+                const select = tagSlot.createEl("select", { cls: "eo-tag-select" });
+                select.createEl("option", { text: "无", attr: { value: "" } });
+                for (const tag of (0, contact_editor_1.phoneChannelTagOptions)(this.options.tagOptions, row.tag)) {
+                    select.createEl("option", {
+                        text: (0, channel_labels_1.channelDisplayLabel)(tag),
+                        attr: { value: tag },
+                    });
+                }
+                select.value = row.tag;
+                const verify = meta.createEl("a", {
+                    cls: "external-link eo-contact-verify-link eo-hidden",
+                    text: "验证 WhatsApp",
+                    attr: { href: "#", target: "_blank", rel: "noopener" },
+                });
+                (0, obsidian_1.setTooltip)(verify, "打开 wa.me 人工确认该号码是否有 WhatsApp 账号");
+                verify.addEventListener("click", (event) => event.stopPropagation());
+                updateVerifyLink = () => {
+                    const href = (0, contact_editor_1.phoneWhatsAppLink)(row.value, row.tag);
+                    if (href) {
+                        verify.setAttribute("href", href);
+                        verify.removeClass("eo-hidden");
+                    }
+                    else {
+                        verify.setAttribute("href", "#");
+                        verify.addClass("eo-hidden");
+                    }
+                };
+                select.addEventListener("change", () => {
+                    row.tag = select.value;
+                    updateVerifyLink();
+                });
+                updateVerifyLink();
+            }
+            else {
+                let mode = "none";
+                let platform = null;
+                let select = null;
+                let checkbox = null;
+                const buildSelect = () => {
+                    tagSlot.empty();
+                    select = tagSlot.createEl("select", { cls: "eo-tag-select" });
+                    select.createEl("option", { text: "无", attr: { value: "" } });
+                    for (const tag of this.options.tagOptions) {
+                        select.createEl("option", {
+                            text: (0, channel_labels_1.channelDisplayLabel)(tag),
+                            attr: { value: tag },
+                        });
+                    }
+                    if (row.tag && !this.options.tagOptions.includes(row.tag)) {
+                        select.createEl("option", {
+                            text: (0, channel_labels_1.channelDisplayLabel)(row.tag),
+                            attr: { value: row.tag },
+                        });
+                    }
+                    select.value = row.tag;
+                    select.addEventListener("change", () => {
+                        var _a;
+                        row.tag = (_a = select === null || select === void 0 ? void 0 : select.value) !== null && _a !== void 0 ? _a : "";
+                    });
+                    mode = "select";
+                    platform = null;
+                    checkbox = null;
+                };
+                const buildCheckbox = (detectedTag) => {
+                    tagSlot.empty();
+                    if (row.tag && (0, channel_labels_1.channelKey)(row.tag) !== (0, channel_labels_1.channelKey)(detectedTag)) {
+                        row.tag = "";
+                    }
+                    const label = tagSlot.createEl("label", {
+                        cls: "eo-link-platform-toggle",
+                    });
+                    checkbox = label.createEl("input", { type: "checkbox" });
+                    const name = (0, channel_labels_1.channelDisplayLabel)(detectedTag);
+                    label.createSpan({ text: name });
+                    (0, obsidian_1.setTooltip)(label, `勾选表示该链接可用于 ${name} 联系（提醒与渠道破冰会用到）；取消勾选表示不归入 ${name}。`);
+                    checkbox.checked =
+                        row.tag !== "" &&
+                            (0, channel_labels_1.channelKey)(row.tag) === (0, channel_labels_1.channelKey)(detectedTag);
+                    checkbox.addEventListener("change", () => {
+                        row.tag = (checkbox === null || checkbox === void 0 ? void 0 : checkbox.checked) ? detectedTag : "";
+                    });
+                    mode = "checkbox";
+                    platform = detectedTag;
+                    select = null;
+                };
+                updateTagControl = () => {
+                    const detected = (0, contact_editor_1.detectLinkPlatformTag)(row.value);
+                    if (detected) {
+                        if (mode !== "checkbox" || platform !== detected) {
+                            buildCheckbox(detected);
+                        }
+                        else if (checkbox) {
+                            checkbox.checked =
+                                row.tag !== "" &&
+                                    (0, channel_labels_1.channelKey)(row.tag) === (0, channel_labels_1.channelKey)(detected);
+                        }
+                    }
+                    else if (mode !== "select") {
+                        buildSelect();
+                    }
+                    else if (select) {
+                        select.value = row.tag;
+                    }
+                };
+                updateTagControl();
+            }
             input.addEventListener("input", () => {
-                this.draft[kind][index].value = input.value;
+                row.value = input.value;
+                if (kind === "phones")
+                    updateVerifyLink();
+                else
+                    updateTagControl();
             });
-            const select = line.createEl("select", { cls: "eo-tag-select" });
-            select.createEl("option", { text: "无", attr: { value: "" } });
-            for (const tag of this.options.tagOptions) {
-                select.createEl("option", {
-                    text: (0, channel_labels_1.channelDisplayLabel)(tag),
-                    attr: { value: tag },
-                });
-            }
-            if (row.tag && !this.options.tagOptions.includes(row.tag)) {
-                select.createEl("option", {
-                    text: (0, channel_labels_1.channelDisplayLabel)(row.tag),
-                    attr: { value: row.tag },
-                });
-            }
-            select.value = row.tag;
-            select.addEventListener("change", () => {
-                this.draft[kind][index].tag = select.value;
+            this.statusToggle(meta, row.mark, (value) => {
+                row.mark = value;
             });
-            this.statusSelect(line, row.mark, (value) => {
-                this.draft[kind][index].mark = value;
-            }, "other");
-            const remove = line.createEl("button", {
+            const remove = main.createEl("button", {
                 cls: "eo-contact-remove",
                 type: "button",
                 text: "×",
@@ -24418,6 +24741,7 @@ const website_cell_1 = require("src/obsidian/website-cell.ts");
 const website_1 = require("src/core/website.ts");
 const scroll_preserve_1 = require("src/obsidian/scroll-preserve.ts");
 const workbench_search_1 = require("src/core/workbench-search.ts");
+const hover_preview_1 = require("src/obsidian/hover-preview.ts");
 const DEFAULT_COLUMNS = [
     "客户类型",
     "地区",
@@ -24453,6 +24777,8 @@ function compareValues(a, b) {
 class WorkbenchView extends obsidian_1.ItemView {
     constructor(leaf, plugin) {
         super(leaf);
+        this.hoverPopover = null;
+        this.disposeHoverPreview = null;
         /** 每次重绘递增；异步补联系人数量时用它丢弃过期结果。 */
         this.renderToken = 0;
         /** 常驻搜索词：只模糊匹配客户名（文件名）与官网。 */
@@ -24475,18 +24801,22 @@ class WorkbenchView extends obsidian_1.ItemView {
         return "users";
     }
     async onOpen() {
+        this.disposeHoverPreview = (0, hover_preview_1.attachInternalLinkHoverPreview)(this.contentEl, this.app, this);
         this.render();
         // 首次启动时 AI 开发信息文件可能还没读完：先画一版，读完再重绘，
         // 否则「开发状态」会短暂全部显示「从未」。
         void this.plugin.refreshEmailList().then(() => this.render());
     }
     async onClose() {
-        var _a, _b;
+        var _a, _b, _c;
         // 视图关闭后不再往已销毁的表格里补数据。
+        (_a = this.disposeHoverPreview) === null || _a === void 0 ? void 0 : _a.call(this);
+        this.disposeHoverPreview = null;
+        (0, hover_preview_1.closeHoverPreview)(this);
         this.renderToken++;
-        (_a = this.tableHandle) === null || _a === void 0 ? void 0 : _a.destroy();
+        (_b = this.tableHandle) === null || _b === void 0 ? void 0 : _b.destroy();
         this.tableHandle = null;
-        (_b = this.columnPicker) === null || _b === void 0 ? void 0 : _b.close();
+        (_c = this.columnPicker) === null || _c === void 0 ? void 0 : _c.close();
         this.columnPicker = null;
     }
     refresh() {
@@ -24753,6 +25083,7 @@ class WorkbenchView extends obsidian_1.ItemView {
                     link.textContent = row.name;
                     link.className = "internal-link";
                     link.href = "#";
+                    link.setAttribute("data-href", row.record.path);
                     link.addEventListener("click", (event) => {
                         event.preventDefault();
                         event.stopPropagation();

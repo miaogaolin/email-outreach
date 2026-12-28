@@ -1,4 +1,9 @@
-import { channelDisplayLabel } from "./channel-labels";
+import {
+	channelDisplayLabel,
+	channelKey,
+	isWhatsAppChannel,
+	whatsAppLink,
+} from "./channel-labels";
 import {
 	EFFECTIVE_CONTACT_STATUS,
 	isContactStatusTag,
@@ -26,6 +31,36 @@ export const CONTACT_TAG_OPTIONS = [
 	"#Contact/Instagram",
 	"#Contact/Line",
 	"#Contact/Email",
+];
+
+/** 电话行不能用来联系的已知渠道：LinkedIn / Facebook / Instagram / Email。 */
+const PHONE_INCOMPATIBLE_CHANNELS = new Set([
+	"linkedin",
+	"facebook",
+	"instagram",
+	"email",
+]);
+
+/** 链接域名 → 渠道标签；只收录固定选项里已有的平台。 */
+const LINK_PLATFORM_TAGS: Array<{ tag: string; domains: string[] }> = [
+	{ tag: "#Contact/LinkedIn", domains: ["linkedin.com", "lnkd.in"] },
+	{
+		tag: "#Contact/Facebook",
+		domains: ["facebook.com", "fb.com", "fb.me"],
+	},
+	{
+		tag: "#Contact/Instagram",
+		domains: ["instagram.com", "instagr.am"],
+	},
+	{
+		tag: "#Contact/Telegram",
+		domains: ["t.me", "telegram.me", "telegram.org"],
+	},
+	{
+		tag: "#Contact/WA",
+		domains: ["wa.me", "whatsapp.com", "api.whatsapp.com"],
+	},
+	{ tag: "#Contact/Line", domains: ["line.me"] },
 ];
 
 /** 电话/链接行：`tag` 为空表示不加渠道标签；`mark` 是状态标签（`#联系状态/…`）。 */
@@ -103,6 +138,62 @@ export function contactTagOptions(used: readonly string[] = []): string[] {
 	for (const tag of CONTACT_TAG_OPTIONS) push(tag);
 	for (const tag of used) push(tag);
 	return out;
+}
+
+/**
+ * 电话行的渠道下拉选项：去掉 LinkedIn / Facebook / Instagram / Email 这些
+ * 不能通过手机号联系的渠道；旧数据里已有的冲突标签仍保留为可选项。
+ */
+export function phoneChannelTagOptions(
+	allOptions: readonly string[],
+	currentTag = "",
+): string[] {
+	const out = allOptions.filter((tag) => {
+		const key = channelKey(tag);
+		return !key || !PHONE_INCOMPATIBLE_CHANNELS.has(key);
+	});
+	const current = currentTag.trim();
+	if (current && !out.includes(current)) out.push(current);
+	return out;
+}
+
+/** 从链接 URL 的主机名识别平台标签；识别不出返回 null。 */
+export function detectLinkPlatformTag(value: string): string | null {
+	const host = linkHostname(value);
+	if (!host) return null;
+	for (const platform of LINK_PLATFORM_TAGS) {
+		if (
+			platform.domains.some(
+				(domain) => host === domain || host.endsWith(`.${domain}`),
+			)
+		) {
+			return platform.tag;
+		}
+	}
+	return null;
+}
+
+function linkHostname(value: string): string | null {
+	const raw = value.trim();
+	if (!raw) return null;
+	let candidate = raw;
+	if (candidate.startsWith("//")) candidate = `https:${candidate}`;
+	else if (!/^[a-z][a-z0-9+.-]*:/i.test(candidate)) {
+		candidate = `https://${candidate}`;
+	}
+	try {
+		const url = new URL(candidate);
+		if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+		return url.hostname.toLowerCase().replace(/\.$/, "").replace(/^www\./, "");
+	} catch {
+		return null;
+	}
+}
+
+/** 电话行选了 WhatsApp 渠道且号码有效时给出 wa.me 人工验证链接。 */
+export function phoneWhatsAppLink(value: string, tag: string): string | null {
+	if (!isWhatsAppChannel(tag)) return null;
+	return whatsAppLink(value);
 }
 
 /** 岗位下拉选项 = 历史选项 + 当前笔记里已存在的岗位。 */

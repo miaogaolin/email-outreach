@@ -77,7 +77,7 @@ export const CONTACT_MARK_TAG_RE = new RegExp(
 	"g",
 );
 
-/** 编辑联系人里邮箱行「状态」下拉的选项（`""` 表示不标记）。 */
+/** 编辑联系人里邮箱行状态选项（`""` 表示不标记）；有效沟通在界面上单独用复选框。 */
 export const CONTACT_STATUS_OPTIONS: Array<{ tag: string; label: string }> = [
 	{ tag: "", label: "无标记" },
 	{
@@ -90,7 +90,7 @@ export const CONTACT_STATUS_OPTIONS: Array<{ tag: string; label: string }> = [
 	{ tag: `${CONTACT_STATUS_TAG}/拒收`, label: "失效：拒收" },
 ];
 
-/** 电话 / 链接 / 其它渠道行「状态」下拉的选项：失效只跟邮箱走，这里只有有效沟通。 */
+/** 电话 / 链接 / 其它渠道行「有效沟通」的取值：失效只跟邮箱走，这里只有无标记 / 有效沟通。 */
 export const CONTACT_STATUS_OPTIONS_EFFECTIVE = CONTACT_STATUS_OPTIONS.slice(0, 2);
 
 export function normalizeEmailAddress(value: string | null | undefined): string {

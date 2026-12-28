@@ -165,6 +165,7 @@ import { migrateAILinks } from "./customer-links";
 import { migrateContactStatusTags } from "./status-tags";
 import { EmailStore } from "./email-store";
 import { EmailListView } from "./email-list-view";
+import { registerHoverPreviewSource } from "./hover-preview";
 import { InvalidEmailIndex } from "./invalid-email-index";
 import { KnowledgeLoader } from "./knowledge-loader";
 import type { OutreachPluginApi } from "./plugin-api";
@@ -251,6 +252,8 @@ export default class EmailOutreachPlugin
 		this.registerView(EMAIL_LIST_VIEW_TYPE, (leaf: WorkspaceLeaf) =>
 			new EmailListView(leaf, this),
 		);
+		// 双链预览复用 Obsidian 自带的 Page preview（默认 Ctrl/Cmd 悬停才触发）。
+		registerHoverPreviewSource(this);
 
 		// 渲染时给 WhatsApp 电话旁加跳转链接，不改写 Markdown 正文。
 		// 阅读视图用 Markdown 后处理器，Live Preview 用 CodeMirror 扩展。
