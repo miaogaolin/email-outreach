@@ -7370,7 +7370,11 @@ function addContactReachCounts(left, right) {
         linkedin: left.linkedin + right.linkedin,
     };
 }
-/** 数联系人里可用的邮箱 / WhatsApp / LinkedIn 触达人数。 */
+/**
+ * 数联系人里可用的邮箱 / WhatsApp / LinkedIn 触达人数。
+ * 除邮箱外，只有显式带 `#Contact/...` 标签（且未失效）的渠道才算已可联系；
+ * 普通电话、普通 LinkedIn 链接没有标签时不计入，也不会被联系。
+ */
 function countContactReach(contacts) {
     const counts = emptyContactReachCounts();
     for (const contact of contacts) {
@@ -7380,7 +7384,6 @@ function countContactReach(contacts) {
         if (channels.some((channel) => (0, channel_labels_1.channelKey)(channel.tag) === "whatsapp")) {
             counts.whatsapp++;
         }
-        // 只数显式加了 #Contact/LinkedIn 标签的联系人；普通 LinkedIn 链接不算开发对象。
         if (channels.some((channel) => (0, channel_labels_1.channelKey)(channel.tag) === "linkedin")) {
             counts.linkedin++;
         }

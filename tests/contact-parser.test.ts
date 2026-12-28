@@ -591,9 +591,12 @@ test("按邮箱 / WhatsApp / 领英统计触达人数，并为 0 的渠道省略
 	- +1234567891 #联系状态/有效沟通 #Contact/WhatsApp
 - Dave
 	- linkedin.com/in/dave
+- Erin
+	- +1234567892
+	- https://linkedin.com/in/erin
 `);
 	const counts = countContactReach(result.contacts);
-	// Alice 的 LinkedIn 只是普通链接，没加 #Contact/LinkedIn 标签，不算开发对象。
+	// Alice 的 LinkedIn、Erin 的电话和 LinkedIn 都没加 #Contact 标签，不算可联系渠道。
 	assertEqual(counts, { email: 2, whatsapp: 2, linkedin: 1 }, "三类触达人数");
 	assertEqual(
 		describeContactReachCounts(counts),
