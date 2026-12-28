@@ -77,6 +77,12 @@ export interface MailSenderHost {
 		customerPath: string,
 		email: string,
 	): Promise<ContactStatusValue | null>;
+	/** 收件人是否在备注里标记了离职（含「离职」字样）。 */
+	isDepartedRecipient(
+		customerPath: string,
+		email: string,
+		contactRaw: string,
+	): Promise<boolean>;
 	/** 硬退信后给客户笔记的该邮箱行加 `#联系状态/<失效>` 标签。 */
 	markInvalidEmail(
 		customerPath: string,
@@ -234,6 +240,18 @@ export class MailSender {
 				if (invalidStatus) {
 					return await this.fail(row, trigger, "suppress", startedAt, {
 						reason: `收件邮箱 ${record.email} 已标记失效（${invalidStatus}），未发送`,
+						permanent: true,
+					});
+				}
+				if (
+					await this.host.isDepartedRecipient(
+						customerPath,
+						record.email,
+						record.contact,
+					)
+				) {
+					return await this.fail(row, trigger, "suppress", startedAt, {
+						reason: `联系人 ${record.contact} 备注已标记离职，未发送`,
 						permanent: true,
 					});
 				}

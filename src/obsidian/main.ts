@@ -25,7 +25,9 @@ import {
 	describeContactReachCounts,
 	findContactByEmail,
 	invalidStatusOf,
+	isDepartedContact,
 	parseContacts,
+	usableChannels,
 	usableEmails,
 } from "../core/contact-parser";
 import {
@@ -446,6 +448,8 @@ export default class EmailOutreachPlugin
 			},
 			invalidStatusOf: (customerPath, email) =>
 				this.invalidIndex.readStatusFromFile(customerPath, email),
+			isDepartedRecipient: (customerPath, email, contactRaw) =>
+				this.isDepartedRecipient(customerPath, email, contactRaw),
 			markInvalidEmail: (customerPath, email, kind) =>
 				this.markEmailInvalid(customerPath, email, kind),
 			notify: (message, timeout) => new Notice(message, timeout),
@@ -1729,15 +1733,22 @@ export default class EmailOutreachPlugin
 			customer,
 			Math.max(500, this.settings.truncateBodyChars),
 		);
-		const contacts = payload.contacts.contacts;
+		const allContacts = payload.contacts.contacts;
 		const focusContact = findContactByEmail(
-			contacts,
+			allContacts,
 			record.email,
 			record.contact,
 		);
+		if (focusContact && isDepartedContact(focusContact)) {
+			throw new Error("原联系人备注已标记离职，无需联系，无法重新生成");
+		}
 		if (!focusContact || usableEmails(focusContact).length === 0) {
 			throw new Error("找不到原邮件联系人的可用邮箱，无法重新生成（若邮箱被标了失效状态请先改掉标签）");
 		}
+		// 已离职联系人不出现在提示词和校验上下文里。
+		const contacts = allContacts.filter(
+			(contact) => !isDepartedContact(contact),
+		);
 		const validationContext = {
 			contactIds: new Set(contacts.map((contact) => contact.id)),
 			contactEmails: new Map(
@@ -1915,7 +1926,14 @@ export default class EmailOutreachPlugin
 		}
 
 		const contact = await this.loadContactForRow(customer, row);
-		const channels = contact?.channels ?? [];
+		if (contact && isDepartedContact(contact)) {
+			new Notice(
+				`联系人 ${contact.name || contact.raw} 备注已标记离职，无法验收；先到客户笔记改掉备注里的「离职」`,
+				10000,
+			);
+			return false;
+		}
+		const channels = contact ? usableChannels(contact) : [];
 		const channelGreetings = await this.readChannelGreetings(
 			row.filePath,
 			contact,
@@ -2249,6 +2267,26 @@ export default class EmailOutreachPlugin
 		return this.emailInvalidStatus(row) !== null;
 	}
 
+	/** 直接读客户笔记，检查收件人是否备注标记了离职（发送前权威判定）。 */
+	private async isDepartedRecipient(
+		customerPath: string,
+		email: string,
+		contactRaw: string,
+	): Promise<boolean> {
+		try {
+			const content = await this.adapter.read(customerPath);
+			const contact = findContactByEmail(
+				parseContacts(content).contacts,
+				email,
+				contactRaw,
+			);
+			return contact ? isDepartedContact(contact) : false;
+		} catch (error) {
+			console.error("[email-outreach] 读取联系人离职状态失败", customerPath, error);
+			return false;
+		}
+	}
+
 	/** 失效状态（未标记或有效沟通返回 null）；列表徒标与统计用索引，不读盘。 */
 	emailInvalidStatus(row: EmailRow): ContactStatusValue | null {
 		return this.invalidIndex.statusForCustomer(row.customerName, row.record.email);
@@ -2503,7 +2541,7 @@ export default class EmailOutreachPlugin
 							record.email,
 							record.contact,
 						);
-						const channels = contact?.channels ?? [];
+						const channels = contact ? usableChannels(contact) : [];
 						if (
 							channels.length === 0 &&
 							/^\s+- #Contact\//m.test(task.block)
@@ -3038,20 +3076,19 @@ export default class EmailOutreachPlugin
 		let unreadable = 0;
 		let parseWarnings = 0;
 		let totalContacts = 0;
+		let departedContacts = 0;
 		const invalidMarks: Array<{ status: ContactStatusValue }> = [];
 		for (const record of records) {
 			try {
 				const payload = await this.repo.load(record, 2000);
 				if (payload.contacts.headingFound) withHeading++;
-				totalContacts += payload.contacts.contacts.length;
-				if (
-					payload.contacts.contacts.some(
-						(contact) => usableEmails(contact).length > 0,
-					)
-				) {
-					withEmail++;
-				}
 				for (const contact of payload.contacts.contacts) {
+					if (isDepartedContact(contact)) {
+						departedContacts++;
+						continue;
+					}
+					totalContacts++;
+					if (usableEmails(contact).length > 0) withEmail++;
 					for (const mark of contact.statuses ?? []) {
 						if (isInvalidStatus(mark.status)) invalidMarks.push(mark);
 					}
@@ -3061,7 +3098,7 @@ export default class EmailOutreachPlugin
 				unreadable++;
 			}
 		}
-		lines.push(`[联系人] 有联系人区段 ${withHeading} 家；有可用邮箱 ${withEmail} 家；联系人条目 ${totalContacts} 个`);
+		lines.push(`[联系人] 有联系人区段 ${withHeading} 家；有可用邮箱 ${withEmail} 家；联系人条目 ${totalContacts} 个（已离职不计入 ${departedContacts} 个）`);
 		lines.push(
 			`[失效联系方式] 共 ${invalidMarks.length} 个${invalidMarks.length > 0 ? `（${summarizeInvalidStatuses(invalidMarks)}）` : ""}`,
 		);

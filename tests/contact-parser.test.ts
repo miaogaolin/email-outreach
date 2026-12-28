@@ -6,6 +6,7 @@ import {
 	countContacts,
 	describeContactReachCounts,
 	emptyContactReachCounts,
+	isDepartedContact,
 	isUsableContact,
 	emailStatusOf,
 	invalidStatusOf,
@@ -316,6 +317,20 @@ test("解析联系人行上的 #Contact 渠道标签与内容", () => {
 	assertEqual(ana.channels[1]!.content, "+12345678 #VIP", "保留同行其他说明");
 });
 
+test("同一行多个 #Contact 渠道标签：每个标签都成为一条渠道且内容不含其它标签", () => {
+	const result = parseContacts(`## Contact
+- Ana Lopez
+	- +52 55 1234 5678 #Contact/WA #Contact/WeChat
+`);
+	const contact = result.contacts[0]!;
+	assertEqual(contact.phones, ["+52 55 1234 5678"], "号码只记一次");
+	assertEqual(contact.channels.length, 2, "两个渠道");
+	assertEqual(contact.channels[0]!.tag, "#Contact/WA", "第一个标签");
+	assertEqual(contact.channels[1]!.tag, "#Contact/WeChat", "第二个标签");
+	assertEqual(contact.channels[0]!.content, "+52 55 1234 5678", "渠道内容干净");
+	assertEqual(contact.channels[1]!.content, "+52 55 1234 5678", "两个渠道共用同一行内容");
+});
+
 test("联系人块行号与区段范围", () => {
 	const result = parseContacts(`---
 地区: 美国
@@ -560,6 +575,38 @@ test("有效联系人计数：有可用邮箱或带 #Contact 标签的渠道才�
 		[true, true, true, true, false, false, false, true],
 		"逐个联系人的有效判定",
 	);
+});
+
+test("联系人备注含「离职」：不计入联系人数，没有可用联系方式", () => {
+	const result = parseContacts(`## Contact
+- Alice 采购
+	- alice@example.com
+	- +17242630001 #Contact/WA
+- Bob 采购 已离职
+	- bob@example.com
+	- +17242630002 #Contact/WA
+- Carol
+	- carol@example.com
+	- 入职日期：2020，现状：离职
+`);
+	assertEqual(result.contacts.length, 3, "仍解析出三个联系人条目");
+	const [alice, bob, carol] = result.contacts;
+	assertEqual(isDepartedContact(alice!), false, "正常联系人不是已离职");
+	assertEqual(isDepartedContact(bob!), true, "首行备注含离职");
+	assertEqual(bob!.departed, true, "解析时写入 departed 标记");
+	assertEqual(isDepartedContact(carol!), true, "子行备注含离职");
+	assertEqual(usableEmails(bob!), [], "已离职没有可用邮箱");
+	assertEqual(usablePhones(bob!), [], "已离职没有可用电话");
+	assertEqual(usableChannels(bob!), [], "已离职没有可用渠道");
+	assertEqual(isUsableContact(bob!), false, "已离职不算有效联系人");
+	assertEqual(countContacts(result.contacts), { usable: 1, total: 1 }, "有效数和总数都排除已离职");
+	assertEqual(
+		countContactReach(result.contacts),
+		{ email: 1, whatsapp: 1, linkedin: 0 },
+		"触达人数排除已离职",
+	);
+	assertEqual(contactsWithEmail(result.contacts).length, 1, "不进入发邮件列表");
+	assertEqual(contactsWithUsableEmail(result.contacts).length, 1, "不算有可用邮箱");
 });
 
 test("有效联系人计数：没有联系人区段时都是 0", () => {

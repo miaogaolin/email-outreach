@@ -1,5 +1,6 @@
 import { channelDisplayLabel, channelKey, toContactTag } from "./channel-labels";
 import { isInvalidStatus } from "./contact-status";
+import { isDepartedContact } from "./contact-parser";
 import type { Contact, ContactChannel } from "./types";
 
 /**
@@ -112,6 +113,8 @@ export function selectContactChannel(
 	configs: ChannelConfig[],
 	masterEnabled: boolean,
 ): ChosenChannel | null {
+	// 备注标记离职的联系人不联系，也不选渠道破冰。
+	if (isDepartedContact(contact)) return null;
 	const channels: ContactChannel[] = (contact.channels ?? []).filter(
 		(channel) => {
 			// 标了失效状态的渠道直接不参与选择（fail-closed），向下顺延。

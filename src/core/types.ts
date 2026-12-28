@@ -50,6 +50,8 @@ export interface Contact {
 	phones: string[];
 	links: string[];
 	notes: string[];
+	/** 备注里出现「离职」字样时为 true：不计数、不联系。 */
+	departed?: boolean;
 	/** `#Contact/...` 渠道标签与对应内容，用于验收提醒。 */
 	channels: ContactChannel[];
 	/** 1-based line number of the contact line in the customer file. */

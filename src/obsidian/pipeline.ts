@@ -1,4 +1,8 @@
-import { findContact, usableEmails } from "../core/contact-parser";
+import {
+	findContact,
+	isDepartedContact,
+	usableEmails,
+} from "../core/contact-parser";
 import {
 	buildAttachmentCatalog,
 	extractKnowledgeFileRefs,
@@ -326,10 +330,19 @@ export class Pipeline {
 			customer,
 			Math.max(500, settings.truncateBodyChars),
 		);
-		const contacts = payload.contacts.contacts;
+		const allContacts = payload.contacts.contacts;
+		const departedContacts = allContacts.filter(isDepartedContact);
+		// 备注含「离职」的联系人不计数、不生成邮件，也不参与渠道破冰。
+		const contacts = allContacts.filter((contact) => !isDepartedContact(contact));
 		const warnings = payload.contacts.warnings.map(
 			(warning) => `第 ${warning.line} 行：${warning.message}`,
 		);
+		if (departedContacts.length > 0) {
+			const names = departedContacts
+				.map((contact) => contact.name || contact.raw)
+				.join("、");
+			warnings.push(`已跳过备注标记离职的联系人：${names}`);
+		}
 		const errors: string[] = [];
 
 		const emailContacts = contacts.filter(
@@ -350,11 +363,14 @@ export class Pipeline {
 				contacts.flatMap((contact) => contact.statuses ?? []),
 			);
 			const allMarked = contacts.length > 0 && summary !== "";
-			const message = allMarked
-				? `联系人的联系方式都已标记失效（${summary}），未调用 AI`
-				: contacts.length === 0
-					? "没有解析到联系人区段，未调用 AI"
-					: "联系人没有可用的邮箱或渠道，未调用 AI";
+			const allDeparted = allContacts.length > 0 && contacts.length === 0;
+			const message = allDeparted
+				? "联系人备注都标记了离职，无需联系，未调用 AI"
+				: allMarked
+					? `联系人的联系方式都已标记失效（${summary}），未调用 AI`
+					: allContacts.length === 0
+						? "没有解析到联系人区段，未调用 AI"
+						: "联系人没有可用的邮箱或渠道，未调用 AI";
 			const status: CustomerDevStatus = {
 				kind: "no_contact",
 				customerName: customer.name,

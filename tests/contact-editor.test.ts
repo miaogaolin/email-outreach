@@ -46,8 +46,8 @@ const DRAFT: ContactDraft = {
 	note: "合伙人",
 	emails: [{ value: "don@sway-collective.com", mark: "" }],
 	phones: [
-		{ value: "16192285966", tag: "#Contact/WA", mark: "" },
-		{ value: "16190000000", tag: "", mark: "" },
+		{ value: "16192285966", tags: ["#Contact/WA"], mark: "" },
+		{ value: "16190000000", tags: [], mark: "" },
 	],
 	links: [],
 	extraChannels: [],
@@ -115,13 +115,13 @@ test("contactDraftFromContact 把已有渠道标签挂回对应电话/链接行"
 	assertEqual(first.note, "合伙人", "备注");
 	assertEqual(
 		first.links,
-		[{ value: "https://www.linkedin.com/in/collin-see-17b06a148/", tag: "", mark: "" }],
+		[{ value: "https://www.linkedin.com/in/collin-see-17b06a148/", tags: [], mark: "" }],
 		"链接行无标签",
 	);
 	const second = contactDraftFromContact(parsed.contacts[1]!);
 	assertEqual(
 		second.phones,
-		[{ value: "16192285966", tag: "#Contact/WA", mark: "" }],
+		[{ value: "16192285966", tags: ["#Contact/WA"], mark: "" }],
 		"电话带 WA 标签",
 	);
 	assertEqual(second.extraChannels, [], "没有剩余渠道");
@@ -292,7 +292,7 @@ test("validateContactDraft 拦截空姓名、非法邮箱与非法标签", () =>
 		...DRAFT,
 		name: "  ",
 		emails: [{ value: "not-an-email", mark: "" }],
-		phones: [{ value: "12345678", tag: "#WA", mark: "" }],
+		phones: [{ value: "12345678", tags: ["#WA"], mark: "" }],
 	});
 	assertEqual(errors.length, 3, "三条错误");
 	assert(errors[0]!.includes("姓名"), "姓名错误");
@@ -425,7 +425,7 @@ test("电话/链接/其它渠道都能标有效沟通，往返一致", () => {
 	const draft = contactDraftFromContact(contact);
 	assertEqual(
 		draft.phones,
-		[{ value: "+19185514828", tag: "#Contact/WA", mark: "#联系状态/有效沟通" }],
+		[{ value: "+19185514828", tags: ["#Contact/WA"], mark: "#联系状态/有效沟通" }],
 		"电话行带状态",
 	);
 	assertEqual(
@@ -433,7 +433,7 @@ test("电话/链接/其它渠道都能标有效沟通，往返一致", () => {
 		[
 			{
 				value: "https://linkedin.com/in/ron",
-				tag: "#Contact/LinkedIn",
+				tags: ["#Contact/LinkedIn"],
 				mark: "#联系状态/有效沟通",
 			},
 		],
@@ -570,7 +570,7 @@ test("任意一行标了有效沟通就算有效沟通，非法状态被拦住",
 			phones: [
 				{
 					value: "+17242639379",
-					tag: "#Contact/WA",
+					tags: ["#Contact/WA"],
 					mark: "#联系状态/有效沟通",
 				},
 			],
@@ -592,7 +592,7 @@ test("任意一行标了有效沟通就算有效沟通，非法状态被拦住",
 	const errors = validateContactDraft({
 		...base,
 		name: "Kim",
-		phones: [{ value: "+17242639379", tag: "#Contact/WA", mark: "#乱写" }],
+		phones: [{ value: "+17242639379", tags: ["#Contact/WA"], mark: "#乱写" }],
 	});
 	assert(errors.some((item) => item.includes("联系状态")), "非法状态报错");
 	// 失效类状态只跟邮箱走：电话/链接/其它渠道只能标有效沟通。
@@ -600,12 +600,12 @@ test("任意一行标了有效沟通就算有效沟通，非法状态被拦住",
 		...base,
 		name: "Kim",
 		phones: [
-			{ value: "+17242639379", tag: "#Contact/WA", mark: "#联系状态/不存在" },
+			{ value: "+17242639379", tags: ["#Contact/WA"], mark: "#联系状态/不存在" },
 		],
 		links: [
 			{
 				value: "https://linkedin.com/in/kim",
-				tag: "#Contact/LinkedIn",
+				tags: ["#Contact/LinkedIn"],
 				mark: "#联系状态/失效",
 			},
 		],
@@ -617,4 +617,68 @@ test("任意一行标了有效沟通就算有效沟通，非法状态被拦住",
 	for (const message of invalidOnPhone) {
 		assert(message.includes("邮箱"), `应说明失效只跟邮箱走：${message}`);
 	}
+});
+
+test("电话行可同时选多个渠道：渲染、解析、草稿往返一致", () => {
+	const draft: ContactDraft = {
+		...DRAFT,
+		phones: [
+			{ value: "16192285966", tags: ["#Contact/WA", "#Contact/WeChat"], mark: "" },
+		],
+	};
+	const lines = renderContactBlock(draft);
+	assertEqual(
+		lines,
+		[
+			"- Don Swope(首席运营官) 合伙人",
+			"\t- don@sway-collective.com",
+			"\t- 16192285966 #Contact/WA #Contact/WeChat",
+		],
+		"一行写多个渠道标签",
+	);
+	const contact = parseContacts(`## Contact\n${lines.join("\n")}\n`).contacts[0]!;
+	assertEqual(contact.phones, ["16192285966"], "号码仍只算一个");
+	assertEqual(
+		contact.channels.map((channel) => channel.tag),
+		["#Contact/WA", "#Contact/WeChat"],
+		"解析出两个渠道标签",
+	);
+	assertEqual(
+		contactDraftFromContact(contact).phones,
+		draft.phones,
+		"编辑回填保留多个标签",
+	);
+});
+
+test("电话多选渠道选项：按渠道键去重，当前写法优先，旧冲突标签可取消", () => {
+	const options = phoneChannelTagOptions(CONTACT_TAG_OPTIONS, [
+		"#Contact/WhatsApp",
+		"#Contact/WeChat",
+	]);
+	assert(options.includes("#Contact/WhatsApp"), "当前别名保留");
+	assert(!options.includes("#Contact/WA"), "同一渠道不重复给默认标签");
+	assert(options.includes("#Contact/WeChat"), "可同时选 WeChat");
+	const withLegacy = phoneChannelTagOptions(CONTACT_TAG_OPTIONS, [
+		"#Contact/LinkedIn",
+	]);
+	assert(withLegacy.includes("#Contact/LinkedIn"), "旧冲突标签仍可见以便取消");
+	assertEqual(
+		phoneWhatsAppLink("+56 9 1234 5678", ["#Contact/WeChat", "#Contact/WA"]),
+		"https://wa.me/56912345678",
+		"多选里含 WhatsApp 就生成验证链接",
+	);
+	const errors = validateContactDraft({
+		...DRAFT,
+		phones: [
+			{
+				value: "16192285966",
+				tags: ["#Contact/WA", "#WA"],
+				mark: "",
+			},
+		],
+	});
+	assert(
+		errors.some((item) => item.includes("#WA")),
+		"多选里的非法标签也要报错",
+	);
 });

@@ -91,6 +91,14 @@ test("联系人编辑里的 WhatsApp 验证链接与链接平台复选框", () =
 	assert(form.includes("phoneWhatsAppLink("), "电话行使用 wa.me 验证链接");
 	assert(form.includes("验证 WhatsApp"), "显示人工验证入口");
 	assert(form.includes("phoneChannelTagOptions("), "电话行过滤不适用渠道");
+	assert(
+		form.includes("eo-channel-multi"),
+		"电话行渠道支持多选（复选框）",
+	);
+	assert(
+		form.includes("phoneWhatsAppLink(row.value, row.tags)"),
+		"WhatsApp 验证链接按整行多个渠道判断",
+	);
 	assert(form.includes("detectLinkPlatformTag("), "链接行识别平台");
 	assert(form.includes("eo-link-platform-toggle"), "识别出平台后使用复选框");
 	assert(

@@ -31,6 +31,8 @@ const ROLE_LINE_RE =
 /** 一段小括号（中英文均可）；只匹配不嵌套的写法。 */
 const PAREN_GROUP_RE = /[（(]([^（）()]*)[）)]/g;
 const CJK_RE = /[\u3400-\u9fff]/;
+/** 备注里出现「离职」字样（如「已离职」）就视为已离职联系人。 */
+const DEPARTED_NOTE_RE = /离职/;
 /**
  * 括号在行中出现时，只有括号内容像职位才当成身份，避免把
  * `Alena (Ingram) Godfrey 采购` 这种名字里的中间名误判成职位。
@@ -187,10 +189,16 @@ function extractContactChannels(text: string): ContactChannel[] {
 	const status =
 		foundStatus === EFFECTIVE_CONTACT_STATUS ? foundStatus : null;
 	const statusTag = status ? foundTag : null;
-	for (const match of text.matchAll(TAG_RE)) {
-		const tag = match[0] ?? "";
-		if (!/^#Contact\b/i.test(tag)) continue;
-		const content = cleanText(text.replace(tag, " "));
+	// 同一行可以有多个渠道标签（例如一个号码既是 WhatsApp 又是 WeChat）：
+	// 每个标签都单独成一条渠道，内容 = 去掉该行所有 `#Contact/...` 标签后的说明。
+	const contactTags = [...text.matchAll(TAG_RE)]
+		.map((match) => match[0] ?? "")
+		.filter((tag) => /^#Contact\b/i.test(tag));
+	if (contactTags.length === 0) return channels;
+	const content = cleanText(
+		contactTags.reduce((rest, tag) => rest.replace(tag, " "), text),
+	);
+	for (const tag of contactTags) {
 		const key = `${tag}\u0000${content}`;
 		if (seen.has(key)) continue;
 		seen.add(key);
@@ -451,6 +459,9 @@ export function parseContacts(markdown: string): ContactParseResult {
 			phones: current.phones,
 			links: current.links,
 			notes: current.notes,
+			departed:
+				DEPARTED_NOTE_RE.test(current.raw) ||
+				current.notes.some((note) => DEPARTED_NOTE_RE.test(note)),
 			channels: current.channels,
 			line: current.line,
 			endLine: current.endLine,
@@ -666,13 +677,24 @@ export function parseContacts(markdown: string): ContactParseResult {
 	};
 }
 
-/** Contacts that can actually receive an email. */
-export function contactsWithEmail(contacts: Contact[]): Contact[] {
-	return contacts.filter((contact) => contact.emails.length > 0);
+/** 联系人是否已在备注里标记离职（备注含「离职」字样）。 */
+export function isDepartedContact(contact: Contact): boolean {
+	if (contact.departed === true) return true;
+	// 首行备注可能因为没写 `(岗位)` 而整段留在 raw 里，所以 raw 也一起看。
+	if (DEPARTED_NOTE_RE.test(contact.raw ?? "")) return true;
+	return (contact.notes ?? []).some((note) => DEPARTED_NOTE_RE.test(note));
 }
 
-/** 联系人里状态不是「失效」的邮箱，保持原顺序。 */
+/** Contacts that can actually receive an email. */
+export function contactsWithEmail(contacts: Contact[]): Contact[] {
+	return contacts.filter(
+		(contact) => !isDepartedContact(contact) && contact.emails.length > 0,
+	);
+}
+
+/** 联系人里状态不是「失效」的邮箱，保持原顺序；已离职联系人没有可用邮箱。 */
 export function usableEmails(contact: Contact): string[] {
+	if (isDepartedContact(contact)) return [];
 	const blocked = new Set(
 		(contact.statuses ?? [])
 			.filter(
@@ -706,8 +728,9 @@ export function emailStatusOf(
 	return statusOf(contact, { kind: "email", value: email ?? "" });
 }
 
-/** 状态不是「失效」的电话，保持原顺序。 */
+/** 状态不是「失效」的电话，保持原顺序；已离职联系人没有可用电话。 */
 export function usablePhones(contact: Contact): string[] {
+	if (isDepartedContact(contact)) return [];
 	const blocked = new Set(
 		(contact.statuses ?? [])
 			.filter(
@@ -720,8 +743,9 @@ export function usablePhones(contact: Contact): string[] {
 	);
 }
 
-/** 状态不是「失效」的链接，保持原顺序。 */
+/** 状态不是「失效」的链接，保持原顺序；已离职联系人没有可用链接。 */
 export function usableLinks(contact: Contact): string[] {
+	if (isDepartedContact(contact)) return [];
 	const blocked = new Set(
 		(contact.statuses ?? [])
 			.filter(
@@ -740,8 +764,9 @@ export function isChannelUsable(channel: ContactChannel): boolean {
 	return status === null ? true : !isInvalidStatus(status);
 }
 
-/** 状态不是「失效」的渠道，保持原顺序。 */
+/** 状态不是「失效」的渠道，保持原顺序；已离职联系人没有可用渠道。 */
 export function usableChannels(contact: Contact): ContactChannel[] {
+	if (isDepartedContact(contact)) return [];
 	return (contact.channels ?? []).filter(isChannelUsable);
 }
 
@@ -754,16 +779,18 @@ export function invalidStatusOf(
 	return status && isInvalidStatus(status) ? status : null;
 }
 
-/** 还有可用邮箱的联系人。 */
+/** 还有可用邮箱的联系人（已离职的排除）。 */
 export function contactsWithUsableEmail(contacts: Contact[]): Contact[] {
 	return contacts.filter((contact) => usableEmails(contact).length > 0);
 }
 
 /**
  * 有效联系人：还有可用邮箱，或有带 `#Contact/…` 标签的渠道。
- * 只有电话 / 链接（没有 `#Contact` 标签）的不算有效。
+ * 只有电话 / 链接（没有 `#Contact` 标签）的不算有效；
+ * 备注标记离职的联系人直接不算有效。
  */
 export function isUsableContact(contact: Contact): boolean {
+	if (isDepartedContact(contact)) return false;
 	return (
 		usableEmails(contact).length > 0 ||
 		usableChannels(contact).length > 0
@@ -773,15 +800,16 @@ export function isUsableContact(contact: Contact): boolean {
 export interface ContactCounts {
 	/** 有效联系人数量（有可用邮箱或带 `#Contact` 标签的渠道）。 */
 	usable: number;
-	/** 解析出的联系人条目总数。 */
+	/** 解析出的联系人条目总数（不含备注标记离职的）。 */
 	total: number;
 }
 
-/** 数一份客户笔记的联系人：有效数 + 总条目数。 */
+/** 数一份客户笔记的联系人：有效数 + 总条目数；已离职（备注含「离职」）不计入。 */
 export function countContacts(contacts: Contact[]): ContactCounts {
+	const active = contacts.filter((contact) => !isDepartedContact(contact));
 	return {
-		usable: contacts.filter(isUsableContact).length,
-		total: contacts.length,
+		usable: active.filter(isUsableContact).length,
+		total: active.length,
 	};
 }
 
@@ -815,6 +843,7 @@ export function addContactReachCounts(
 export function countContactReach(contacts: Contact[]): ContactReachCounts {
 	const counts = emptyContactReachCounts();
 	for (const contact of contacts) {
+		if (isDepartedContact(contact)) continue;
 		if (usableEmails(contact).length > 0) counts.email++;
 		const channels = usableChannels(contact);
 		if (channels.some((channel) => channelKey(channel.tag) === "whatsapp")) {

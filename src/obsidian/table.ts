@@ -94,7 +94,7 @@ export function renderCustomerTable(
 	});
 	contactsHead.setAttr(
 		"title",
-		"数字只数有效联系人（有可用邮箱或带 #Contact 标签的渠道）；悬停看总条目数",
+		"数字只数有效联系人（有可用邮箱或带 #Contact 标签的渠道）；备注含「离职」的不计入；悬停看总条目数",
 	);
 
 	const headerCells: HTMLElement[] = [selectAll, contactsHead];

@@ -265,6 +265,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
                 return (_a = customer === null || customer === void 0 ? void 0 : customer.path) !== null && _a !== void 0 ? _a : null;
             },
             invalidStatusOf: (customerPath, email) => this.invalidIndex.readStatusFromFile(customerPath, email),
+            isDepartedRecipient: (customerPath, email, contactRaw) => this.isDepartedRecipient(customerPath, email, contactRaw),
             markInvalidEmail: (customerPath, email, kind) => this.markEmailInvalid(customerPath, email, kind),
             notify: (message, timeout) => new obsidian_1.Notice(message, timeout),
             onFinished: () => {
@@ -1417,11 +1418,16 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         if (!loaded.bundle)
             throw new Error("知识库加载失败");
         const payload = await this.repo.load(customer, Math.max(500, this.settings.truncateBodyChars));
-        const contacts = payload.contacts.contacts;
-        const focusContact = (0, contact_parser_1.findContactByEmail)(contacts, record.email, record.contact);
+        const allContacts = payload.contacts.contacts;
+        const focusContact = (0, contact_parser_1.findContactByEmail)(allContacts, record.email, record.contact);
+        if (focusContact && (0, contact_parser_1.isDepartedContact)(focusContact)) {
+            throw new Error("原联系人备注已标记离职，无需联系，无法重新生成");
+        }
         if (!focusContact || (0, contact_parser_1.usableEmails)(focusContact).length === 0) {
             throw new Error("找不到原邮件联系人的可用邮箱，无法重新生成（若邮箱被标了失效状态请先改掉标签）");
         }
+        // 已离职联系人不出现在提示词和校验上下文里。
+        const contacts = allContacts.filter((contact) => !(0, contact_parser_1.isDepartedContact)(contact));
         const validationContext = {
             contactIds: new Set(contacts.map((contact) => contact.id)),
             contactEmails: new Map(contacts.map((contact) => [contact.id, (0, contact_parser_1.usableEmails)(contact)])),
@@ -1516,7 +1522,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         return true;
     }
     async acceptEmail(row, draft, options) {
-        var _a, _b, _c, _d, _e, _f, _g, _h, _j;
+        var _a, _b, _c, _d, _e, _f, _g, _h;
         const propertyName = this.settings.linkPropertyName || "AI开发信息";
         const aiFile = await this.reloadAIFile(row.filePath);
         const link = (_a = aiFile === null || aiFile === void 0 ? void 0 : aiFile.customerLink) !== null && _a !== void 0 ? _a : row.customerLink;
@@ -1554,7 +1560,11 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             }
         }
         const contact = await this.loadContactForRow(customer, row);
-        const channels = (_c = contact === null || contact === void 0 ? void 0 : contact.channels) !== null && _c !== void 0 ? _c : [];
+        if (contact && (0, contact_parser_1.isDepartedContact)(contact)) {
+            new obsidian_1.Notice(`联系人 ${contact.name || contact.raw} 备注已标记离职，无法验收；先到客户笔记改掉备注里的「离职」`, 10000);
+            return false;
+        }
+        const channels = contact ? (0, contact_parser_1.usableChannels)(contact) : [];
         const channelGreetings = await this.readChannelGreetings(row.filePath, contact);
         const alternateEmails = (contact ? (0, contact_parser_1.usableEmails)(contact) : []).filter((address) => {
             var _a;
@@ -1563,7 +1573,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         });
         const now = new Date();
         const timeEdited = Boolean(draft === null || draft === void 0 ? void 0 : draft.suggestedTime.trim()) &&
-            draft.suggestedTime.trim() !== ((_d = diskRecord.suggestedTime) !== null && _d !== void 0 ? _d : "");
+            draft.suggestedTime.trim() !== ((_c = diskRecord.suggestedTime) !== null && _c !== void 0 ? _c : "");
         const baseRecord = draft
             ? (0, ai_file_1.applyEmailDraft)(diskRecord, draft, { accept: true, now })
             : diskRecord;
@@ -1572,7 +1582,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         let timeReason = baseRecord.timeReason;
         if (!timeEdited &&
             (0, send_time_1.isSuggestedTimeExpired)(suggestedTime, timezone, now)) {
-            const history = (0, send_time_1.sendHistoryFrom)((_e = customer === null || customer === void 0 ? void 0 : customer.fm) !== null && _e !== void 0 ? _e : {}, ((_f = aiFile === null || aiFile === void 0 ? void 0 : aiFile.emails) !== null && _f !== void 0 ? _f : []).filter((item) => item.id !== diskRecord.id));
+            const history = (0, send_time_1.sendHistoryFrom)((_d = customer === null || customer === void 0 ? void 0 : customer.fm) !== null && _d !== void 0 ? _d : {}, ((_e = aiFile === null || aiFile === void 0 ? void 0 : aiFile.emails) !== null && _e !== void 0 ? _e : []).filter((item) => item.id !== diskRecord.id));
             const plan = (0, send_time_1.planSendTime)({
                 region: customer === null || customer === void 0 ? void 0 : customer.fm["地区"],
                 now,
@@ -1609,7 +1619,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
                 draft.body.trim() !== diskRecord.body));
         const attachmentsChanged = Boolean(draft &&
             draft.attachments.trim() !==
-                ((_g = diskRecord.extraMeta["attachments"]) !== null && _g !== void 0 ? _g : ""));
+                ((_f = diskRecord.extraMeta["attachments"]) !== null && _f !== void 0 ? _f : ""));
         const confirmed = (options === null || options === void 0 ? void 0 : options.skipConfirm) ||
             (await (0, confirm_1.confirm)(this.app, {
                 title: "验收通过",
@@ -1712,7 +1722,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             messages.push(`发送提醒生成失败：${reminderError}`);
         }
         else {
-            const time = (_h = reminders.email) === null || _h === void 0 ? void 0 : _h.time;
+            const time = (_g = reminders.email) === null || _g === void 0 ? void 0 : _g.time;
             messages.push(time ? `已生成发送提醒（北京时间 ${time}）` : "已生成渠道提醒");
             if (reminders.contacts.length > 0) {
                 messages.push(`及 ${reminders.contacts.length} 条渠道提醒`);
@@ -1725,7 +1735,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         this.refreshWorkbenchViews();
         await this.refreshEmailList();
         // 验收后如果时间已到，可以立即进入发送队列。
-        (_j = this.sendScheduler) === null || _j === void 0 ? void 0 : _j.trigger();
+        (_h = this.sendScheduler) === null || _h === void 0 ? void 0 : _h.trigger();
         return true;
     }
     // ---------------------------------------------------------------- 发送
@@ -1832,6 +1842,18 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
     /** 该邮件收件邮箱在客户笔记里是否被标了失效状态（查索引）。 */
     isEmailInvalid(row) {
         return this.emailInvalidStatus(row) !== null;
+    }
+    /** 直接读客户笔记，检查收件人是否备注标记了离职（发送前权威判定）。 */
+    async isDepartedRecipient(customerPath, email, contactRaw) {
+        try {
+            const content = await this.adapter.read(customerPath);
+            const contact = (0, contact_parser_1.findContactByEmail)((0, contact_parser_1.parseContacts)(content).contacts, email, contactRaw);
+            return contact ? (0, contact_parser_1.isDepartedContact)(contact) : false;
+        }
+        catch (error) {
+            console.error("[email-outreach] 读取联系人离职状态失败", customerPath, error);
+            return false;
+        }
     }
     /** 失效状态（未标记或有效沟通返回 null）；列表徒标与统计用索引，不读盘。 */
     emailInvalidStatus(row) {
@@ -1988,7 +2010,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
      * 失败时只记录警告，不影响插件加载。
      */
     async migrateLegacyReminders() {
-        var _a, _b, _c, _d;
+        var _a, _b, _c;
         if (!this.settings.outputDir.trim())
             return;
         const files = this.adapter
@@ -2041,7 +2063,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
                             continue;
                         }
                         const contact = (0, contact_parser_1.findContactByEmail)(contacts, record.email, record.contact);
-                        const channels = (_d = contact === null || contact === void 0 ? void 0 : contact.channels) !== null && _d !== void 0 ? _d : [];
+                        const channels = contact ? (0, contact_parser_1.usableChannels)(contact) : [];
                         if (channels.length === 0 &&
                             /^\s+- #Contact\//m.test(task.block)) {
                             warnings.push(`${file.path} · 邮件 ${task.emailId}：无法解析联系人渠道，保留旧提醒`);
@@ -2497,17 +2519,21 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         let unreadable = 0;
         let parseWarnings = 0;
         let totalContacts = 0;
+        let departedContacts = 0;
         const invalidMarks = [];
         for (const record of records) {
             try {
                 const payload = await this.repo.load(record, 2000);
                 if (payload.contacts.headingFound)
                     withHeading++;
-                totalContacts += payload.contacts.contacts.length;
-                if (payload.contacts.contacts.some((contact) => (0, contact_parser_1.usableEmails)(contact).length > 0)) {
-                    withEmail++;
-                }
                 for (const contact of payload.contacts.contacts) {
+                    if ((0, contact_parser_1.isDepartedContact)(contact)) {
+                        departedContacts++;
+                        continue;
+                    }
+                    totalContacts++;
+                    if ((0, contact_parser_1.usableEmails)(contact).length > 0)
+                        withEmail++;
                     for (const mark of (_a = contact.statuses) !== null && _a !== void 0 ? _a : []) {
                         if ((0, contact_status_1.isInvalidStatus)(mark.status))
                             invalidMarks.push(mark);
@@ -2519,7 +2545,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
                 unreadable++;
             }
         }
-        lines.push(`[联系人] 有联系人区段 ${withHeading} 家；有可用邮箱 ${withEmail} 家；联系人条目 ${totalContacts} 个`);
+        lines.push(`[联系人] 有联系人区段 ${withHeading} 家；有可用邮箱 ${withEmail} 家；联系人条目 ${totalContacts} 个（已离职不计入 ${departedContacts} 个）`);
         lines.push(`[失效联系方式] 共 ${invalidMarks.length} 个${invalidMarks.length > 0 ? `（${(0, contact_status_1.summarizeInvalidStatuses)(invalidMarks)}）` : ""}`);
         const dormantCustomers = records.filter((record) => (0, contact_log_1.isDormantProgress)(record.fm[contact_log_1.CONTACT_LOG_PROGRESS_KEY])).length;
         lines.push(`[进度] 已过开发阶段（不再联系/不提醒）的客户 ${dormantCustomers} 家`);
@@ -5428,6 +5454,7 @@ exports.selectContactChannel = selectContactChannel;
 exports.groupContactsByChannel = groupContactsByChannel;
 const channel_labels_1 = require("src/core/channel-labels.ts");
 const contact_status_1 = require("src/core/contact-status.ts");
+const contact_parser_1 = require("src/core/contact-parser.ts");
 function isRecord(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -5506,6 +5533,9 @@ function moveChannelConfig(configs, index, delta) {
  */
 function selectContactChannel(contact, configs, masterEnabled) {
     var _a;
+    // 备注标记离职的联系人不联系，也不选渠道破冰。
+    if ((0, contact_parser_1.isDepartedContact)(contact))
+        return null;
     const channels = ((_a = contact.channels) !== null && _a !== void 0 ? _a : []).filter((channel) => {
         var _a;
         // 标了失效状态的渠道直接不参与选择（fail-closed），向下顺延。
@@ -6252,17 +6282,45 @@ function contactTagOptions(used = []) {
     return out;
 }
 /**
- * 电话行的渠道下拉选项：去掉 LinkedIn / Facebook / Instagram / Email 这些
- * 不能通过手机号联系的渠道；旧数据里已有的冲突标签仍保留为可选项。
+ * 电话行的渠道多选项：去掉 LinkedIn / Facebook / Instagram / Email 这些
+ * 不能通过手机号联系的渠道；当前已选的标签（哪怕是旧冲突标签或别名）保留为可选项。
+ * 按渠道键去重，并且当前写法优先于默认写法（例如已选 `#Contact/WhatsApp` 时
+ * 不再重复给出 `#Contact/WA`）。
  */
-function phoneChannelTagOptions(allOptions, currentTag = "") {
-    const out = allOptions.filter((tag) => {
-        const key = (0, channel_labels_1.channelKey)(tag);
-        return !key || !PHONE_INCOMPATIBLE_CHANNELS.has(key);
-    });
-    const current = currentTag.trim();
-    if (current && !out.includes(current))
-        out.push(current);
+function phoneChannelTagOptions(allOptions, currentTags = "") {
+    var _a, _b;
+    const list = (typeof currentTags === "string" ? [currentTags] : currentTags)
+        .map((tag) => tag.trim())
+        .filter(Boolean);
+    const currentByKey = new Map();
+    for (const tag of list) {
+        const key = ((_a = (0, channel_labels_1.channelKey)(tag)) !== null && _a !== void 0 ? _a : tag).toLowerCase();
+        if (!currentByKey.has(key))
+            currentByKey.set(key, tag);
+    }
+    const out = [];
+    const seen = new Set();
+    const push = (tag) => {
+        var _a;
+        const key = ((_a = (0, channel_labels_1.channelKey)(tag)) !== null && _a !== void 0 ? _a : tag).toLowerCase();
+        if (!key || seen.has(key))
+            return;
+        seen.add(key);
+        out.push(tag);
+    };
+    for (const tag of allOptions) {
+        const key = ((_b = (0, channel_labels_1.channelKey)(tag)) !== null && _b !== void 0 ? _b : tag).toLowerCase();
+        const current = currentByKey.get(key);
+        if (current) {
+            push(current);
+            continue;
+        }
+        if (PHONE_INCOMPATIBLE_CHANNELS.has(key))
+            continue;
+        push(tag);
+    }
+    for (const tag of list)
+        push(tag);
     return out;
 }
 /** 从链接 URL 的主机名识别平台标签；识别不出返回 null。 */
@@ -6297,9 +6355,10 @@ function linkHostname(value) {
         return null;
     }
 }
-/** 电话行选了 WhatsApp 渠道且号码有效时给出 wa.me 人工验证链接。 */
-function phoneWhatsAppLink(value, tag) {
-    if (!(0, channel_labels_1.isWhatsAppChannel)(tag))
+/** 电话行选了 WhatsApp 渠道且号码有效时给出 wa.me 人工验证链接（可同时选多个渠道）。 */
+function phoneWhatsAppLink(value, tags) {
+    const list = typeof tags === "string" ? [tags] : tags;
+    if (!list.some((tag) => (0, channel_labels_1.isWhatsAppChannel)(tag)))
         return null;
     return (0, channel_labels_1.whatsAppLink)(value);
 }
@@ -6335,7 +6394,24 @@ function cleanList(values) {
     }
     return out;
 }
+function cleanTags(tags) {
+    var _a;
+    const seen = new Set();
+    const out = [];
+    for (const raw of tags) {
+        const tag = raw.trim();
+        if (!tag)
+            continue;
+        const key = ((_a = (0, channel_labels_1.channelKey)(tag)) !== null && _a !== void 0 ? _a : tag).toLowerCase();
+        if (seen.has(key))
+            continue;
+        seen.add(key);
+        out.push(tag);
+    }
+    return out;
+}
 function cleanValueRows(rows) {
+    var _a;
     const seen = new Set();
     const out = [];
     for (const row of rows) {
@@ -6346,7 +6422,11 @@ function cleanValueRows(rows) {
         if (seen.has(key))
             continue;
         seen.add(key);
-        out.push({ value, tag: row.tag.trim(), mark: row.mark.trim() });
+        out.push({
+            value,
+            tags: cleanTags((_a = row.tags) !== null && _a !== void 0 ? _a : []),
+            mark: row.mark.trim(),
+        });
     }
     return out;
 }
@@ -6376,25 +6456,28 @@ function draftHasEffectiveContact(draft) {
 /** 旧名字：草稿里是否有有效沟通标记。 */
 exports.draftHasEffectiveEmail = draftHasEffectiveContact;
 function contactDraftFromContact(contact) {
-    // 渠道标签与电话/链接行一一对应：取到就化成那一行的下拉值，剩下的当「其它渠道」。
+    // 渠道标签与电话/链接行一一对应：同一行多个标签都要挂回去，剩下的当「其它渠道」。
     const channels = contact.channels.map((channel) => ({ ...channel }));
-    const takeTag = (value) => {
+    const takeTags = (value) => {
         const key = value.trim();
         if (!key)
-            return "";
-        const index = channels.findIndex((channel) => channel.content.trim() === key);
-        if (index < 0)
-            return "";
-        return channels.splice(index, 1)[0].tag;
+            return [];
+        const tags = [];
+        for (let i = channels.length - 1; i >= 0; i--) {
+            if (channels[i].content.trim() === key) {
+                tags.unshift(channels.splice(i, 1)[0].tag);
+            }
+        }
+        return cleanTags(tags);
     };
     const phones = contact.phones.map((value) => ({
         value,
-        tag: takeTag(value),
+        tags: takeTags(value),
         mark: statusMarkOf(contact, "phone", value),
     }));
     const links = contact.links.map((value) => ({
         value,
-        tag: takeTag(value),
+        tags: takeTags(value),
         mark: statusMarkOf(contact, "link", value),
     }));
     return {
@@ -6419,6 +6502,7 @@ function contactDraftFromContact(contact) {
     };
 }
 function validateContactDraft(draft) {
+    var _a;
     const errors = [];
     if (!draft.name.trim()) {
         errors.push("姓名不能为空（不知道就填「无姓名」，公司公共邮箱填「官网公共」）");
@@ -6434,9 +6518,11 @@ function validateContactDraft(draft) {
         }
     }
     for (const row of [...draft.phones, ...draft.links]) {
-        const tag = row.tag.trim();
-        if (tag && !CHANNEL_TAG_RE.test(tag)) {
-            errors.push(`渠道标签要以 #Contact 开头：${tag}`);
+        for (const rawTag of (_a = row.tags) !== null && _a !== void 0 ? _a : []) {
+            const tag = rawTag.trim();
+            if (tag && !CHANNEL_TAG_RE.test(tag)) {
+                errors.push(`渠道标签要以 #Contact 开头：${tag}`);
+            }
         }
         if (!(0, contact_status_1.isEffectiveContactStatusTag)(row.mark)) {
             errors.push(`电话/链接只能标 #联系状态/有效沟通（失效类状态只跟邮箱走）：${row.mark}`);
@@ -6461,7 +6547,7 @@ function validateContactDraft(draft) {
  * 这样姓名里的空格不会和备注混在一起；既没岗位也没备注就只写 `- 姓名`。
  */
 function renderContactBlock(draft) {
-    var _a, _b, _c, _d;
+    var _a, _b, _c;
     const name = draft.name.trim();
     const role = ((_a = draft.role) !== null && _a !== void 0 ? _a : "").trim();
     const note = draft.note.trim();
@@ -6470,28 +6556,25 @@ function renderContactBlock(draft) {
     const lines = [head];
     // 标签挂在邮箱行上时（`#Contact/Email`），合并回邮箱行，避免多出一行重复的邮箱。
     const extra = draft.extraChannels.map((channel) => ({ ...channel }));
-    const takeExtraFor = (value) => {
-        if (!value)
-            return null;
-        const index = extra.findIndex((channel) => channel.content.trim().toLowerCase() === value.toLowerCase());
-        if (index < 0)
-            return null;
-        return extra.splice(index, 1)[0];
-    };
     for (const email of cleanList(draft.emails.map((row) => row.value))) {
-        const channel = takeExtraFor(email);
+        const emailChannels = [];
+        for (let i = extra.length - 1; i >= 0; i--) {
+            if (extra[i].content.trim().toLowerCase() === email.toLowerCase()) {
+                emailChannels.unshift(extra.splice(i, 1)[0].tag);
+            }
+        }
         const mark = ((_c = (_b = draft.emails.find((row) => row.value.trim().toLowerCase() === email.toLowerCase())) === null || _b === void 0 ? void 0 : _b.mark) !== null && _c !== void 0 ? _c : "").trim();
-        const tags = [mark, (_d = channel === null || channel === void 0 ? void 0 : channel.tag) !== null && _d !== void 0 ? _d : ""]
+        const tags = [mark, ...cleanTags(emailChannels)]
             .filter(Boolean)
             .join(" ");
         lines.push(`\t- ${email}${tags ? ` ${tags}` : ""}`);
     }
     for (const row of cleanValueRows(draft.phones)) {
-        const tags = [row.mark, row.tag].filter(Boolean).join(" ");
+        const tags = [row.mark, ...row.tags].filter(Boolean).join(" ");
         lines.push(`\t- ${row.value}${tags ? ` ${tags}` : ""}`);
     }
     for (const row of cleanValueRows(draft.links)) {
-        const tags = [row.mark, row.tag].filter(Boolean).join(" ");
+        const tags = [row.mark, ...row.tags].filter(Boolean).join(" ");
         lines.push(`\t- ${row.value}${tags ? ` ${tags}` : ""}`);
     }
     for (const channel of extra) {
@@ -6760,6 +6843,7 @@ __modules["src/core/contact-parser.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.parseContacts = parseContacts;
+exports.isDepartedContact = isDepartedContact;
 exports.contactsWithEmail = contactsWithEmail;
 exports.usableEmails = usableEmails;
 exports.statusOf = statusOf;
@@ -6795,6 +6879,8 @@ const ROLE_LINE_RE = /^\s*(?:\*\*)?(职位|职位名称|职务|role|title)(?:\*\
 /** 一段小括号（中英文均可）；只匹配不嵌套的写法。 */
 const PAREN_GROUP_RE = /[（(]([^（）()]*)[）)]/g;
 const CJK_RE = /[\u3400-\u9fff]/;
+/** 备注里出现「离职」字样（如「已离职」）就视为已离职联系人。 */
+const DEPARTED_NOTE_RE = /离职/;
 /**
  * 括号在行中出现时，只有括号内容像职位才当成身份，避免把
  * `Alena (Ingram) Godfrey 采购` 这种名字里的中间名误判成职位。
@@ -6916,7 +7002,6 @@ function cleanText(text) {
  * 同一行的 `#联系状态/…` 标签不属于内容，而是这条渠道的状态。
  */
 function extractContactChannels(text) {
-    var _a;
     const channels = [];
     const seen = new Set();
     const foundTag = (0, contact_status_1.findContactStatusTag)(text);
@@ -6924,11 +7009,15 @@ function extractContactChannels(text) {
     // 失效类状态只跟邮箱走：渠道行只认「有效沟通」，其余一律当没标记。
     const status = foundStatus === contact_status_1.EFFECTIVE_CONTACT_STATUS ? foundStatus : null;
     const statusTag = status ? foundTag : null;
-    for (const match of text.matchAll(TAG_RE)) {
-        const tag = (_a = match[0]) !== null && _a !== void 0 ? _a : "";
-        if (!/^#Contact\b/i.test(tag))
-            continue;
-        const content = cleanText(text.replace(tag, " "));
+    // 同一行可以有多个渠道标签（例如一个号码既是 WhatsApp 又是 WeChat）：
+    // 每个标签都单独成一条渠道，内容 = 去掉该行所有 `#Contact/...` 标签后的说明。
+    const contactTags = [...text.matchAll(TAG_RE)]
+        .map((match) => { var _a; return (_a = match[0]) !== null && _a !== void 0 ? _a : ""; })
+        .filter((tag) => /^#Contact\b/i.test(tag));
+    if (contactTags.length === 0)
+        return channels;
+    const content = cleanText(contactTags.reduce((rest, tag) => rest.replace(tag, " "), text));
+    for (const tag of contactTags) {
         const key = `${tag}\u0000${content}`;
         if (seen.has(key))
             continue;
@@ -7163,6 +7252,8 @@ function parseContacts(markdown) {
             phones: current.phones,
             links: current.links,
             notes: current.notes,
+            departed: DEPARTED_NOTE_RE.test(current.raw) ||
+                current.notes.some((note) => DEPARTED_NOTE_RE.test(note)),
             channels: current.channels,
             line: current.line,
             endLine: current.endLine,
@@ -7370,13 +7461,25 @@ function parseContacts(markdown) {
         sectionEndLine: end,
     };
 }
+/** 联系人是否已在备注里标记离职（备注含「离职」字样）。 */
+function isDepartedContact(contact) {
+    var _a, _b;
+    if (contact.departed === true)
+        return true;
+    // 首行备注可能因为没写 `(岗位)` 而整段留在 raw 里，所以 raw 也一起看。
+    if (DEPARTED_NOTE_RE.test((_a = contact.raw) !== null && _a !== void 0 ? _a : ""))
+        return true;
+    return ((_b = contact.notes) !== null && _b !== void 0 ? _b : []).some((note) => DEPARTED_NOTE_RE.test(note));
+}
 /** Contacts that can actually receive an email. */
 function contactsWithEmail(contacts) {
-    return contacts.filter((contact) => contact.emails.length > 0);
+    return contacts.filter((contact) => !isDepartedContact(contact) && contact.emails.length > 0);
 }
-/** 联系人里状态不是「失效」的邮箱，保持原顺序。 */
+/** 联系人里状态不是「失效」的邮箱，保持原顺序；已离职联系人没有可用邮箱。 */
 function usableEmails(contact) {
     var _a;
+    if (isDepartedContact(contact))
+        return [];
     const blocked = new Set(((_a = contact.statuses) !== null && _a !== void 0 ? _a : [])
         .filter((mark) => mark.kind === "email" && (0, contact_status_1.isInvalidStatus)(mark.status))
         .map((mark) => mark.value));
@@ -7395,17 +7498,21 @@ function statusOf(contact, target) {
 function emailStatusOf(contact, email) {
     return statusOf(contact, { kind: "email", value: email !== null && email !== void 0 ? email : "" });
 }
-/** 状态不是「失效」的电话，保持原顺序。 */
+/** 状态不是「失效」的电话，保持原顺序；已离职联系人没有可用电话。 */
 function usablePhones(contact) {
     var _a;
+    if (isDepartedContact(contact))
+        return [];
     const blocked = new Set(((_a = contact.statuses) !== null && _a !== void 0 ? _a : [])
         .filter((mark) => mark.kind === "phone" && (0, contact_status_1.isInvalidStatus)(mark.status))
         .map((mark) => mark.value));
     return contact.phones.filter((phone) => !blocked.has((0, contact_status_1.normalizeStatusValue)("phone", phone)));
 }
-/** 状态不是「失效」的链接，保持原顺序。 */
+/** 状态不是「失效」的链接，保持原顺序；已离职联系人没有可用链接。 */
 function usableLinks(contact) {
     var _a;
+    if (isDepartedContact(contact))
+        return [];
     const blocked = new Set(((_a = contact.statuses) !== null && _a !== void 0 ? _a : [])
         .filter((mark) => mark.kind === "link" && (0, contact_status_1.isInvalidStatus)(mark.status))
         .map((mark) => mark.value));
@@ -7417,9 +7524,11 @@ function isChannelUsable(channel) {
     const status = (_a = channel.status) !== null && _a !== void 0 ? _a : null;
     return status === null ? true : !(0, contact_status_1.isInvalidStatus)(status);
 }
-/** 状态不是「失效」的渠道，保持原顺序。 */
+/** 状态不是「失效」的渠道，保持原顺序；已离职联系人没有可用渠道。 */
 function usableChannels(contact) {
     var _a;
+    if (isDepartedContact(contact))
+        return [];
     return ((_a = contact.channels) !== null && _a !== void 0 ? _a : []).filter(isChannelUsable);
 }
 /** 某个邮箱被标了失效状态时返回该状态；否则 null。 */
@@ -7427,23 +7536,27 @@ function invalidStatusOf(contact, email) {
     const status = emailStatusOf(contact, email);
     return status && (0, contact_status_1.isInvalidStatus)(status) ? status : null;
 }
-/** 还有可用邮箱的联系人。 */
+/** 还有可用邮箱的联系人（已离职的排除）。 */
 function contactsWithUsableEmail(contacts) {
     return contacts.filter((contact) => usableEmails(contact).length > 0);
 }
 /**
  * 有效联系人：还有可用邮箱，或有带 `#Contact/…` 标签的渠道。
- * 只有电话 / 链接（没有 `#Contact` 标签）的不算有效。
+ * 只有电话 / 链接（没有 `#Contact` 标签）的不算有效；
+ * 备注标记离职的联系人直接不算有效。
  */
 function isUsableContact(contact) {
+    if (isDepartedContact(contact))
+        return false;
     return (usableEmails(contact).length > 0 ||
         usableChannels(contact).length > 0);
 }
-/** 数一份客户笔记的联系人：有效数 + 总条目数。 */
+/** 数一份客户笔记的联系人：有效数 + 总条目数；已离职（备注含「离职」）不计入。 */
 function countContacts(contacts) {
+    const active = contacts.filter((contact) => !isDepartedContact(contact));
     return {
-        usable: contacts.filter(isUsableContact).length,
-        total: contacts.length,
+        usable: active.filter(isUsableContact).length,
+        total: active.length,
     };
 }
 function emptyContactReachCounts() {
@@ -7464,6 +7577,8 @@ function addContactReachCounts(left, right) {
 function countContactReach(contacts) {
     const counts = emptyContactReachCounts();
     for (const contact of contacts) {
+        if (isDepartedContact(contact))
+            continue;
         if (usableEmails(contact).length > 0)
             counts.email++;
         const channels = usableChannels(contact);
@@ -11076,7 +11191,8 @@ function renderKnowledge(knowledge) {
     return parts.join("\n");
 }
 function renderContacts(contacts) {
-    const payload = contacts.map((contact) => {
+    // 已离职联系人（备注含「离职」）不出现在 CONTACTS 里，也不给 AI 生成邮件。
+    const payload = contacts.filter((contact) => !(0, contact_parser_1.isDepartedContact)(contact)).map((contact) => {
         // 标了失效状态的邮箱/电话/链接不给 AI，避免它编出会被校验丢掉的信。
         const emails = (0, contact_parser_1.usableEmails)(contact);
         return {
@@ -18685,6 +18801,12 @@ class MailSender {
                         permanent: true,
                     });
                 }
+                if (await this.host.isDepartedRecipient(customerPath, record.email, record.contact)) {
+                    return await this.fail(row, trigger, "suppress", startedAt, {
+                        reason: `联系人 ${record.contact} 备注已标记离职，未发送`,
+                        permanent: true,
+                    });
+                }
             }
             // 3. 组装内容（附件、正文图片、签名都在这里处理与校验）。
             const draft = (0, mail_compose_1.composeMail)({
@@ -19214,8 +19336,20 @@ class ContactFormModal extends obsidian_1.Modal {
             role: options.draft.role,
             note: options.draft.note,
             emails: options.draft.emails.map((row) => ({ ...row })),
-            phones: options.draft.phones.map((row) => ({ ...row })),
-            links: options.draft.links.map((row) => ({ ...row })),
+            phones: options.draft.phones.map((row) => {
+                var _a;
+                return ({
+                    ...row,
+                    tags: [...((_a = row.tags) !== null && _a !== void 0 ? _a : [])],
+                });
+            }),
+            links: options.draft.links.map((row) => {
+                var _a;
+                return ({
+                    ...row,
+                    tags: [...((_a = row.tags) !== null && _a !== void 0 ? _a : [])],
+                });
+            }),
             extraChannels: options.draft.extraChannels.map((row) => ({ ...row })),
         };
     }
@@ -19225,7 +19359,7 @@ class ContactFormModal extends obsidian_1.Modal {
         contentEl.createEl("h2", { text: this.options.title });
         const nameInput = this.nameField(contentEl);
         const roleInput = this.roleField(contentEl);
-        const noteInput = this.textField(contentEl, "备注", this.draft.note, "显示在 姓名(职位) 后面，可空");
+        const noteInput = this.textField(contentEl, "备注", this.draft.note, "显示在 姓名(职位) 后面，可空；含「离职」会视为已离职，不计数也不联系");
         this.emailRowsEl = this.emailSection(contentEl);
         this.phoneRowsEl = this.valueSection(contentEl, "电话", "phones", "+56 9 1234 5678");
         this.linkRowsEl = this.valueSection(contentEl, "链接", "links", "https://linkedin.com/in/…");
@@ -19391,7 +19525,7 @@ class ContactFormModal extends obsidian_1.Modal {
             .map((row) => ({ value: row.value.trim(), mark: row.mark.trim() }))
             .filter((row) => row.value !== "");
     }
-    /** 电话 / 链接：每行一个输入框 + 渠道标签下拉框（可不选）+ 有效沟通复选框。 */
+    /** 电话 / 链接：每行一个输入框 + 渠道标签（电话可多选）+ 有效沟通复选框。 */
     valueSection(container, label, kind, placeholder) {
         const wrap = container.createDiv({ cls: "eo-form-field" });
         wrap.createEl("label", { text: label });
@@ -19403,7 +19537,7 @@ class ContactFormModal extends obsidian_1.Modal {
             text: `+ 添加${label}`,
         });
         add.addEventListener("click", () => {
-            this.draft[kind].push({ value: "", tag: "", mark: "" });
+            this.draft[kind].push({ value: "", tags: [], mark: "" });
             this.renderRows(kind, rows);
         });
         this.renderRows(kind, rows);
@@ -19479,15 +19613,8 @@ class ContactFormModal extends obsidian_1.Modal {
             let updateTagControl = () => { };
             let updateVerifyLink = () => { };
             if (kind === "phones") {
-                const select = tagSlot.createEl("select", { cls: "eo-tag-select" });
-                select.createEl("option", { text: "无", attr: { value: "" } });
-                for (const tag of (0, contact_editor_1.phoneChannelTagOptions)(this.options.tagOptions, row.tag)) {
-                    select.createEl("option", {
-                        text: (0, channel_labels_1.channelDisplayLabel)(tag),
-                        attr: { value: tag },
-                    });
-                }
-                select.value = row.tag;
+                // 电话可对应多个联系平台（WhatsApp / WeChat / Telegram ...），用复选框多选。
+                tagSlot.addClass("eo-channel-multi");
                 const verify = meta.createEl("a", {
                     cls: "external-link eo-contact-verify-link eo-hidden",
                     text: "验证 WhatsApp",
@@ -19496,7 +19623,7 @@ class ContactFormModal extends obsidian_1.Modal {
                 (0, obsidian_1.setTooltip)(verify, "打开 wa.me 人工确认该号码是否有 WhatsApp 账号");
                 verify.addEventListener("click", (event) => event.stopPropagation());
                 updateVerifyLink = () => {
-                    const href = (0, contact_editor_1.phoneWhatsAppLink)(row.value, row.tag);
+                    const href = (0, contact_editor_1.phoneWhatsAppLink)(row.value, row.tags);
                     if (href) {
                         verify.setAttribute("href", href);
                         verify.removeClass("eo-hidden");
@@ -19506,10 +19633,26 @@ class ContactFormModal extends obsidian_1.Modal {
                         verify.addClass("eo-hidden");
                     }
                 };
-                select.addEventListener("change", () => {
-                    row.tag = select.value;
-                    updateVerifyLink();
-                });
+                for (const tag of (0, contact_editor_1.phoneChannelTagOptions)(this.options.tagOptions, row.tags)) {
+                    const key = (0, channel_labels_1.channelKey)(tag);
+                    const label = tagSlot.createEl("label", {
+                        cls: "eo-link-platform-toggle",
+                    });
+                    const checkbox = label.createEl("input", { type: "checkbox" });
+                    const name = (0, channel_labels_1.channelDisplayLabel)(tag);
+                    label.createSpan({ text: name });
+                    (0, obsidian_1.setTooltip)(label, `勾选表示该号码可用于 ${name} 联系（可多选；提醒与渠道破冰会用到）。`);
+                    checkbox.checked = key
+                        ? row.tags.some((item) => (0, channel_labels_1.channelKey)(item) === key)
+                        : row.tags.includes(tag);
+                    checkbox.addEventListener("change", () => {
+                        const others = row.tags.filter((item) => key
+                            ? (0, channel_labels_1.channelKey)(item) !== key
+                            : item !== tag);
+                        row.tags = checkbox.checked ? [...others, tag] : others;
+                        updateVerifyLink();
+                    });
+                }
                 updateVerifyLink();
             }
             else {
@@ -19518,6 +19661,7 @@ class ContactFormModal extends obsidian_1.Modal {
                 let select = null;
                 let checkbox = null;
                 const buildSelect = () => {
+                    var _a;
                     tagSlot.empty();
                     select = tagSlot.createEl("select", { cls: "eo-tag-select" });
                     select.createEl("option", { text: "无", attr: { value: "" } });
@@ -19527,16 +19671,16 @@ class ContactFormModal extends obsidian_1.Modal {
                             attr: { value: tag },
                         });
                     }
-                    if (row.tag && !this.options.tagOptions.includes(row.tag)) {
+                    const current = (_a = row.tags[0]) !== null && _a !== void 0 ? _a : "";
+                    if (current && !this.options.tagOptions.includes(current)) {
                         select.createEl("option", {
-                            text: (0, channel_labels_1.channelDisplayLabel)(row.tag),
-                            attr: { value: row.tag },
+                            text: (0, channel_labels_1.channelDisplayLabel)(current),
+                            attr: { value: current },
                         });
                     }
-                    select.value = row.tag;
+                    select.value = current;
                     select.addEventListener("change", () => {
-                        var _a;
-                        row.tag = (_a = select === null || select === void 0 ? void 0 : select.value) !== null && _a !== void 0 ? _a : "";
+                        row.tags = (select === null || select === void 0 ? void 0 : select.value) ? [select.value] : [];
                     });
                     mode = "select";
                     platform = null;
@@ -19544,9 +19688,11 @@ class ContactFormModal extends obsidian_1.Modal {
                 };
                 const buildCheckbox = (detectedTag) => {
                     tagSlot.empty();
-                    if (row.tag && (0, channel_labels_1.channelKey)(row.tag) !== (0, channel_labels_1.channelKey)(detectedTag)) {
-                        row.tag = "";
-                    }
+                    const key = (0, channel_labels_1.channelKey)(detectedTag);
+                    // 链接换个平台时，把之前识别出的其它平台标签清掉（与旧行为一致）。
+                    row.tags = key
+                        ? row.tags.filter((item) => (0, channel_labels_1.channelKey)(item) === key)
+                        : row.tags.filter((item) => item === detectedTag);
                     const label = tagSlot.createEl("label", {
                         cls: "eo-link-platform-toggle",
                     });
@@ -19554,33 +19700,32 @@ class ContactFormModal extends obsidian_1.Modal {
                     const name = (0, channel_labels_1.channelDisplayLabel)(detectedTag);
                     label.createSpan({ text: name });
                     (0, obsidian_1.setTooltip)(label, `勾选表示该链接可用于 ${name} 联系（提醒与渠道破冰会用到）；取消勾选表示不归入 ${name}。`);
-                    checkbox.checked =
-                        row.tag !== "" &&
-                            (0, channel_labels_1.channelKey)(row.tag) === (0, channel_labels_1.channelKey)(detectedTag);
+                    checkbox.checked = row.tags.some((item) => key ? (0, channel_labels_1.channelKey)(item) === key : item === detectedTag);
                     checkbox.addEventListener("change", () => {
-                        row.tag = (checkbox === null || checkbox === void 0 ? void 0 : checkbox.checked) ? detectedTag : "";
+                        const others = row.tags.filter((item) => key ? (0, channel_labels_1.channelKey)(item) !== key : item !== detectedTag);
+                        row.tags = (checkbox === null || checkbox === void 0 ? void 0 : checkbox.checked) ? [...others, detectedTag] : others;
                     });
                     mode = "checkbox";
                     platform = detectedTag;
                     select = null;
                 };
                 updateTagControl = () => {
+                    var _a;
                     const detected = (0, contact_editor_1.detectLinkPlatformTag)(row.value);
                     if (detected) {
                         if (mode !== "checkbox" || platform !== detected) {
                             buildCheckbox(detected);
                         }
                         else if (checkbox) {
-                            checkbox.checked =
-                                row.tag !== "" &&
-                                    (0, channel_labels_1.channelKey)(row.tag) === (0, channel_labels_1.channelKey)(detected);
+                            const key = (0, channel_labels_1.channelKey)(detected);
+                            checkbox.checked = row.tags.some((item) => key ? (0, channel_labels_1.channelKey)(item) === key : item === detected);
                         }
                     }
                     else if (mode !== "select") {
                         buildSelect();
                     }
                     else if (select) {
-                        select.value = row.tag;
+                        select.value = (_a = row.tags[0]) !== null && _a !== void 0 ? _a : "";
                     }
                 };
                 updateTagControl();
@@ -19608,11 +19753,16 @@ class ContactFormModal extends obsidian_1.Modal {
     }
     collectRows(kind) {
         return this.draft[kind]
-            .map((row) => ({
-            value: row.value.trim(),
-            tag: row.tag.trim(),
-            mark: row.mark.trim(),
-        }))
+            .map((row) => {
+            var _a;
+            return ({
+                value: row.value.trim(),
+                tags: ((_a = row.tags) !== null && _a !== void 0 ? _a : [])
+                    .map((tag) => tag.trim())
+                    .filter(Boolean),
+                mark: row.mark.trim(),
+            });
+        })
             .filter((row) => row.value !== "");
     }
     async submit(draft) {
@@ -19687,12 +19837,16 @@ class ContactModal extends obsidian_1.Modal {
     }
     render() {
         this.bodyEl.empty();
-        const withEmail = this.parsed.contacts.filter((contact) => contact.emails.length > 0).length;
+        const departedCount = this.parsed.contacts.filter(contact_parser_1.isDepartedContact).length;
+        const activeContacts = this.parsed.contacts.filter((contact) => !(0, contact_parser_1.isDepartedContact)(contact));
+        const withEmail = activeContacts.filter((contact) => contact.emails.length > 0).length;
         const invalidMarks = this.parsed.contacts.flatMap((contact) => { var _a; return ((_a = contact.statuses) !== null && _a !== void 0 ? _a : []).filter((mark) => (0, contact_status_1.isInvalidStatus)(mark.status)); });
         this.bodyEl.createEl("p", {
             cls: "eo-muted",
             text: this.parsed.headingFound
-                ? `解析自第 ${this.parsed.headingLine} 行的联系人区段，共 ${this.parsed.contacts.length} 个条目，其中 ${withEmail} 个有邮箱${invalidMarks.length > 0
+                ? `解析自第 ${this.parsed.headingLine} 行的联系人区段，共 ${activeContacts.length} 个联系人${departedCount > 0
+                    ? `（另有 ${departedCount} 个备注含「离职」，不计入也不联系）`
+                    : ""}，其中 ${withEmail} 个有邮箱${invalidMarks.length > 0
                     ? `；已标记失效的联系方式 ${invalidMarks.length} 个（${(0, contact_status_1.summarizeInvalidStatuses)(invalidMarks)}）`
                     : ""}。`
                 : "没有找到联系人区段，点「新增联系人」会自动创建 ## Contact 区段。",
@@ -19737,7 +19891,13 @@ class ContactModal extends obsidian_1.Modal {
             text: contact.name || contact.raw,
         });
         nameEl.title = contact.raw;
-        if (contact.emails.length === 0) {
+        if ((0, contact_parser_1.isDepartedContact)(contact)) {
+            head.createSpan({
+                cls: "eo-badge eo-badge-warn",
+                text: "已离职",
+            });
+        }
+        else if (contact.emails.length === 0) {
             head.createSpan({ cls: "eo-badge eo-badge-warn", text: "无邮箱" });
         }
         const actions = head.createSpan({ cls: "eo-contact-actions" });
@@ -21377,8 +21537,17 @@ class Pipeline {
         const attachmentCatalog = (0, attachments_1.buildAttachmentCatalog)(this.catalogSources());
         const resolveAttachment = (path) => adapter.resolveLinkPath(path, customer.path);
         const payload = await this.deps.repo.load(customer, Math.max(500, settings.truncateBodyChars));
-        const contacts = payload.contacts.contacts;
+        const allContacts = payload.contacts.contacts;
+        const departedContacts = allContacts.filter(contact_parser_1.isDepartedContact);
+        // 备注含「离职」的联系人不计数、不生成邮件，也不参与渠道破冰。
+        const contacts = allContacts.filter((contact) => !(0, contact_parser_1.isDepartedContact)(contact));
         const warnings = payload.contacts.warnings.map((warning) => `第 ${warning.line} 行：${warning.message}`);
+        if (departedContacts.length > 0) {
+            const names = departedContacts
+                .map((contact) => contact.name || contact.raw)
+                .join("、");
+            warnings.push(`已跳过备注标记离职的联系人：${names}`);
+        }
         const errors = [];
         const emailContacts = contacts.filter((contact) => (0, contact_parser_1.usableEmails)(contact).length > 0);
         const greetingEnabled = this.deps.channelGreetingsEnabled &&
@@ -21389,11 +21558,14 @@ class Pipeline {
         if (emailContacts.length === 0 && channelGroups.length === 0) {
             const summary = (0, contact_status_1.summarizeInvalidStatuses)(contacts.flatMap((contact) => { var _a; return (_a = contact.statuses) !== null && _a !== void 0 ? _a : []; }));
             const allMarked = contacts.length > 0 && summary !== "";
-            const message = allMarked
-                ? `联系人的联系方式都已标记失效（${summary}），未调用 AI`
-                : contacts.length === 0
-                    ? "没有解析到联系人区段，未调用 AI"
-                    : "联系人没有可用的邮箱或渠道，未调用 AI";
+            const allDeparted = allContacts.length > 0 && contacts.length === 0;
+            const message = allDeparted
+                ? "联系人备注都标记了离职，无需联系，未调用 AI"
+                : allMarked
+                    ? `联系人的联系方式都已标记失效（${summary}），未调用 AI`
+                    : allContacts.length === 0
+                        ? "没有解析到联系人区段，未调用 AI"
+                        : "联系人没有可用的邮箱或渠道，未调用 AI";
             const status = {
                 kind: "no_contact",
                 customerName: customer.name,
@@ -24047,7 +24219,7 @@ function renderCustomerTable(container, options) {
         cls: "eo-col-contacts",
         text: "联系人",
     });
-    contactsHead.setAttr("title", "数字只数有效联系人（有可用邮箱或带 #Contact 标签的渠道）；悬停看总条目数");
+    contactsHead.setAttr("title", "数字只数有效联系人（有可用邮箱或带 #Contact 标签的渠道）；备注含「离职」的不计入；悬停看总条目数");
     const headerCells = [selectAll, contactsHead];
     for (const column of options.columns) {
         const th = headRow.createEl("th", {

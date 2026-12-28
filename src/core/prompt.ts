@@ -3,7 +3,12 @@ import type {
 	Contact,
 	EmailRecord,
 } from "./types";
-import { usableEmails, usableLinks, usablePhones } from "./contact-parser";
+import {
+	isDepartedContact,
+	usableEmails,
+	usableLinks,
+	usablePhones,
+} from "./contact-parser";
 import { contactNameForPrompt, contactNameKind } from "./contact-name";
 import type { SendTimeBrief } from "./send-time";
 
@@ -107,7 +112,8 @@ function renderKnowledge(knowledge: KnowledgeBundle): string {
 }
 
 function renderContacts(contacts: Contact[]): string {
-	const payload = contacts.map((contact) => {
+	// 已离职联系人（备注含「离职」）不出现在 CONTACTS 里，也不给 AI 生成邮件。
+	const payload = contacts.filter((contact) => !isDepartedContact(contact)).map((contact) => {
 		// 标了失效状态的邮箱/电话/链接不给 AI，避免它编出会被校验丢掉的信。
 		const emails = usableEmails(contact);
 		return {

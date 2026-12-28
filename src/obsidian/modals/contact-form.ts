@@ -54,8 +54,14 @@ export class ContactFormModal extends Modal {
 			role: options.draft.role,
 			note: options.draft.note,
 			emails: options.draft.emails.map((row) => ({ ...row })),
-			phones: options.draft.phones.map((row) => ({ ...row })),
-			links: options.draft.links.map((row) => ({ ...row })),
+			phones: options.draft.phones.map((row) => ({
+				...row,
+				tags: [...(row.tags ?? [])],
+			})),
+			links: options.draft.links.map((row) => ({
+				...row,
+				tags: [...(row.tags ?? [])],
+			})),
 			extraChannels: options.draft.extraChannels.map((row) => ({ ...row })),
 		};
 	}
@@ -71,7 +77,7 @@ export class ContactFormModal extends Modal {
 			contentEl,
 			"备注",
 			this.draft.note,
-			"显示在 姓名(职位) 后面，可空",
+			"显示在 姓名(职位) 后面，可空；含「离职」会视为已离职，不计数也不联系",
 		);
 		this.emailRowsEl = this.emailSection(contentEl);
 		this.phoneRowsEl = this.valueSection(contentEl, "电话", "phones", "+56 9 1234 5678");
@@ -267,7 +273,7 @@ export class ContactFormModal extends Modal {
 			.filter((row) => row.value !== "");
 	}
 
-	/** 电话 / 链接：每行一个输入框 + 渠道标签下拉框（可不选）+ 有效沟通复选框。 */
+	/** 电话 / 链接：每行一个输入框 + 渠道标签（电话可多选）+ 有效沟通复选框。 */
 	private valueSection(
 		container: HTMLElement,
 		label: string,
@@ -284,7 +290,7 @@ export class ContactFormModal extends Modal {
 			text: `+ 添加${label}`,
 		});
 		add.addEventListener("click", () => {
-			this.draft[kind].push({ value: "", tag: "", mark: "" });
+			this.draft[kind].push({ value: "", tags: [], mark: "" });
 			this.renderRows(kind, rows);
 		});
 		this.renderRows(kind, rows);
@@ -367,18 +373,8 @@ export class ContactFormModal extends Modal {
 			let updateVerifyLink = (): void => {};
 
 			if (kind === "phones") {
-				const select = tagSlot.createEl("select", { cls: "eo-tag-select" });
-				select.createEl("option", { text: "无", attr: { value: "" } });
-				for (const tag of phoneChannelTagOptions(
-					this.options.tagOptions,
-					row.tag,
-				)) {
-					select.createEl("option", {
-						text: channelDisplayLabel(tag),
-						attr: { value: tag },
-					});
-				}
-				select.value = row.tag;
+				// 电话可对应多个联系平台（WhatsApp / WeChat / Telegram ...），用复选框多选。
+				tagSlot.addClass("eo-channel-multi");
 				const verify = meta.createEl("a", {
 					cls: "external-link eo-contact-verify-link eo-hidden",
 					text: "验证 WhatsApp",
@@ -387,7 +383,7 @@ export class ContactFormModal extends Modal {
 				setTooltip(verify, "打开 wa.me 人工确认该号码是否有 WhatsApp 账号");
 				verify.addEventListener("click", (event) => event.stopPropagation());
 				updateVerifyLink = () => {
-					const href = phoneWhatsAppLink(row.value, row.tag);
+					const href = phoneWhatsAppLink(row.value, row.tags);
 					if (href) {
 						verify.setAttribute("href", href);
 						verify.removeClass("eo-hidden");
@@ -396,10 +392,34 @@ export class ContactFormModal extends Modal {
 						verify.addClass("eo-hidden");
 					}
 				};
-				select.addEventListener("change", () => {
-					row.tag = select.value;
-					updateVerifyLink();
-				});
+				for (const tag of phoneChannelTagOptions(
+					this.options.tagOptions,
+					row.tags,
+				)) {
+					const key = channelKey(tag);
+					const label = tagSlot.createEl("label", {
+						cls: "eo-link-platform-toggle",
+					});
+					const checkbox = label.createEl("input", { type: "checkbox" });
+					const name = channelDisplayLabel(tag);
+					label.createSpan({ text: name });
+					setTooltip(
+						label,
+						`勾选表示该号码可用于 ${name} 联系（可多选；提醒与渠道破冰会用到）。`,
+					);
+					checkbox.checked = key
+						? row.tags.some((item) => channelKey(item) === key)
+						: row.tags.includes(tag);
+					checkbox.addEventListener("change", () => {
+						const others = row.tags.filter((item) =>
+							key
+								? channelKey(item) !== key
+								: item !== tag,
+						);
+						row.tags = checkbox.checked ? [...others, tag] : others;
+						updateVerifyLink();
+					});
+				}
 				updateVerifyLink();
 			} else {
 				let mode: "none" | "checkbox" | "select" = "none";
@@ -416,15 +436,16 @@ export class ContactFormModal extends Modal {
 							attr: { value: tag },
 						});
 					}
-					if (row.tag && !this.options.tagOptions.includes(row.tag)) {
+					const current = row.tags[0] ?? "";
+					if (current && !this.options.tagOptions.includes(current)) {
 						select.createEl("option", {
-							text: channelDisplayLabel(row.tag),
-							attr: { value: row.tag },
+							text: channelDisplayLabel(current),
+							attr: { value: current },
 						});
 					}
-					select.value = row.tag;
+					select.value = current;
 					select.addEventListener("change", () => {
-						row.tag = select?.value ?? "";
+						row.tags = select?.value ? [select.value] : [];
 					});
 					mode = "select";
 					platform = null;
@@ -432,9 +453,11 @@ export class ContactFormModal extends Modal {
 				};
 				const buildCheckbox = (detectedTag: string): void => {
 					tagSlot.empty();
-					if (row.tag && channelKey(row.tag) !== channelKey(detectedTag)) {
-						row.tag = "";
-					}
+					const key = channelKey(detectedTag);
+					// 链接换个平台时，把之前识别出的其它平台标签清掉（与旧行为一致）。
+					row.tags = key
+						? row.tags.filter((item) => channelKey(item) === key)
+						: row.tags.filter((item) => item === detectedTag);
 					const label = tagSlot.createEl("label", {
 						cls: "eo-link-platform-toggle",
 					});
@@ -445,11 +468,14 @@ export class ContactFormModal extends Modal {
 						label,
 						`勾选表示该链接可用于 ${name} 联系（提醒与渠道破冰会用到）；取消勾选表示不归入 ${name}。`,
 					);
-					checkbox.checked =
-						row.tag !== "" &&
-						channelKey(row.tag) === channelKey(detectedTag);
+					checkbox.checked = row.tags.some((item) =>
+						key ? channelKey(item) === key : item === detectedTag,
+					);
 					checkbox.addEventListener("change", () => {
-						row.tag = checkbox?.checked ? detectedTag : "";
+						const others = row.tags.filter((item) =>
+							key ? channelKey(item) !== key : item !== detectedTag,
+						);
+						row.tags = checkbox?.checked ? [...others, detectedTag] : others;
 					});
 					mode = "checkbox";
 					platform = detectedTag;
@@ -461,14 +487,15 @@ export class ContactFormModal extends Modal {
 						if (mode !== "checkbox" || platform !== detected) {
 							buildCheckbox(detected);
 						} else if (checkbox) {
-							checkbox.checked =
-								row.tag !== "" &&
-								channelKey(row.tag) === channelKey(detected);
+							const key = channelKey(detected);
+							checkbox.checked = row.tags.some((item) =>
+								key ? channelKey(item) === key : item === detected,
+							);
 						}
 					} else if (mode !== "select") {
 						buildSelect();
 					} else if (select) {
-						select.value = row.tag;
+						select.value = row.tags[0] ?? "";
 					}
 				};
 				updateTagControl();
@@ -498,7 +525,9 @@ export class ContactFormModal extends Modal {
 		return this.draft[kind]
 			.map((row) => ({
 				value: row.value.trim(),
-				tag: row.tag.trim(),
+				tags: (row.tags ?? [])
+					.map((tag) => tag.trim())
+					.filter(Boolean),
 				mark: row.mark.trim(),
 			}))
 			.filter((row) => row.value !== "");

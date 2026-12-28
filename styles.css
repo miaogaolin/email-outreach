@@ -1040,6 +1040,12 @@ a.eo-dev-cell:focus-visible {
 	flex: 0 0 auto;
 }
 
+.eo-tag-slot.eo-channel-multi {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px 10px;
+}
+
 .eo-tag-select {
 	flex: 0 0 auto;
 	max-width: 170px;

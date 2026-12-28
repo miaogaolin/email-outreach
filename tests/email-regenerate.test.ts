@@ -312,6 +312,30 @@ function contactFixture(name: string, id: string): Contact {
 	};
 }
 
+test("生成提示词的 CONTACTS 排除备注标记离职的联系人", () => {
+	const active = contactFixture("Alice Chen", "C1");
+	const departed = {
+		...contactFixture("Bob Wang", "C2"),
+		notes: ["已离职"],
+	};
+	const prompt = buildEmailUserPrompt({
+		knowledge: EMPTY_KNOWLEDGE,
+		customer: EMPTY_CUSTOMER,
+		contacts: [active, departed],
+		analysis: null,
+		language: null,
+		focusContactId: null,
+	});
+	const payload = JSON.parse(
+		prompt.slice(
+			prompt.indexOf("## CONTACTS"),
+			prompt.indexOf("## 本次生成范围"),
+		).replace(/^## CONTACTS[^\n]*\n/, "")
+	);
+	assertEqual(payload.map((item: { id: string }) => item.id), ["C1"], "只保留正常联系人");
+	assert(!JSON.stringify(payload).includes("Bob Wang"), "已离职联系人不出现在提示词");
+});
+
 test("官网公共 / 无姓名联系人不把保留字当人名交给 AI", () => {
 	const prompt = buildEmailUserPrompt({
 		knowledge: EMPTY_KNOWLEDGE,

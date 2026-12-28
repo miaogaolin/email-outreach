@@ -18,7 +18,10 @@ import {
 	statusOfTag,
 	summarizeInvalidStatuses,
 } from "../../core/contact-status";
-import { parseContacts } from "../../core/contact-parser";
+import {
+	isDepartedContact,
+	parseContacts,
+} from "../../core/contact-parser";
 import type {
 	Contact,
 	ContactParseResult,
@@ -83,7 +86,11 @@ export class ContactModal extends Modal {
 
 	private render(): void {
 		this.bodyEl.empty();
-		const withEmail = this.parsed.contacts.filter(
+		const departedCount = this.parsed.contacts.filter(isDepartedContact).length;
+		const activeContacts = this.parsed.contacts.filter(
+			(contact) => !isDepartedContact(contact),
+		);
+		const withEmail = activeContacts.filter(
 			(contact) => contact.emails.length > 0,
 		).length;
 		const invalidMarks = this.parsed.contacts.flatMap((contact) =>
@@ -92,7 +99,11 @@ export class ContactModal extends Modal {
 		this.bodyEl.createEl("p", {
 			cls: "eo-muted",
 			text: this.parsed.headingFound
-				? `解析自第 ${this.parsed.headingLine} 行的联系人区段，共 ${this.parsed.contacts.length} 个条目，其中 ${withEmail} 个有邮箱${
+				? `解析自第 ${this.parsed.headingLine} 行的联系人区段，共 ${activeContacts.length} 个联系人${
+						departedCount > 0
+							? `（另有 ${departedCount} 个备注含「离职」，不计入也不联系）`
+							: ""
+					}，其中 ${withEmail} 个有邮箱${
 						invalidMarks.length > 0
 							? `；已标记失效的联系方式 ${invalidMarks.length} 个（${summarizeInvalidStatuses(invalidMarks)}）`
 							: ""
@@ -142,7 +153,12 @@ export class ContactModal extends Modal {
 			text: contact.name || contact.raw,
 		});
 		nameEl.title = contact.raw;
-		if (contact.emails.length === 0) {
+		if (isDepartedContact(contact)) {
+			head.createSpan({
+				cls: "eo-badge eo-badge-warn",
+				text: "已离职",
+			});
+		} else if (contact.emails.length === 0) {
 			head.createSpan({ cls: "eo-badge eo-badge-warn", text: "无邮箱" });
 		}
 		const actions = head.createSpan({ cls: "eo-contact-actions" });

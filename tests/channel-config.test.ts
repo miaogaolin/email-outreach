@@ -197,6 +197,21 @@ test("按渠道分组：每个联系人只进一个组，组按列表顺序排�
 	);
 });
 
+test("备注标记离职的联系人不参与渠道选择与破冰分组", () => {
+	const departed = {
+		...contact("C1", [{ tag: "#Contact/WA", content: "+19185514828" }]),
+		notes: ["已离职"],
+	};
+	const active = contact("C2", [
+		{ tag: "#Contact/LinkedIn", content: "in/y" },
+	]);
+	const configs = [config({ channel: "WA" }), config({ channel: "LinkedIn" })];
+	assertEqual(selectContactChannel(departed, configs, true), null, "已离职不选渠道");
+	const groups = groupContactsByChannel([departed, active], configs, true);
+	assertEqual(groups.length, 1, "只剩正常联系人的分组");
+	assertEqual(groups[0]!.map((item) => item.contact.id), ["C2"], "已离职不进分组");
+});
+
 test("失效渠道不参与选择，按优先级顺延到下一条", () => {
 	const marked = contact("C1", [
 		{ tag: "#Contact/WA", content: "+19185514828", status: "失效" },

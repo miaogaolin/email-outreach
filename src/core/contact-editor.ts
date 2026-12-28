@@ -63,10 +63,10 @@ const LINK_PLATFORM_TAGS: Array<{ tag: string; domains: string[] }> = [
 	{ tag: "#Contact/Line", domains: ["line.me"] },
 ];
 
-/** 电话/链接行：`tag` 为空表示不加渠道标签；`mark` 是状态标签（`#联系状态/…`）。 */
+/** 电话/链接行：`tags` 为空表示不加渠道标签，可同时选多个渠道；`mark` 是状态标签（`#联系状态/…`）。 */
 export interface ContactDraftValue {
 	value: string;
-	tag: string;
+	tags: string[];
 	mark: string;
 }
 
@@ -141,19 +141,42 @@ export function contactTagOptions(used: readonly string[] = []): string[] {
 }
 
 /**
- * 电话行的渠道下拉选项：去掉 LinkedIn / Facebook / Instagram / Email 这些
- * 不能通过手机号联系的渠道；旧数据里已有的冲突标签仍保留为可选项。
+ * 电话行的渠道多选项：去掉 LinkedIn / Facebook / Instagram / Email 这些
+ * 不能通过手机号联系的渠道；当前已选的标签（哪怕是旧冲突标签或别名）保留为可选项。
+ * 按渠道键去重，并且当前写法优先于默认写法（例如已选 `#Contact/WhatsApp` 时
+ * 不再重复给出 `#Contact/WA`）。
  */
 export function phoneChannelTagOptions(
 	allOptions: readonly string[],
-	currentTag = "",
+	currentTags: string | readonly string[] = "",
 ): string[] {
-	const out = allOptions.filter((tag) => {
-		const key = channelKey(tag);
-		return !key || !PHONE_INCOMPATIBLE_CHANNELS.has(key);
-	});
-	const current = currentTag.trim();
-	if (current && !out.includes(current)) out.push(current);
+	const list = (typeof currentTags === "string" ? [currentTags] : currentTags)
+		.map((tag) => tag.trim())
+		.filter(Boolean);
+	const currentByKey = new Map<string, string>();
+	for (const tag of list) {
+		const key = (channelKey(tag) ?? tag).toLowerCase();
+		if (!currentByKey.has(key)) currentByKey.set(key, tag);
+	}
+	const out: string[] = [];
+	const seen = new Set<string>();
+	const push = (tag: string): void => {
+		const key = (channelKey(tag) ?? tag).toLowerCase();
+		if (!key || seen.has(key)) return;
+		seen.add(key);
+		out.push(tag);
+	};
+	for (const tag of allOptions) {
+		const key = (channelKey(tag) ?? tag).toLowerCase();
+		const current = currentByKey.get(key);
+		if (current) {
+			push(current);
+			continue;
+		}
+		if (PHONE_INCOMPATIBLE_CHANNELS.has(key)) continue;
+		push(tag);
+	}
+	for (const tag of list) push(tag);
 	return out;
 }
 
@@ -190,9 +213,13 @@ function linkHostname(value: string): string | null {
 	}
 }
 
-/** 电话行选了 WhatsApp 渠道且号码有效时给出 wa.me 人工验证链接。 */
-export function phoneWhatsAppLink(value: string, tag: string): string | null {
-	if (!isWhatsAppChannel(tag)) return null;
+/** 电话行选了 WhatsApp 渠道且号码有效时给出 wa.me 人工验证链接（可同时选多个渠道）。 */
+export function phoneWhatsAppLink(
+	value: string,
+	tags: string | readonly string[],
+): string | null {
+	const list = typeof tags === "string" ? [tags] : tags;
+	if (!list.some((tag) => isWhatsAppChannel(tag))) return null;
 	return whatsAppLink(value);
 }
 
@@ -230,6 +257,20 @@ function cleanList(values: readonly string[]): string[] {
 	return out;
 }
 
+function cleanTags(tags: readonly string[]): string[] {
+	const seen = new Set<string>();
+	const out: string[] = [];
+	for (const raw of tags) {
+		const tag = raw.trim();
+		if (!tag) continue;
+		const key = (channelKey(tag) ?? tag).toLowerCase();
+		if (seen.has(key)) continue;
+		seen.add(key);
+		out.push(tag);
+	}
+	return out;
+}
+
 function cleanValueRows(rows: readonly ContactDraftValue[]): ContactDraftValue[] {
 	const seen = new Set<string>();
 	const out: ContactDraftValue[] = [];
@@ -239,7 +280,11 @@ function cleanValueRows(rows: readonly ContactDraftValue[]): ContactDraftValue[]
 		const key = value.toLowerCase();
 		if (seen.has(key)) continue;
 		seen.add(key);
-		out.push({ value, tag: row.tag.trim(), mark: row.mark.trim() });
+		out.push({
+			value,
+			tags: cleanTags(row.tags ?? []),
+			mark: row.mark.trim(),
+		});
 	}
 	return out;
 }
@@ -287,25 +332,27 @@ export function draftHasEffectiveContact(draft: ContactDraft): boolean {
 export const draftHasEffectiveEmail = draftHasEffectiveContact;
 
 export function contactDraftFromContact(contact: Contact): ContactDraft {
-	// 渠道标签与电话/链接行一一对应：取到就化成那一行的下拉值，剩下的当「其它渠道」。
+	// 渠道标签与电话/链接行一一对应：同一行多个标签都要挂回去，剩下的当「其它渠道」。
 	const channels = contact.channels.map((channel) => ({ ...channel }));
-	const takeTag = (value: string): string => {
+	const takeTags = (value: string): string[] => {
 		const key = value.trim();
-		if (!key) return "";
-		const index = channels.findIndex(
-			(channel) => channel.content.trim() === key,
-		);
-		if (index < 0) return "";
-		return channels.splice(index, 1)[0]!.tag;
+		if (!key) return [];
+		const tags: string[] = [];
+		for (let i = channels.length - 1; i >= 0; i--) {
+			if (channels[i]!.content.trim() === key) {
+				tags.unshift(channels.splice(i, 1)[0]!.tag);
+			}
+		}
+		return cleanTags(tags);
 	};
 	const phones = contact.phones.map((value) => ({
 		value,
-		tag: takeTag(value),
+		tags: takeTags(value),
 		mark: statusMarkOf(contact, "phone", value),
 	}));
 	const links = contact.links.map((value) => ({
 		value,
-		tag: takeTag(value),
+		tags: takeTags(value),
 		mark: statusMarkOf(contact, "link", value),
 	}));
 	return {
@@ -343,9 +390,11 @@ export function validateContactDraft(draft: ContactDraft): string[] {
 		}
 	}
 	for (const row of [...draft.phones, ...draft.links]) {
-		const tag = row.tag.trim();
-		if (tag && !CHANNEL_TAG_RE.test(tag)) {
-			errors.push(`渠道标签要以 #Contact 开头：${tag}`);
+		for (const rawTag of row.tags ?? []) {
+			const tag = rawTag.trim();
+			if (tag && !CHANNEL_TAG_RE.test(tag)) {
+				errors.push(`渠道标签要以 #Contact 开头：${tag}`);
+			}
 		}
 		if (!isEffectiveContactStatusTag(row.mark)) {
 			errors.push(
@@ -382,32 +431,29 @@ export function renderContactBlock(draft: ContactDraft): string[] {
 	const lines: string[] = [head];
 	// 标签挂在邮箱行上时（`#Contact/Email`），合并回邮箱行，避免多出一行重复的邮箱。
 	const extra = draft.extraChannels.map((channel) => ({ ...channel }));
-	const takeExtraFor = (value: string):
-		| { tag: string; content: string; mark: string }
-		| null => {
-		if (!value) return null;
-		const index = extra.findIndex(
-			(channel) => channel.content.trim().toLowerCase() === value.toLowerCase(),
-		);
-		if (index < 0) return null;
-		return extra.splice(index, 1)[0]!;
-	};
 	for (const email of cleanList(draft.emails.map((row) => row.value))) {
-		const channel = takeExtraFor(email);
+		const emailChannels: string[] = [];
+		for (let i = extra.length - 1; i >= 0; i--) {
+			if (
+				extra[i]!.content.trim().toLowerCase() === email.toLowerCase()
+			) {
+				emailChannels.unshift(extra.splice(i, 1)[0]!.tag);
+			}
+		}
 		const mark = (draft.emails.find(
 			(row) => row.value.trim().toLowerCase() === email.toLowerCase(),
 		)?.mark ?? "").trim();
-		const tags = [mark, channel?.tag ?? ""]
+		const tags = [mark, ...cleanTags(emailChannels)]
 			.filter(Boolean)
 			.join(" ");
 		lines.push(`\t- ${email}${tags ? ` ${tags}` : ""}`);
 	}
 	for (const row of cleanValueRows(draft.phones)) {
-		const tags = [row.mark, row.tag].filter(Boolean).join(" ");
+		const tags = [row.mark, ...row.tags].filter(Boolean).join(" ");
 		lines.push(`\t- ${row.value}${tags ? ` ${tags}` : ""}`);
 	}
 	for (const row of cleanValueRows(draft.links)) {
-		const tags = [row.mark, row.tag].filter(Boolean).join(" ");
+		const tags = [row.mark, ...row.tags].filter(Boolean).join(" ");
 		lines.push(`\t- ${row.value}${tags ? ` ${tags}` : ""}`);
 	}
 	for (const channel of extra) {
