@@ -38,7 +38,6 @@ const schema_1 = require("src/core/schema.ts");
 const selection_1 = require("src/core/selection.ts");
 const send_queue_1 = require("src/core/send-queue.ts");
 const send_time_1 = require("src/core/send-time.ts");
-const types_1 = require("src/core/types.ts");
 const wikilinks_1 = require("src/core/wikilinks.ts");
 const bounce_state_1 = require("src/core/bounce-state.ts");
 const bounce_report_1 = require("src/core/bounce-report.ts");
@@ -1221,27 +1220,14 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             const greetingKnowledge = await this.loadGreetingKnowledge();
             // 已经用冷却弹窗确认过的批次不再弹第二个确认框。
             if (cooldown.cooling.length === 0) {
+                const reach = await this.repo.loadContactReachTotal(chosen);
                 const confirmed = await (0, confirm_1.confirm)(this.app, {
                     title: "生成开发邮件",
                     confirmText: `开始生成（${chosen.length} 家客户）`,
                     build: (container) => {
                         container.createEl("p", { text: `客户数量：${chosen.length} 家` });
-                        const list = container.createEl("ul");
-                        list.createEl("li", {
-                            text: "只为有邮箱且适合的联系人生成，一个客户可能生成多封（最多 5 封）",
-                        });
-                        list.createEl("li", {
-                            text: "发送时间按客户地区时区、跟进次数和最近联系时间自动计算",
-                        });
-                        list.createEl("li", {
-                            text: "没有可用联系人的客户不会调用 AI，并会在列表里标记",
-                        });
-                        if (this.settings.channelGreetingEnabled &&
-                            this.settings.channelConfigs.some((config) => config.enabled &&
-                                config.instructionFile.trim() !== "")) {
-                            list.createEl("li", {
-                                text: "渠道破冰：每个联系人按优先级选一个已开启的 #Contact 渠道，用各自的指导文件生成破冰文案",
-                            });
+                        for (const line of (0, contact_parser_1.describeContactReachCounts)(reach)) {
+                            container.createEl("p", { text: line });
                         }
                         container.createEl("p", {
                             cls: "eo-muted",
@@ -1462,7 +1448,6 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             contacts,
             analysis: (0, ai_file_1.analysisRecordToResult)(parsed.file.analysis),
             language,
-            maxEmails: types_1.MAX_EMAILS_PER_CUSTOMER,
             attachmentCatalog: (0, attachments_1.buildAttachmentCatalog)((0, pipeline_1.attachmentCatalogSources)(this.adapter, loaded.bundle, this.settings.outputDir)),
             focusContactId: focusContact.id,
             emailHistory: parsed.file.emails.filter((item) => item.id !== record.id),
@@ -6701,11 +6686,16 @@ exports.invalidStatusOf = invalidStatusOf;
 exports.contactsWithUsableEmail = contactsWithUsableEmail;
 exports.isUsableContact = isUsableContact;
 exports.countContacts = countContacts;
+exports.emptyContactReachCounts = emptyContactReachCounts;
+exports.addContactReachCounts = addContactReachCounts;
+exports.countContactReach = countContactReach;
+exports.describeContactReachCounts = describeContactReachCounts;
 exports.isEffectiveEmail = isEffectiveEmail;
 exports.extractContactSection = extractContactSection;
 exports.stripFrontmatter = stripFrontmatter;
 exports.findContact = findContact;
 exports.findContactByEmail = findContactByEmail;
+const channel_labels_1 = require("src/core/channel-labels.ts");
 const contact_status_1 = require("src/core/contact-status.ts");
 const HEADING_RE = /^##[ \t]+(contact|contacts|联系人|联系方式)[ \t]*$/i;
 const SECTION_END_RE = /^#{1,2}[ \t]+\S/;
@@ -7369,6 +7359,44 @@ function countContacts(contacts) {
         usable: contacts.filter(isUsableContact).length,
         total: contacts.length,
     };
+}
+function emptyContactReachCounts() {
+    return { email: 0, whatsapp: 0, linkedin: 0 };
+}
+function addContactReachCounts(left, right) {
+    return {
+        email: left.email + right.email,
+        whatsapp: left.whatsapp + right.whatsapp,
+        linkedin: left.linkedin + right.linkedin,
+    };
+}
+/** 数联系人里可用的邮箱 / WhatsApp / LinkedIn 触达人数。 */
+function countContactReach(contacts) {
+    const counts = emptyContactReachCounts();
+    for (const contact of contacts) {
+        if (usableEmails(contact).length > 0)
+            counts.email++;
+        const channels = usableChannels(contact);
+        if (channels.some((channel) => (0, channel_labels_1.channelKey)(channel.tag) === "whatsapp")) {
+            counts.whatsapp++;
+        }
+        const hasLinkedInChannel = channels.some((channel) => (0, channel_labels_1.channelKey)(channel.tag) === "linkedin");
+        const hasLinkedInLink = usableLinks(contact).some((link) => /(?:^|\/\/|\.)linkedin\.com\//i.test(link));
+        if (hasLinkedInChannel || hasLinkedInLink)
+            counts.linkedin++;
+    }
+    return counts;
+}
+/** 生成确认弹窗里的统计文案；为 0 的渠道不显示。 */
+function describeContactReachCounts(counts) {
+    const lines = [];
+    if (counts.email > 0)
+        lines.push(`邮箱联系：${counts.email} 人`);
+    if (counts.whatsapp > 0)
+        lines.push(`WhatsApp 联系：${counts.whatsapp} 人`);
+    if (counts.linkedin > 0)
+        lines.push(`领英联系：${counts.linkedin} 人`);
+    return lines;
 }
 /** 某个邮箱是否被标了 `#联系状态/有效沟通`。 */
 function isEffectiveEmail(contact, email) {
@@ -11063,8 +11091,8 @@ function buildEmailUserPrompt(args) {
         parts.push(`- 只针对联系人 ${focus} 生成 1 封开发邮件（重新生成）`);
     }
     else {
-        parts.push(`- 每位带邮箱的联系人一封，最多 ${args.maxEmails} 封`);
-        parts.push("- 不要跳过任何有邮箱的联系人；按适合程度排序");
+        parts.push("- 每位带邮箱的联系人一封，按适合程度排序");
+        parts.push("- 不要跳过任何有邮箱的联系人");
     }
     if (args.analysis) {
         parts.push("");
@@ -12117,7 +12145,6 @@ const attachments_1 = require("src/core/attachments.ts");
 const body_links_1 = require("src/core/body-links.ts");
 const summary_1 = require("src/core/summary.ts");
 const send_time_1 = require("src/core/send-time.ts");
-const types_1 = require("src/core/types.ts");
 exports.GREETING_MAX_CHARS = 400;
 function isRecord(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -12354,13 +12381,9 @@ function validateAIResult(raw, ctx) {
             noSuitableContactReason,
         };
     }
-    if (emailsRaw.length > types_1.MAX_EMAILS_PER_CUSTOMER) {
-        warnings.push(`返回了 ${emailsRaw.length} 封邮件，只采用前 ${types_1.MAX_EMAILS_PER_CUSTOMER} 封`);
-    }
     const seenContacts = new Set();
     const seenEmails = new Set();
-    const slice = emailsRaw.slice(0, types_1.MAX_EMAILS_PER_CUSTOMER);
-    slice.forEach((item, index) => {
+    emailsRaw.forEach((item, index) => {
         const parsed = parseEmailDraft(item, index, ctx, seenContacts, seenEmails);
         warnings.push(...parsed.warnings);
         if (parsed.draft) {
@@ -12371,7 +12394,7 @@ function validateAIResult(raw, ctx) {
             warnings.push(`${issue.field}：${issue.message}，已跳过这封邮件`);
         }
     });
-    if (slice.length > 0 && emails.length === 0) {
+    if (emailsRaw.length > 0 && emails.length === 0) {
         errors.push({
             field: "emails",
             message: "返回的邮件全部未通过校验",
@@ -13288,7 +13311,7 @@ function resolveSendTime(input) {
 function sendTimeBrief(input) {
     var _a, _b, _c, _d, _e, _f, _g;
     const now = (_a = input.now) !== null && _a !== void 0 ? _a : new Date();
-    const count = Math.min(Math.max(Math.floor((_b = input.maxEmails) !== null && _b !== void 0 ? _b : 1), 1), 5);
+    const count = Math.max(Math.floor((_b = input.maxEmails) !== null && _b !== void 0 ? _b : 1), 1);
     const { timezone } = resolveTimezone(input.region);
     const localParts = partsInZone(now, timezone);
     const beijingParts = partsInZone(now, BEIJING_TIMEZONE);
@@ -13826,7 +13849,7 @@ function summaryWarnings(summary, subject) {
 __modules["src/core/types.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.MAX_EMAILS_PER_CUSTOMER = exports.EMAIL_DISPLAY_STATUSES = exports.EMAIL_STATUSES = void 0;
+exports.EMAIL_DISPLAY_STATUSES = exports.EMAIL_STATUSES = void 0;
 exports.EMAIL_STATUSES = [
     "Generated",
     "Accepted",
@@ -13838,8 +13861,6 @@ exports.EMAIL_DISPLAY_STATUSES = [
     "Sent",
     "Rejected",
 ];
-/** 每个客户每次最多生成多少封邮件。 */
-exports.MAX_EMAILS_PER_CUSTOMER = 5;
 
 };
 __modules["src/core/view-scroll.ts"] = function(module, exports, require) {
@@ -14832,6 +14853,17 @@ function renderBasesRoot(root, view, plugin) {
         const tableContainer = body.createDiv({ cls: "eo-table-wrap" });
         // Base 的筛选/搜索变化后，隐藏的客户不能继续留在选区里。
         const selected = plugin.pruneSelection(rows.map((row) => row.key));
+        // 已缓存为「无有效联系人」的行不参与勾选，清掉上次遗留的选区。
+        let prunedKnownNoContact = false;
+        for (const row of rows) {
+            const counts = plugin.repo.getContactCount(row.record);
+            if (counts && counts.usable === 0 && selected.has(row.key)) {
+                selected.delete(row.key);
+                prunedKnownNoContact = true;
+            }
+        }
+        if (prunedKnownNoContact)
+            plugin.setSelected(selected);
         let runBar = null;
         const applySelection = () => {
             plugin.setSelected(selected);
@@ -14849,12 +14881,12 @@ function renderBasesRoot(root, view, plugin) {
                     selected.delete(key);
                 applySelection();
             },
-            onToggleAll: (checked) => {
-                for (const row of rows) {
+            onToggleAll: (checked, keys) => {
+                for (const key of keys) {
                     if (checked)
-                        selected.add(row.key);
+                        selected.add(key);
                     else
-                        selected.delete(row.key);
+                        selected.delete(key);
                 }
                 applySelection();
             },
@@ -14876,7 +14908,12 @@ function renderBasesRoot(root, view, plugin) {
             },
         });
         tableHandle = table;
-        (0, contact_counts_1.fillContactCounts)(plugin.repo, rows, table, () => token === drawToken);
+        (0, contact_counts_1.fillContactCounts)(plugin.repo, rows, table, () => token === drawToken, (key, counts) => {
+            if (counts && counts.usable === 0 && selected.has(key)) {
+                selected.delete(key);
+                applySelection();
+            }
+        });
         const info = body.createDiv({ cls: "eo-muted eo-bases-info" });
         const sort = (_f = (_e = (_d = view.config) === null || _d === void 0 ? void 0 : _d.getSort) === null || _e === void 0 ? void 0 : _e.call(_d)) !== null && _f !== void 0 ? _f : [];
         const sortText = sort.length > 0
@@ -16543,7 +16580,7 @@ function yieldToUi() {
  * 联系人数量要读客户笔记正文。渲染时先用缓存值，缺失的在这里按少量并发
  * 补齐，只更新对应单元格，避免打开工作台时同步读几百个文件卡住界面。
  */
-function fillContactCounts(repo, rows, table, isCurrent) {
+function fillContactCounts(repo, rows, table, isCurrent, onLoaded) {
     const pending = rows.filter((row) => repo.getContactCount(row.record) === null);
     if (pending.length === 0)
         return;
@@ -16557,11 +16594,13 @@ function fillContactCounts(repo, rows, table, isCurrent) {
                 const count = await repo.loadContactCount(row.record);
                 if (isCurrent() && table.isConnected()) {
                     table.setContactCount(row.key, count);
+                    onLoaded === null || onLoaded === void 0 ? void 0 : onLoaded(row.key, count);
                 }
             }
             catch (_a) {
                 if (isCurrent() && table.isConnected()) {
                     table.setContactCount(row.key, null);
+                    onLoaded === null || onLoaded === void 0 ? void 0 : onLoaded(row.key, null);
                 }
             }
             await yieldToUi();
@@ -16662,8 +16701,8 @@ class CustomerRepo {
         this.cache = [];
         this.cacheKey = "";
         this.cacheTime = 0;
-        /** 联系人数量按 path + mtime 缓存，避免每次刷新工作台都重读所有客户笔记。 */
-        this.contactCounts = new Map();
+        /** 联系人数量与渠道统计按 path + mtime 缓存，避免每次刷新工作台都重读所有客户笔记。 */
+        this.contactStats = new Map();
         this.contactCountLoads = new Map();
     }
     dirKey() {
@@ -16722,10 +16761,17 @@ class CustomerRepo {
     }
     /** 已缓存的联系人数量（有效数 + 总条目数）；null 表示还没读取或文件已变化。 */
     getContactCount(record) {
-        const cached = this.contactCounts.get(record.path);
+        const cached = this.contactStats.get(record.path);
         if (!cached || cached.mtime !== record.mtime)
             return null;
         return cached.counts;
+    }
+    /** 已缓存的邮箱 / WhatsApp / LinkedIn 触达人数；null 表示还没读取或文件已变化。 */
+    getContactReach(record) {
+        const cached = this.contactStats.get(record.path);
+        if (!cached || cached.mtime !== record.mtime)
+            return null;
+        return cached.reach;
     }
     /** 读取并缓存一个客户的联系人数量。并发调用同一个文件时只读一次。 */
     async loadContactCount(record) {
@@ -16745,13 +16791,43 @@ class CustomerRepo {
         this.contactCountLoads.set(key, promise);
         return promise;
     }
+    /** 读取并缓存触达人数统计（复用联系人数量缓存里的同一次文件读取）。 */
+    async loadContactReach(record) {
+        var _a;
+        await this.loadContactCount(record);
+        return (_a = this.getContactReach(record)) !== null && _a !== void 0 ? _a : (0, contact_parser_1.emptyContactReachCounts)();
+    }
+    /** 并发读取多个客户并汇总触达人数；限制并发，避免一次打开太多文件。 */
+    async loadContactReachTotal(records) {
+        let total = (0, contact_parser_1.emptyContactReachCounts)();
+        let index = 0;
+        const worker = async () => {
+            while (index < records.length) {
+                const record = records[index++];
+                try {
+                    const reach = await this.loadContactReach(record);
+                    total = (0, contact_parser_1.addContactReachCounts)(total, reach);
+                }
+                catch (_a) {
+                    // 单个文件读失败按 0 计，不阻断弹窗显示。
+                }
+            }
+        };
+        await Promise.all(Array.from({ length: Math.min(6, records.length) }, () => worker()));
+        return total;
+    }
     async readContactCount(record) {
         const file = this.adapter.getFile(record.path);
         const content = file
             ? await this.app.vault.cachedRead(file)
             : await this.adapter.read(record.path);
-        const counts = (0, contact_parser_1.countContacts)((0, contact_parser_1.parseContacts)(content).contacts);
-        this.contactCounts.set(record.path, { mtime: record.mtime, counts });
+        const contacts = (0, contact_parser_1.parseContacts)(content).contacts;
+        const counts = (0, contact_parser_1.countContacts)(contacts);
+        this.contactStats.set(record.path, {
+            mtime: record.mtime,
+            counts,
+            reach: (0, contact_parser_1.countContactReach)(contacts),
+        });
         return counts;
     }
     async load(record, truncateChars) {
@@ -16760,9 +16836,10 @@ class CustomerRepo {
             ? await this.app.vault.cachedRead(file)
             : await this.adapter.read(record.path);
         const contacts = (0, contact_parser_1.parseContacts)(content);
-        this.contactCounts.set(record.path, {
+        this.contactStats.set(record.path, {
             mtime: record.mtime,
             counts: (0, contact_parser_1.countContacts)(contacts.contacts),
+            reach: (0, contact_parser_1.countContactReach)(contacts.contacts),
         });
         const contactSection = (0, contact_parser_1.extractContactSection)(content);
         let body = (0, contact_parser_1.stripFrontmatter)(content);
@@ -20803,7 +20880,6 @@ const contact_status_1 = require("src/core/contact-status.ts");
 const prompt_1 = require("src/core/prompt.ts");
 const schema_1 = require("src/core/schema.ts");
 const send_time_1 = require("src/core/send-time.ts");
-const types_1 = require("src/core/types.ts");
 const ai_client_1 = require("src/obsidian/ai-client.ts");
 const EMAIL_MAX_CHARS = 8000;
 /**
@@ -21064,7 +21140,7 @@ class Pipeline {
                 region,
                 now,
                 history,
-                maxEmails: types_1.MAX_EMAILS_PER_CUSTOMER,
+                maxEmails: emailContacts.length,
             });
             const emailPrompt = (0, prompt_1.buildEmailUserPrompt)({
                 knowledge: this.deps.knowledge,
@@ -21072,7 +21148,6 @@ class Pipeline {
                 contacts,
                 analysis: existingAnalysis,
                 language,
-                maxEmails: types_1.MAX_EMAILS_PER_CUSTOMER,
                 attachmentCatalog,
                 focusContactId: null,
                 emailHistory: existingEmails,
@@ -23642,7 +23717,6 @@ function renderCustomerTable(container, options) {
         type: "checkbox",
         attr: { "aria-label": "全选当前结果" },
     });
-    const visibleKeys = options.rows.map((row) => row.key);
     const contactsHead = headRow.createEl("th", {
         cls: "eo-col-contacts",
         text: "联系人",
@@ -23694,19 +23768,30 @@ function renderCustomerTable(container, options) {
     const mergedWidths = (0, column_widths_1.mergeColumnWidths)(resizeColumns.map((column) => ({ id: column.id, width: column.width })), options.columnWidths);
     const rowElements = new Map();
     const rowCheckboxes = new Map();
-    const contactCounts = new Map();
+    const contactButtons = new Map();
+    const contactCountByKey = new Map();
+    const hasUsableContacts = (counts) => counts !== null && counts.usable > 0;
+    const isSelectableKey = (key) => { var _a; return hasUsableContacts((_a = contactCountByKey.get(key)) !== null && _a !== void 0 ? _a : null); };
+    const selectableKeys = () => options.rows
+        .map((row) => row.key)
+        .filter((key) => isSelectableKey(key));
     const tbody = table.createEl("tbody");
     for (const row of options.rows) {
         const tr = tbody.createEl("tr", { cls: "eo-row" });
         rowElements.set(row.key, tr);
-        if (options.selected.has(row.key))
+        const initialCounts = options.contactCount(row);
+        contactCountByKey.set(row.key, initialCounts);
+        const selectable = hasUsableContacts(initialCounts);
+        if (selectable && options.selected.has(row.key))
             tr.addClass("is-selected");
         const selectCell = tr.createEl("td", { cls: "eo-col-select" });
         const checkbox = selectCell.createEl("input", {
             type: "checkbox",
             attr: { "aria-label": `选择 ${row.name}` },
         });
-        checkbox.checked = options.selected.has(row.key);
+        checkbox.checked = selectable && options.selected.has(row.key);
+        // 还没读到联系人数量、或确定没有有效联系人时，不显示复选框。
+        checkbox.hidden = !selectable;
         checkbox.addEventListener("click", (event) => event.stopPropagation());
         checkbox.addEventListener("change", () => {
             options.onToggle(row.key, checkbox.checked);
@@ -23721,12 +23806,12 @@ function renderCustomerTable(container, options) {
                 "aria-label": `查看 ${row.name} 的联系人`,
             },
         });
-        renderContactCount(countButton, options.contactCount(row), true);
+        renderContactCount(countButton, initialCounts, true);
         countButton.addEventListener("click", (event) => {
             event.stopPropagation();
             options.onOpenContacts(row);
         });
-        contactCounts.set(row.key, countButton);
+        contactButtons.set(row.key, countButton);
         for (const column of options.columns) {
             const td = tr.createEl("td");
             const value = column.render(row);
@@ -23739,13 +23824,15 @@ function renderCustomerTable(container, options) {
         }
     }
     const applySelectionSummary = () => {
-        const summary = (0, selection_1.selectionSummary)(visibleKeys, options.selected);
+        const keys = selectableKeys();
+        const summary = (0, selection_1.selectionSummary)(keys, options.selected);
         selectAllInput.checked = summary.checked;
         selectAllInput.indeterminate = summary.indeterminate;
+        selectAllInput.disabled = keys.length === 0;
     };
     applySelectionSummary();
     selectAllInput.addEventListener("change", () => {
-        options.onToggleAll(selectAllInput.checked);
+        options.onToggleAll(selectAllInput.checked, selectableKeys());
     });
     // 行都建好后再接列宽：填充列需要给每一行补一个单元格。
     const resizer = (0, column_resize_1.attachColumnResize)(table, headerCells, {
@@ -23762,19 +23849,38 @@ function renderCustomerTable(container, options) {
         updateSelection(selected) {
             var _a;
             for (const [key, checkbox] of rowCheckboxes) {
-                const checked = selected.has(key);
+                const selectable = isSelectableKey(key);
+                const checked = selectable && selected.has(key);
                 if (checkbox.checked !== checked)
                     checkbox.checked = checked;
-                (_a = rowElements.get(key)) === null || _a === void 0 ? void 0 : _a.classList.toggle("is-selected", checked);
+                (_a = rowElements
+                    .get(key)) === null || _a === void 0 ? void 0 : _a.classList.toggle("is-selected", checked);
             }
-            const summary = (0, selection_1.selectionSummary)(visibleKeys, selected);
+            const summary = (0, selection_1.selectionSummary)(selectableKeys(), selected);
             selectAllInput.checked = summary.checked;
             selectAllInput.indeterminate = summary.indeterminate;
+            selectAllInput.disabled = selectableKeys().length === 0;
         },
         setContactCount(key, counts) {
-            const button = contactCounts.get(key);
+            var _a;
+            const button = contactButtons.get(key);
             if (button)
                 renderContactCount(button, counts);
+            contactCountByKey.set(key, counts);
+            const checkbox = rowCheckboxes.get(key);
+            const selectable = hasUsableContacts(counts);
+            if (checkbox) {
+                checkbox.hidden = !selectable;
+                if (!selectable) {
+                    checkbox.checked = false;
+                }
+                else {
+                    checkbox.checked = options.selected.has(key);
+                }
+            }
+            (_a = rowElements
+                .get(key)) === null || _a === void 0 ? void 0 : _a.classList.toggle("is-selected", selectable && options.selected.has(key));
+            applySelectionSummary();
         },
         isConnected: () => table.isConnected,
         destroy: () => resizer.destroy(),
@@ -24469,6 +24575,17 @@ class WorkbenchView extends obsidian_1.ItemView {
         // 筛选条件变化后，已经不可见的客户不能继续留在选区里，
         // 否则用户无法取消勾选，只能删掉筛选条件。
         const selected = plugin.pruneSelection(rows.map((row) => row.key));
+        // 已缓存为「无有效联系人」的行不参与勾选，清掉上次遗留的选区。
+        let prunedKnownNoContact = false;
+        for (const row of rows) {
+            const counts = plugin.repo.getContactCount(row.record);
+            if (counts && counts.usable === 0 && selected.has(row.key)) {
+                selected.delete(row.key);
+                prunedKnownNoContact = true;
+            }
+        }
+        if (prunedKnownNoContact)
+            plugin.setSelected(selected);
         this.renderRunBanner(container);
         const tableContainer = container.createDiv({ cls: "eo-table-wrap" });
         const columns = this.buildColumns(records, generation.byCustomer, now);
@@ -24489,12 +24606,12 @@ class WorkbenchView extends obsidian_1.ItemView {
                     selected.delete(key);
                 applySelection();
             },
-            onToggleAll: (checked) => {
-                for (const row of rows) {
+            onToggleAll: (checked, keys) => {
+                for (const key of keys) {
                     if (checked)
-                        selected.add(row.key);
+                        selected.add(key);
                     else
-                        selected.delete(row.key);
+                        selected.delete(key);
                 }
                 applySelection();
             },
@@ -24529,7 +24646,12 @@ class WorkbenchView extends obsidian_1.ItemView {
             },
         });
         this.tableHandle = table;
-        (0, contact_counts_1.fillContactCounts)(plugin.repo, rows, table, () => token === this.renderToken);
+        (0, contact_counts_1.fillContactCounts)(plugin.repo, rows, table, () => token === this.renderToken, (key, counts) => {
+            if (counts && counts.usable === 0 && selected.has(key)) {
+                selected.delete(key);
+                applySelection();
+            }
+        });
         const footer = container.createDiv({ cls: "eo-footer" });
         const info = footer.createDiv({ cls: "eo-muted eo-workbench-info" });
         const infoParts = [`共 ${rows.length} 家`];

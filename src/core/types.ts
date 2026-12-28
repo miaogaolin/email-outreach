@@ -115,9 +115,6 @@ export interface EmailDraft {
 	attachments: string[];
 }
 
-/** 每个客户每次最多生成多少封邮件。 */
-export const MAX_EMAILS_PER_CUSTOMER = 5;
-
 export type CustomerDevStatusKind =
 	| "generated"
 	| "no_contact"

@@ -682,10 +682,7 @@ export function sendTimeBrief(input: {
 	maxEmails?: number;
 }): SendTimeBrief {
 	const now = input.now ?? new Date();
-	const count = Math.min(
-		Math.max(Math.floor(input.maxEmails ?? 1), 1),
-		5,
-	);
+	const count = Math.max(Math.floor(input.maxEmails ?? 1), 1);
 	const { timezone } = resolveTimezone(input.region);
 	const localParts = partsInZone(now, timezone);
 	const beijingParts = partsInZone(now, BEIJING_TIMEZONE);

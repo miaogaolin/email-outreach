@@ -37,7 +37,8 @@ export interface CustomerTableOptions {
 	rows: CustomerRow[];
 	selected: Set<string>;
 	onToggle: (key: string, checked: boolean) => void;
-	onToggleAll: (checked: boolean) => void;
+	/** keys 只包含有有效联系人的行，没有联系人的客户不会被全选。 */
+	onToggleAll: (checked: boolean, keys: string[]) => void;
 	/** 联系人数量（有效数 + 总条目数）；null 表示还没读取完成。 */
 	contactCount: (row: CustomerRow) => ContactCounts | null;
 	onOpenContacts: (row: CustomerRow) => void;
@@ -87,8 +88,6 @@ export function renderCustomerTable(
 		type: "checkbox",
 		attr: { "aria-label": "全选当前结果" },
 	});
-	const visibleKeys = options.rows.map((row) => row.key);
-
 	const contactsHead = headRow.createEl("th", {
 		cls: "eo-col-contacts",
 		text: "联系人",
@@ -145,20 +144,34 @@ export function renderCustomerTable(
 
 	const rowElements = new Map<string, HTMLTableRowElement>();
 	const rowCheckboxes = new Map<string, HTMLInputElement>();
-	const contactCounts = new Map<string, HTMLButtonElement>();
+	const contactButtons = new Map<string, HTMLButtonElement>();
+	const contactCountByKey = new Map<string, ContactCounts | null>();
+	const hasUsableContacts = (counts: ContactCounts | null): boolean =>
+		counts !== null && counts.usable > 0;
+	const isSelectableKey = (key: string): boolean =>
+		hasUsableContacts(contactCountByKey.get(key) ?? null);
+	const selectableKeys = (): string[] =>
+		options.rows
+			.map((row) => row.key)
+			.filter((key) => isSelectableKey(key));
 
 	const tbody = table.createEl("tbody");
 	for (const row of options.rows) {
 		const tr = tbody.createEl("tr", { cls: "eo-row" });
 		rowElements.set(row.key, tr);
-		if (options.selected.has(row.key)) tr.addClass("is-selected");
+		const initialCounts = options.contactCount(row);
+		contactCountByKey.set(row.key, initialCounts);
+		const selectable = hasUsableContacts(initialCounts);
+		if (selectable && options.selected.has(row.key)) tr.addClass("is-selected");
 
 		const selectCell = tr.createEl("td", { cls: "eo-col-select" });
 		const checkbox = selectCell.createEl("input", {
 			type: "checkbox",
 			attr: { "aria-label": `选择 ${row.name}` },
 		});
-		checkbox.checked = options.selected.has(row.key);
+		checkbox.checked = selectable && options.selected.has(row.key);
+		// 还没读到联系人数量、或确定没有有效联系人时，不显示复选框。
+		checkbox.hidden = !selectable;
 		checkbox.addEventListener("click", (event) => event.stopPropagation());
 		checkbox.addEventListener("change", () => {
 			options.onToggle(row.key, checkbox.checked);
@@ -174,12 +187,12 @@ export function renderCustomerTable(
 				"aria-label": `查看 ${row.name} 的联系人`,
 			},
 		});
-		renderContactCount(countButton, options.contactCount(row), true);
+		renderContactCount(countButton, initialCounts, true);
 		countButton.addEventListener("click", (event) => {
 			event.stopPropagation();
 			options.onOpenContacts(row);
 		});
-		contactCounts.set(row.key, countButton);
+		contactButtons.set(row.key, countButton);
 
 		for (const column of options.columns) {
 			const td = tr.createEl("td");
@@ -193,14 +206,16 @@ export function renderCustomerTable(
 	}
 
 	const applySelectionSummary = (): void => {
-		const summary = selectionSummary(visibleKeys, options.selected);
+		const keys = selectableKeys();
+		const summary = selectionSummary(keys, options.selected);
 		selectAllInput.checked = summary.checked;
 		selectAllInput.indeterminate = summary.indeterminate;
+		selectAllInput.disabled = keys.length === 0;
 	};
 	applySelectionSummary();
 
 	selectAllInput.addEventListener("change", () => {
-		options.onToggleAll(selectAllInput.checked);
+		options.onToggleAll(selectAllInput.checked, selectableKeys());
 	});
 
 	// 行都建好后再接列宽：填充列需要给每一行补一个单元格。
@@ -215,17 +230,39 @@ export function renderCustomerTable(
 	return {
 		updateSelection(selected: Set<string>): void {
 			for (const [key, checkbox] of rowCheckboxes) {
-				const checked = selected.has(key);
+				const selectable = isSelectableKey(key);
+				const checked = selectable && selected.has(key);
 				if (checkbox.checked !== checked) checkbox.checked = checked;
-				rowElements.get(key)?.classList.toggle("is-selected", checked);
+				rowElements
+					.get(key)
+					?.classList.toggle("is-selected", checked);
 			}
-			const summary = selectionSummary(visibleKeys, selected);
+			const summary = selectionSummary(selectableKeys(), selected);
 			selectAllInput.checked = summary.checked;
 			selectAllInput.indeterminate = summary.indeterminate;
+			selectAllInput.disabled = selectableKeys().length === 0;
 		},
 		setContactCount(key: string, counts: ContactCounts | null): void {
-			const button = contactCounts.get(key);
+			const button = contactButtons.get(key);
 			if (button) renderContactCount(button, counts);
+			contactCountByKey.set(key, counts);
+			const checkbox = rowCheckboxes.get(key);
+			const selectable = hasUsableContacts(counts);
+			if (checkbox) {
+				checkbox.hidden = !selectable;
+				if (!selectable) {
+					checkbox.checked = false;
+				} else {
+					checkbox.checked = options.selected.has(key);
+				}
+			}
+			rowElements
+				.get(key)
+				?.classList.toggle(
+					"is-selected",
+					selectable && options.selected.has(key),
+				);
+			applySelectionSummary();
 		},
 		isConnected: () => table.isConnected,
 		destroy: () => resizer.destroy(),

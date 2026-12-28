@@ -55,7 +55,6 @@ import type {
 	RunOutcome,
 	RunProgress,
 } from "../core/types";
-import { MAX_EMAILS_PER_CUSTOMER } from "../core/types";
 import {
 	AIClient,
 	CanceledError,
@@ -456,7 +455,7 @@ export class Pipeline {
 				region,
 				now,
 				history,
-				maxEmails: MAX_EMAILS_PER_CUSTOMER,
+				maxEmails: emailContacts.length,
 			});
 			const emailPrompt = buildEmailUserPrompt({
 				knowledge: this.deps.knowledge,
@@ -464,7 +463,6 @@ export class Pipeline {
 				contacts,
 				analysis: existingAnalysis,
 				language,
-				maxEmails: MAX_EMAILS_PER_CUSTOMER,
 				attachmentCatalog,
 				focusContactId: null,
 				emailHistory: existingEmails,

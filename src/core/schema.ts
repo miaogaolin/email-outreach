@@ -7,7 +7,6 @@ import { analyzeBodyWikiLinks } from "./body-links";
 import { summaryWarnings } from "./summary";
 import { normalizeSendDate } from "./send-time";
 import type { EmailDraft } from "./types";
-import { MAX_EMAILS_PER_CUSTOMER } from "./types";
 
 /** 渠道破冰文案草稿（由 `validateGreetingResult` 校验通过）。 */
 export interface GreetingDraft {
@@ -329,16 +328,9 @@ export function validateAIResult(
 			noSuitableContactReason,
 		};
 	}
-	if (emailsRaw.length > MAX_EMAILS_PER_CUSTOMER) {
-		warnings.push(
-			`返回了 ${emailsRaw.length} 封邮件，只采用前 ${MAX_EMAILS_PER_CUSTOMER} 封`,
-		);
-	}
-
 	const seenContacts = new Set<string>();
 	const seenEmails = new Set<string>();
-	const slice = emailsRaw.slice(0, MAX_EMAILS_PER_CUSTOMER);
-	slice.forEach((item, index) => {
+	emailsRaw.forEach((item, index) => {
 		const parsed = parseEmailDraft(
 			item,
 			index,
@@ -356,7 +348,7 @@ export function validateAIResult(
 		}
 	});
 
-	if (slice.length > 0 && emails.length === 0) {
+	if (emailsRaw.length > 0 && emails.length === 0) {
 		errors.push({
 			field: "emails",
 			message: "返回的邮件全部未通过校验",

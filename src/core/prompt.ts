@@ -151,8 +151,6 @@ export interface EmailPromptArgs {
 	contacts: Contact[];
 	analysis: AnalysisResult | null;
 	language: LanguageRequirement | null;
-	/** 本次允许生成的最大邮件数。 */
-	maxEmails: number;
 	/** 可选的附件候选清单（vault 路径）；空数组表示没有可带文件。 */
 	attachmentCatalog?: string[];
 	/** 重新生成时只针对这位联系人；普通生成传 null。 */
@@ -240,10 +238,8 @@ export function buildEmailUserPrompt(args: EmailPromptArgs): string {
 	if (focus) {
 		parts.push(`- 只针对联系人 ${focus} 生成 1 封开发邮件（重新生成）`);
 	} else {
-		parts.push(
-			`- 每位带邮箱的联系人一封，最多 ${args.maxEmails} 封`,
-		);
-		parts.push("- 不要跳过任何有邮箱的联系人；按适合程度排序");
+		parts.push("- 每位带邮箱的联系人一封，按适合程度排序");
+		parts.push("- 不要跳过任何有邮箱的联系人");
 	}
 	if (args.analysis) {
 		parts.push("");

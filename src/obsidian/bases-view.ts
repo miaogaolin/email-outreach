@@ -247,6 +247,16 @@ function renderBasesRoot(
 		const tableContainer = body.createDiv({ cls: "eo-table-wrap" });
 		// Base 的筛选/搜索变化后，隐藏的客户不能继续留在选区里。
 		const selected = plugin.pruneSelection(rows.map((row) => row.key));
+		// 已缓存为「无有效联系人」的行不参与勾选，清掉上次遗留的选区。
+		let prunedKnownNoContact = false;
+		for (const row of rows) {
+			const counts = plugin.repo.getContactCount(row.record);
+			if (counts && counts.usable === 0 && selected.has(row.key)) {
+				selected.delete(row.key);
+				prunedKnownNoContact = true;
+			}
+		}
+		if (prunedKnownNoContact) plugin.setSelected(selected);
 		let runBar: RunBarHandle | null = null;
 		const applySelection = (): void => {
 			plugin.setSelected(selected);
@@ -262,10 +272,10 @@ function renderBasesRoot(
 				else selected.delete(key);
 				applySelection();
 			},
-			onToggleAll: (checked) => {
-				for (const row of rows) {
-					if (checked) selected.add(row.key);
-					else selected.delete(row.key);
+			onToggleAll: (checked, keys) => {
+				for (const key of keys) {
+					if (checked) selected.add(key);
+					else selected.delete(key);
 				}
 				applySelection();
 			},
@@ -293,6 +303,12 @@ function renderBasesRoot(
 			rows,
 			table,
 			() => token === drawToken,
+			(key, counts) => {
+				if (counts && counts.usable === 0 && selected.has(key)) {
+					selected.delete(key);
+					applySelection();
+				}
+			},
 		);
 
 		const info = body.createDiv({ cls: "eo-muted eo-bases-info" });

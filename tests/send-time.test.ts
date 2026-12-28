@@ -354,3 +354,15 @@ test("sendTimeBrief 给出时区、当地现在与各封最早日期", () => {
 	assertEqual(brief.latestDate, "2026-12-13", "基准 + 30 天");
 	assert(brief.baselineReason.includes("首次联系"), "基准说明");
 });
+
+
+test("sendTimeBrief 不再限制最多 5 封", () => {
+	const brief = sendTimeBrief({
+		region: US,
+		now: new Date("2026-11-13T12:00:00Z"),
+		maxEmails: 8,
+	});
+	assertEqual(brief.earliestDates.length, 8, "按传入的邮件数给出各封最早日期");
+	assertEqual(brief.earliestDates[0], "2026-11-13", "第一封");
+	assertEqual(brief.earliestDates[7], "2026-11-18", "第八封仍在错峰上限内");
+});

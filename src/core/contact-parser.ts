@@ -4,6 +4,7 @@ import type {
 	ContactParseResult,
 	ParseWarning,
 } from "./types";
+import { channelKey } from "./channel-labels";
 import {
 	EFFECTIVE_CONTACT_STATUS,
 	findContactStatusTag,
@@ -782,6 +783,59 @@ export function countContacts(contacts: Contact[]): ContactCounts {
 		usable: contacts.filter(isUsableContact).length,
 		total: contacts.length,
 	};
+}
+
+/** 按联系渠道统计联系人数量（同一人可同时计入多个渠道）。 */
+export interface ContactReachCounts {
+	email: number;
+	whatsapp: number;
+	linkedin: number;
+}
+
+export function emptyContactReachCounts(): ContactReachCounts {
+	return { email: 0, whatsapp: 0, linkedin: 0 };
+}
+
+export function addContactReachCounts(
+	left: ContactReachCounts,
+	right: ContactReachCounts,
+): ContactReachCounts {
+	return {
+		email: left.email + right.email,
+		whatsapp: left.whatsapp + right.whatsapp,
+		linkedin: left.linkedin + right.linkedin,
+	};
+}
+
+/** 数联系人里可用的邮箱 / WhatsApp / LinkedIn 触达人数。 */
+export function countContactReach(contacts: Contact[]): ContactReachCounts {
+	const counts = emptyContactReachCounts();
+	for (const contact of contacts) {
+		if (usableEmails(contact).length > 0) counts.email++;
+		const channels = usableChannels(contact);
+		if (channels.some((channel) => channelKey(channel.tag) === "whatsapp")) {
+			counts.whatsapp++;
+		}
+		const hasLinkedInChannel = channels.some(
+			(channel) => channelKey(channel.tag) === "linkedin",
+		);
+		const hasLinkedInLink = usableLinks(contact).some((link) =>
+			/(?:^|\/\/|\.)linkedin\.com\//i.test(link),
+		);
+		if (hasLinkedInChannel || hasLinkedInLink) counts.linkedin++;
+	}
+	return counts;
+}
+
+/** 生成确认弹窗里的统计文案；为 0 的渠道不显示。 */
+export function describeContactReachCounts(
+	counts: ContactReachCounts,
+): string[] {
+	const lines: string[] = [];
+	if (counts.email > 0) lines.push(`邮箱联系：${counts.email} 人`);
+	if (counts.whatsapp > 0) lines.push(`WhatsApp 联系：${counts.whatsapp} 人`);
+	if (counts.linkedin > 0) lines.push(`领英联系：${counts.linkedin} 人`);
+	return lines;
 }
 
 /** 某个邮箱是否被标了 `#联系状态/有效沟通`。 */

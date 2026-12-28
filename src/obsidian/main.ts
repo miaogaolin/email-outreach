@@ -22,6 +22,7 @@ import type { AILogEntry } from "../core/ai-log";
 import { buildAttachmentCatalog } from "../core/attachments";
 import { normalizeTableColumnWidths } from "../core/column-widths";
 import {
+	describeContactReachCounts,
 	findContactByEmail,
 	invalidStatusOf,
 	parseContacts,
@@ -127,7 +128,6 @@ import type {
 	RunOutcome,
 	RunStatusFile,
 } from "../core/types";
-import { MAX_EMAILS_PER_CUSTOMER } from "../core/types";
 import {
 	parseSingleWikilink,
 	shortLinkTarget,
@@ -1481,32 +1481,14 @@ export default class EmailOutreachPlugin
 
 			// 已经用冷却弹窗确认过的批次不再弹第二个确认框。
 			if (cooldown.cooling.length === 0) {
+				const reach = await this.repo.loadContactReachTotal(chosen);
 				const confirmed = await confirm(this.app, {
 					title: "生成开发邮件",
 					confirmText: `开始生成（${chosen.length} 家客户）`,
 					build: (container) => {
 						container.createEl("p", { text: `客户数量：${chosen.length} 家` });
-						const list = container.createEl("ul");
-						list.createEl("li", {
-							text: "只为有邮箱且适合的联系人生成，一个客户可能生成多封（最多 5 封）",
-						});
-						list.createEl("li", {
-							text: "发送时间按客户地区时区、跟进次数和最近联系时间自动计算",
-						});
-						list.createEl("li", {
-							text: "没有可用联系人的客户不会调用 AI，并会在列表里标记",
-						});
-						if (
-							this.settings.channelGreetingEnabled &&
-							this.settings.channelConfigs.some(
-								(config) =>
-									config.enabled &&
-									config.instructionFile.trim() !== "",
-							)
-						) {
-							list.createEl("li", {
-								text: "渠道破冰：每个联系人按优先级选一个已开启的 #Contact 渠道，用各自的指导文件生成破冰文案",
-							});
+						for (const line of describeContactReachCounts(reach)) {
+							container.createEl("p", { text: line });
 						}
 						container.createEl("p", {
 							cls: "eo-muted",
@@ -1787,7 +1769,6 @@ export default class EmailOutreachPlugin
 			contacts,
 			analysis: analysisRecordToResult(parsed.file.analysis),
 			language,
-			maxEmails: MAX_EMAILS_PER_CUSTOMER,
 			attachmentCatalog: buildAttachmentCatalog(
 				attachmentCatalogSources(
 					this.adapter,

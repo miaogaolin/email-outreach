@@ -1,3 +1,4 @@
+import type { ContactCounts } from "../core/contact-parser";
 import type { CustomerRepo } from "./customer-repo";
 import type { CustomerRow, CustomerTableHandle } from "./table";
 
@@ -17,6 +18,7 @@ export function fillContactCounts(
 	rows: CustomerRow[],
 	table: CustomerTableHandle,
 	isCurrent: () => boolean,
+	onLoaded?: (key: string, counts: ContactCounts | null) => void,
 ): void {
 	const pending = rows.filter(
 		(row) => repo.getContactCount(row.record) === null,
@@ -32,10 +34,12 @@ export function fillContactCounts(
 				const count = await repo.loadContactCount(row.record);
 				if (isCurrent() && table.isConnected()) {
 					table.setContactCount(row.key, count);
+					onLoaded?.(row.key, count);
 				}
 			} catch {
 				if (isCurrent() && table.isConnected()) {
 					table.setContactCount(row.key, null);
+					onLoaded?.(row.key, null);
 				}
 			}
 			await yieldToUi();

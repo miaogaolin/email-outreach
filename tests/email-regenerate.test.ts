@@ -220,7 +220,6 @@ test("重新生成时提示词聚焦原联系人", () => {
 		],
 		analysis: null,
 		language: null,
-		maxEmails: 5,
 		focusContactId: "C1",
 	});
 	assert(prompt.includes("只针对联系人 C1"), "明确聚焦联系人");
@@ -248,7 +247,6 @@ test("普通生成时要求为每位带邮箱的联系人各生成一封并含�
 		contacts: [],
 		analysis: null,
 		language: null,
-		maxEmails: 5,
 		focusContactId: null,
 	});
 	assert(prompt.includes("每位带邮箱的联系人一封"), "不再限定适合");
@@ -325,7 +323,6 @@ test("官网公共 / 无姓名联系人不把保留字当人名交给 AI", () =>
 		],
 		analysis: null,
 		language: null,
-		maxEmails: 5,
 		focusContactId: null,
 	});
 	const payload = JSON.parse(
@@ -351,7 +348,6 @@ test("固定前缀稳定：批量与重新生成在客户资料之前逐字节�
 		contacts: [contactFixture("Daniel Mueller", "C1")],
 		analysis: null,
 		language: null,
-		maxEmails: 5,
 		attachmentCatalog: ["附件/目录.pdf"],
 	};
 	const batch = buildEmailUserPrompt({ ...common, focusContactId: null });
@@ -376,7 +372,6 @@ test("变量段 JSON 为紧凑单行", () => {
 		contacts: [contactFixture("Daniel Mueller", "C1")],
 		analysis: null,
 		language: null,
-		maxEmails: 5,
 		focusContactId: null,
 	});
 	const contactsLine = prompt
@@ -396,7 +391,6 @@ test("传 sendTime 时提示词给出当地日期与节假日要求", () => {
 		contacts: [],
 		analysis: null,
 		language: null,
-		maxEmails: 5,
 		focusContactId: null,
 		sendTime: sendTimeBrief({
 			region: "美国",

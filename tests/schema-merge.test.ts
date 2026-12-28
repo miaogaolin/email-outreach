@@ -1,5 +1,4 @@
 import { parseJsonLoose, validateAIResult } from "../src/core/schema";
-import { MAX_EMAILS_PER_CUSTOMER } from "../src/core/types";
 import { suite, test, assert, assertEqual } from "./harness";
 
 const ctx = {
@@ -123,13 +122,14 @@ test("mismatched email address is dropped", () => {
 	);
 });
 
-test("caps the number of emails per customer", () => {
+test("不限制每个客户的邮件数量", () => {
+	const contactCount = 12;
 	const manyCtx = {
 		contactIds: new Set(
-			Array.from({ length: MAX_EMAILS_PER_CUSTOMER + 2 }, (_, index) => `M${index + 1}`),
+			Array.from({ length: contactCount }, (_, index) => `M${index + 1}`),
 		),
 		contactEmails: new Map(
-			Array.from({ length: MAX_EMAILS_PER_CUSTOMER + 2 }, (_, index) => [
+			Array.from({ length: contactCount }, (_, index) => [
 				`M${index + 1}`,
 				[`m${index + 1}@example.com`],
 			]),
@@ -137,7 +137,7 @@ test("caps the number of emails per customer", () => {
 		maxBodyChars: 8000,
 	};
 	const payload = {
-		emails: Array.from({ length: MAX_EMAILS_PER_CUSTOMER + 2 }, (_, index) =>
+		emails: Array.from({ length: contactCount }, (_, index) =>
 			email({
 				contact_id: `M${index + 1}`,
 				subject: `Subject ${index}`,
@@ -145,10 +145,10 @@ test("caps the number of emails per customer", () => {
 		),
 	};
 	const result = validateAIResult(payload, manyCtx);
-	assertEqual(result.emails.length, MAX_EMAILS_PER_CUSTOMER, "最多保留上限封数");
+	assertEqual(result.emails.length, contactCount, "全部生成，不截断");
 	assert(
-		result.warnings.some((warning) => warning.includes("只采用前")),
-		"截断要告警",
+		!result.warnings.some((warning) => warning.includes("只采用前")),
+		"不再截断告警",
 	);
 });
 

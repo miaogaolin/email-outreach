@@ -1,11 +1,17 @@
 import { App, TFile } from "obsidian";
 import {
+	addContactReachCounts,
+	countContactReach,
 	countContacts,
+	emptyContactReachCounts,
 	extractContactSection,
 	parseContacts,
 	stripFrontmatter,
 } from "../core/contact-parser";
-import type { ContactCounts } from "../core/contact-parser";
+import type {
+	ContactCounts,
+	ContactReachCounts,
+} from "../core/contact-parser";
 import { normalizeDir } from "../core/filenames";
 import type { ContactParseResult, CustomerRecord } from "../core/types";
 import { VaultAdapter } from "./vault-adapter";
@@ -56,10 +62,10 @@ export class CustomerRepo {
 	private cache: CustomerRecord[] = [];
 	private cacheKey = "";
 	private cacheTime = 0;
-	/** 联系人数量按 path + mtime 缓存，避免每次刷新工作台都重读所有客户笔记。 */
-	private contactCounts = new Map<
+	/** 联系人数量与渠道统计按 path + mtime 缓存，避免每次刷新工作台都重读所有客户笔记。 */
+	private contactStats = new Map<
 		string,
-		{ mtime: number; counts: ContactCounts }
+		{ mtime: number; counts: ContactCounts; reach: ContactReachCounts }
 	>();
 	private contactCountLoads = new Map<string, Promise<ContactCounts>>();
 
@@ -125,9 +131,16 @@ export class CustomerRepo {
 
 	/** 已缓存的联系人数量（有效数 + 总条目数）；null 表示还没读取或文件已变化。 */
 	getContactCount(record: CustomerRecord): ContactCounts | null {
-		const cached = this.contactCounts.get(record.path);
+		const cached = this.contactStats.get(record.path);
 		if (!cached || cached.mtime !== record.mtime) return null;
 		return cached.counts;
+	}
+
+	/** 已缓存的邮箱 / WhatsApp / LinkedIn 触达人数；null 表示还没读取或文件已变化。 */
+	getContactReach(record: CustomerRecord): ContactReachCounts | null {
+		const cached = this.contactStats.get(record.path);
+		if (!cached || cached.mtime !== record.mtime) return null;
+		return cached.reach;
 	}
 
 	/** 读取并缓存一个客户的联系人数量。并发调用同一个文件时只读一次。 */
@@ -147,6 +160,38 @@ export class CustomerRepo {
 		return promise;
 	}
 
+	/** 读取并缓存触达人数统计（复用联系人数量缓存里的同一次文件读取）。 */
+	async loadContactReach(record: CustomerRecord): Promise<ContactReachCounts> {
+		await this.loadContactCount(record);
+		return this.getContactReach(record) ?? emptyContactReachCounts();
+	}
+
+	/** 并发读取多个客户并汇总触达人数；限制并发，避免一次打开太多文件。 */
+	async loadContactReachTotal(
+		records: CustomerRecord[],
+	): Promise<ContactReachCounts> {
+		let total = emptyContactReachCounts();
+		let index = 0;
+		const worker = async (): Promise<void> => {
+			while (index < records.length) {
+				const record = records[index++]!;
+				try {
+					const reach = await this.loadContactReach(record);
+					total = addContactReachCounts(total, reach);
+				} catch {
+					// 单个文件读失败按 0 计，不阻断弹窗显示。
+				}
+			}
+		};
+		await Promise.all(
+			Array.from(
+				{ length: Math.min(6, records.length) },
+				() => worker(),
+			),
+		);
+		return total;
+	}
+
 	private async readContactCount(
 		record: CustomerRecord,
 	): Promise<ContactCounts> {
@@ -154,8 +199,13 @@ export class CustomerRepo {
 		const content = file
 			? await this.app.vault.cachedRead(file)
 			: await this.adapter.read(record.path);
-		const counts = countContacts(parseContacts(content).contacts);
-		this.contactCounts.set(record.path, { mtime: record.mtime, counts });
+		const contacts = parseContacts(content).contacts;
+		const counts = countContacts(contacts);
+		this.contactStats.set(record.path, {
+			mtime: record.mtime,
+			counts,
+			reach: countContactReach(contacts),
+		});
 		return counts;
 	}
 
@@ -168,9 +218,10 @@ export class CustomerRepo {
 			? await this.app.vault.cachedRead(file)
 			: await this.adapter.read(record.path);
 		const contacts = parseContacts(content);
-		this.contactCounts.set(record.path, {
+		this.contactStats.set(record.path, {
 			mtime: record.mtime,
 			counts: countContacts(contacts.contacts),
+			reach: countContactReach(contacts.contacts),
 		});
 		const contactSection = extractContactSection(content);
 		let body = stripFrontmatter(content);

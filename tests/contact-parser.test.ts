@@ -2,7 +2,10 @@ import {
 	parseContacts,
 	contactsWithEmail,
 	contactsWithUsableEmail,
+	countContactReach,
 	countContacts,
+	describeContactReachCounts,
+	emptyContactReachCounts,
 	isUsableContact,
 	emailStatusOf,
 	invalidStatusOf,
@@ -571,4 +574,37 @@ test("有效联系人计数：没有联系人区段时都是 0", () => {
 		"空的 Contact 区段",
 	);
 	assertEqual(countContacts([]), { usable: 0, total: 0 }, "空数组");
+});
+
+
+test("按邮箱 / WhatsApp / 领英统计触达人数，并为 0 的渠道省略文案", () => {
+	const result = parseContacts(`## Contact
+- Alice
+	- alice@example.com
+	- +1234567890 #Contact/WA
+	- linkedin.com/in/alice
+- Bob
+	- bob-old@example.com #联系状态/失效
+	- bob@example.com
+	- https://www.linkedin.com/in/bob #Contact/LinkedIn
+- Carol
+	- +1234567891 #联系状态/有效沟通 #Contact/WhatsApp
+`);
+	const counts = countContactReach(result.contacts);
+	assertEqual(counts, { email: 2, whatsapp: 2, linkedin: 2 }, "三类触达人数");
+	assertEqual(
+		describeContactReachCounts(counts),
+		["邮箱联系：2 人", "WhatsApp 联系：2 人", "领英联系：2 人"],
+		"有值的渠道都显示",
+	);
+	assertEqual(
+		describeContactReachCounts(emptyContactReachCounts()),
+		[],
+		"全为 0 时不显示",
+	);
+	assertEqual(
+		describeContactReachCounts({ email: 0, whatsapp: 1, linkedin: 0 }),
+		["WhatsApp 联系：1 人"],
+		"只显示非 0 渠道",
+	);
 });

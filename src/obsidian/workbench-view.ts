@@ -211,6 +211,16 @@ export class WorkbenchView extends ItemView {
 		// 筛选条件变化后，已经不可见的客户不能继续留在选区里，
 		// 否则用户无法取消勾选，只能删掉筛选条件。
 		const selected = plugin.pruneSelection(rows.map((row) => row.key));
+		// 已缓存为「无有效联系人」的行不参与勾选，清掉上次遗留的选区。
+		let prunedKnownNoContact = false;
+		for (const row of rows) {
+			const counts = plugin.repo.getContactCount(row.record);
+			if (counts && counts.usable === 0 && selected.has(row.key)) {
+				selected.delete(row.key);
+				prunedKnownNoContact = true;
+			}
+		}
+		if (prunedKnownNoContact) plugin.setSelected(selected);
 		this.renderRunBanner(container);
 		const tableContainer = container.createDiv({ cls: "eo-table-wrap" });
 		const columns = this.buildColumns(records, generation.byCustomer, now);
@@ -229,10 +239,10 @@ export class WorkbenchView extends ItemView {
 				else selected.delete(key);
 				applySelection();
 			},
-			onToggleAll: (checked) => {
-				for (const row of rows) {
-					if (checked) selected.add(row.key);
-					else selected.delete(row.key);
+			onToggleAll: (checked, keys) => {
+				for (const key of keys) {
+					if (checked) selected.add(key);
+					else selected.delete(key);
 				}
 				applySelection();
 			},
@@ -274,6 +284,12 @@ export class WorkbenchView extends ItemView {
 			rows,
 			table,
 			() => token === this.renderToken,
+			(key, counts) => {
+				if (counts && counts.usable === 0 && selected.has(key)) {
+					selected.delete(key);
+					applySelection();
+				}
+			},
 		);
 
 		const footer = container.createDiv({ cls: "eo-footer" });
