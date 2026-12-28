@@ -274,6 +274,13 @@ function renderBasesRoot(
 				else selected.delete(key);
 				applySelection();
 			},
+			onToggleRange: (keys, select) => {
+				for (const key of keys) {
+					if (select) selected.add(key);
+					else selected.delete(key);
+				}
+				applySelection();
+			},
 			onToggleAll: (checked, keys) => {
 				for (const key of keys) {
 					if (checked) selected.add(key);

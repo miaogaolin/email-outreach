@@ -12709,6 +12709,7 @@ __modules["src/core/selection.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.pruneSelection = pruneSelection;
+exports.rangeSelectionAction = rangeSelectionAction;
 exports.selectionSummary = selectionSummary;
 /**
  * 勾选状态只对当前筛选结果有意义。筛选条件或搜索变化后，把已经
@@ -12722,6 +12723,24 @@ function pruneSelection(selected, allowed) {
             next.add(path);
     }
     return next;
+}
+/**
+ * Shift+点击的区间选择：以 anchor 为起点、target 为终点，在「当前可勾选键」
+ * 顺序里取闭区间（不可勾选的行天然被跳过）。整段本来都已选中时返回取消，
+ * 否则整段选中——这样再 Shift+点一次就能撤销刚选中的区间。
+ * anchor 或 target 不在当前列表里（筛选/排序/翻页、anchor 行已无有效联系人）
+ * 返回 null，调用方按普通点击处理。
+ */
+function rangeSelectionAction(selectableKeys, selected, anchorKey, targetKey) {
+    const anchorIndex = selectableKeys.indexOf(anchorKey);
+    const targetIndex = selectableKeys.indexOf(targetKey);
+    if (anchorIndex < 0 || targetIndex < 0)
+        return null;
+    const start = Math.min(anchorIndex, targetIndex);
+    const end = Math.max(anchorIndex, targetIndex);
+    const keys = selectableKeys.slice(start, end + 1);
+    const allSelected = keys.every((key) => selected.has(key));
+    return { keys, select: !allSelected };
 }
 /**
  * 「全选」复选框的状态：只统计当前可见行。
@@ -15088,6 +15107,15 @@ function renderBasesRoot(root, view, plugin) {
                     selected.delete(key);
                 applySelection();
             },
+            onToggleRange: (keys, select) => {
+                for (const key of keys) {
+                    if (select)
+                        selected.add(key);
+                    else
+                        selected.delete(key);
+                }
+                applySelection();
+            },
             onToggleAll: (checked, keys) => {
                 for (const key of keys) {
                     if (checked)
@@ -17214,6 +17242,8 @@ class EmailListView extends obsidian_1.ItemView {
         this.deleteButton = null;
         this.selectAllInput = null;
         this.visibleKeys = [];
+        /** Shift+区间选择的起点：上一次普通点击的复选框（行键）。 */
+        this.selectionAnchor = null;
         this.rowElements = new Map();
         // 局部重绘用：搜索/状态变化只换计数与表格，输入框不丢焦点。
         this.tableContainer = null;
@@ -17441,6 +17471,7 @@ class EmailListView extends obsidian_1.ItemView {
         target.empty();
         this.rowElements = new Map();
         this.selectAllInput = null;
+        this.selectionAnchor = null;
         const result = (0, email_list_1.filterEmailRows)(this.plugin.emailStore.getRows(), {
             status: this.statusFilter,
             search: this.search,
@@ -17478,6 +17509,7 @@ class EmailListView extends obsidian_1.ItemView {
         for (const column of EMAIL_COLUMNS) {
             if (column.id === "__select") {
                 const selectTh = head.createEl("th", { cls: "eo-col-select" });
+                selectTh.setAttr("title", "全选当前筛选结果；按住 Shift 点击行复选框可选中一段区间");
                 headerCells.push(selectTh);
                 this.selectAllInput = selectTh.createEl("input", {
                     type: "checkbox",
@@ -17485,6 +17517,7 @@ class EmailListView extends obsidian_1.ItemView {
                 });
                 this.selectAllInput.addEventListener("change", () => {
                     var _a;
+                    this.selectionAnchor = null;
                     if ((_a = this.selectAllInput) === null || _a === void 0 ? void 0 : _a.checked) {
                         for (const key of this.visibleKeys)
                             this.selected.add(key);
@@ -17518,8 +17551,25 @@ class EmailListView extends obsidian_1.ItemView {
                 },
             });
             checkbox.checked = this.selected.has(row.key);
-            checkbox.addEventListener("click", (event) => event.stopPropagation());
-            checkbox.addEventListener("change", () => {
+            checkbox.addEventListener("click", (event) => {
+                event.stopPropagation();
+                if (event.shiftKey &&
+                    this.selectionAnchor !== null) {
+                    const action = (0, selection_1.rangeSelectionAction)(this.visibleKeys, this.selected, this.selectionAnchor, row.key);
+                    if (action) {
+                        // 不 preventDefault：取消默认动作会在事件结束后把点击的
+                        // 复选框还原；下面 syncSelectionUi 会按选区统一同步。
+                        for (const key of action.keys) {
+                            if (action.select)
+                                this.selected.add(key);
+                            else
+                                this.selected.delete(key);
+                        }
+                        this.syncSelectionUi();
+                        return;
+                    }
+                }
+                this.selectionAnchor = row.key;
                 if (checkbox.checked)
                     this.selected.add(row.key);
                 else
@@ -24211,6 +24261,7 @@ function renderCustomerTable(container, options) {
     const thead = table.createEl("thead");
     const headRow = thead.createEl("tr");
     const selectAll = headRow.createEl("th", { cls: "eo-col-select" });
+    selectAll.setAttr("title", "全选当前结果；按住 Shift 点击行复选框可选中一段区间");
     const selectAllInput = selectAll.createEl("input", {
         type: "checkbox",
         attr: { "aria-label": "全选当前结果" },
@@ -24273,6 +24324,9 @@ function renderCustomerTable(container, options) {
     const selectableKeys = () => options.rows
         .map((row) => row.key)
         .filter((key) => isSelectableKey(key));
+    // 区间选择的起点：上一次普通点击的复选框。整表重绘（筛选/排序/搜索）
+    // 时随渲染函数一起失效，不会指到旧顺序里的行。
+    let anchorKey = null;
     const tbody = table.createEl("tbody");
     for (const row of options.rows) {
         const tr = tbody.createEl("tr", { cls: "eo-row" });
@@ -24290,8 +24344,18 @@ function renderCustomerTable(container, options) {
         checkbox.checked = selectable && options.selected.has(row.key);
         // 还没读到联系人数量、或确定没有有效联系人时，不显示复选框。
         checkbox.hidden = !selectable;
-        checkbox.addEventListener("click", (event) => event.stopPropagation());
-        checkbox.addEventListener("change", () => {
+        checkbox.addEventListener("click", (event) => {
+            event.stopPropagation();
+            if (event.shiftKey && anchorKey !== null && options.onToggleRange) {
+                const action = (0, selection_1.rangeSelectionAction)(selectableKeys(), options.selected, anchorKey, row.key);
+                if (action) {
+                    // 不 preventDefault：取消默认动作会在事件结束后把点击的那个
+                    // 复选框还原。区间结果由回调里的 updateSelection 统一同步。
+                    options.onToggleRange(action.keys, action.select);
+                    return;
+                }
+            }
+            anchorKey = row.key;
             options.onToggle(row.key, checkbox.checked);
         });
         rowCheckboxes.set(row.key, checkbox);
@@ -24330,6 +24394,7 @@ function renderCustomerTable(container, options) {
     };
     applySelectionSummary();
     selectAllInput.addEventListener("change", () => {
+        anchorKey = null;
         options.onToggleAll(selectAllInput.checked, selectableKeys());
     });
     // 行都建好后再接列宽：填充列需要给每一行补一个单元格。
@@ -25109,6 +25174,15 @@ class WorkbenchView extends obsidian_1.ItemView {
                     selected.add(key);
                 else
                     selected.delete(key);
+                applySelection();
+            },
+            onToggleRange: (keys, select) => {
+                for (const key of keys) {
+                    if (select)
+                        selected.add(key);
+                    else
+                        selected.delete(key);
+                }
                 applySelection();
             },
             onToggleAll: (checked, keys) => {

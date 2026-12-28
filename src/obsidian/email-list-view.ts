@@ -22,7 +22,7 @@ import {
 	summarizeRunStatuses,
 	statusLabel,
 } from "../core/run-status";
-import { pruneSelection, selectionSummary } from "../core/selection";
+import { pruneSelection, rangeSelectionAction, selectionSummary } from "../core/selection";
 import { formatBeijingTime } from "../core/send-time";
 import type { EmailDisplayStatus, EmailRow } from "../core/types";
 import { EMAIL_DISPLAY_STATUSES } from "../core/types";
@@ -80,6 +80,8 @@ export class EmailListView extends ItemView implements HoverParent {
 	private deleteButton: HTMLButtonElement | null = null;
 	private selectAllInput: HTMLInputElement | null = null;
 	private visibleKeys: string[] = [];
+	/** Shift+区间选择的起点：上一次普通点击的复选框（行键）。 */
+	private selectionAnchor: string | null = null;
 	private rowElements = new Map<
 		string,
 		{ tr: HTMLTableRowElement; checkbox: HTMLInputElement }
@@ -355,6 +357,7 @@ export class EmailListView extends ItemView implements HoverParent {
 		target.empty();
 		this.rowElements = new Map();
 		this.selectAllInput = null;
+		this.selectionAnchor = null;
 
 		const result = filterEmailRows(this.plugin.emailStore.getRows(), {
 			status: this.statusFilter,
@@ -401,12 +404,17 @@ export class EmailListView extends ItemView implements HoverParent {
 		for (const column of EMAIL_COLUMNS) {
 			if (column.id === "__select") {
 				const selectTh = head.createEl("th", { cls: "eo-col-select" });
+				selectTh.setAttr(
+					"title",
+					"全选当前筛选结果；按住 Shift 点击行复选框可选中一段区间",
+				);
 				headerCells.push(selectTh);
 				this.selectAllInput = selectTh.createEl("input", {
 					type: "checkbox",
 					attr: { "aria-label": "全选当前邮件" },
 				});
 				this.selectAllInput.addEventListener("change", () => {
+					this.selectionAnchor = null;
 					if (this.selectAllInput?.checked) {
 						for (const key of this.visibleKeys) this.selected.add(key);
 					} else {
@@ -443,8 +451,30 @@ export class EmailListView extends ItemView implements HoverParent {
 				},
 			});
 			checkbox.checked = this.selected.has(row.key);
-			checkbox.addEventListener("click", (event) => event.stopPropagation());
-			checkbox.addEventListener("change", () => {
+			checkbox.addEventListener("click", (event) => {
+				event.stopPropagation();
+				if (
+					event.shiftKey &&
+					this.selectionAnchor !== null
+				) {
+					const action = rangeSelectionAction(
+						this.visibleKeys,
+						this.selected,
+						this.selectionAnchor,
+						row.key,
+					);
+					if (action) {
+						// 不 preventDefault：取消默认动作会在事件结束后把点击的
+						// 复选框还原；下面 syncSelectionUi 会按选区统一同步。
+						for (const key of action.keys) {
+							if (action.select) this.selected.add(key);
+							else this.selected.delete(key);
+						}
+						this.syncSelectionUi();
+						return;
+					}
+				}
+				this.selectionAnchor = row.key;
 				if (checkbox.checked) this.selected.add(row.key);
 				else this.selected.delete(row.key);
 				this.syncSelectionUi();

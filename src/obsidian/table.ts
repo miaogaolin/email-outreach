@@ -1,6 +1,6 @@
 import { mergeColumnWidths } from "../core/column-widths";
 import type { ContactCounts } from "../core/contact-parser";
-import { selectionSummary } from "../core/selection";
+import { rangeSelectionAction, selectionSummary } from "../core/selection";
 import type { CustomerRecord } from "../core/types";
 import { attachColumnResize } from "./column-resize";
 
@@ -37,6 +37,11 @@ export interface CustomerTableOptions {
 	rows: CustomerRow[];
 	selected: Set<string>;
 	onToggle: (key: string, checked: boolean) => void;
+	/**
+	 * Shift+点击的区间选择：把区间内可勾选的行整段设为选中或取消。
+	 * 不传则不启用区间选择，Shift+点击退化成普通点击。
+	 */
+	onToggleRange?: (keys: string[], select: boolean) => void;
 	/** keys 只包含有有效联系人的行，没有联系人的客户不会被全选。 */
 	onToggleAll: (checked: boolean, keys: string[]) => void;
 	/** 联系人数量（有效数 + 总条目数）；null 表示还没读取完成。 */
@@ -84,6 +89,7 @@ export function renderCustomerTable(
 	const headRow = thead.createEl("tr");
 
 	const selectAll = headRow.createEl("th", { cls: "eo-col-select" });
+	selectAll.setAttr("title", "全选当前结果；按住 Shift 点击行复选框可选中一段区间");
 	const selectAllInput = selectAll.createEl("input", {
 		type: "checkbox",
 		attr: { "aria-label": "全选当前结果" },
@@ -155,6 +161,9 @@ export function renderCustomerTable(
 			.map((row) => row.key)
 			.filter((key) => isSelectableKey(key));
 
+	// 区间选择的起点：上一次普通点击的复选框。整表重绘（筛选/排序/搜索）
+	// 时随渲染函数一起失效，不会指到旧顺序里的行。
+	let anchorKey: string | null = null;
 	const tbody = table.createEl("tbody");
 	for (const row of options.rows) {
 		const tr = tbody.createEl("tr", { cls: "eo-row" });
@@ -172,8 +181,23 @@ export function renderCustomerTable(
 		checkbox.checked = selectable && options.selected.has(row.key);
 		// 还没读到联系人数量、或确定没有有效联系人时，不显示复选框。
 		checkbox.hidden = !selectable;
-		checkbox.addEventListener("click", (event) => event.stopPropagation());
-		checkbox.addEventListener("change", () => {
+		checkbox.addEventListener("click", (event) => {
+			event.stopPropagation();
+			if (event.shiftKey && anchorKey !== null && options.onToggleRange) {
+				const action = rangeSelectionAction(
+					selectableKeys(),
+					options.selected,
+					anchorKey,
+					row.key,
+				);
+				if (action) {
+					// 不 preventDefault：取消默认动作会在事件结束后把点击的那个
+					// 复选框还原。区间结果由回调里的 updateSelection 统一同步。
+					options.onToggleRange(action.keys, action.select);
+					return;
+				}
+			}
+			anchorKey = row.key;
 			options.onToggle(row.key, checkbox.checked);
 		});
 		rowCheckboxes.set(row.key, checkbox);
@@ -215,6 +239,7 @@ export function renderCustomerTable(
 	applySelectionSummary();
 
 	selectAllInput.addEventListener("change", () => {
+		anchorKey = null;
 		options.onToggleAll(selectAllInput.checked, selectableKeys());
 	});
 

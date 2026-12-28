@@ -11,7 +11,7 @@ import {
 	isExcluded,
 	supportsMultipleValues,
 } from "../src/core/filters";
-import { pruneSelection, selectionSummary } from "../src/core/selection";
+import { pruneSelection, rangeSelectionAction, selectionSummary } from "../src/core/selection";
 import type { CustomerGeneration } from "../src/core/generation";
 import { guessLanguage, languageLabel } from "../src/core/language";
 import { extractWikiLinks, parseSingleWikilink, pathToLinkTarget, shortLinkTarget } from "../src/core/wikilinks";
@@ -338,6 +338,62 @@ test("pruneSelection drops paths hidden by the current filter", () => {
 		Array.from(pruneSelection(["a"], [])),
 		[],
 		"没有可见客户时清空",
+	);
+});
+
+test("rangeSelectionAction 按可见顺序取闭区间", () => {
+	const keys = ["a", "b", "c", "d", "e"];
+	assertEqual(
+		rangeSelectionAction(keys, new Set(), "a", "c"),
+		{ keys: ["a", "b", "c"], select: true },
+		"从锚点向后选中",
+	);
+	assertEqual(
+		rangeSelectionAction(keys, new Set(), "d", "b"),
+		{ keys: ["b", "c", "d"], select: true },
+		"从锚点向前选中",
+	);
+	assertEqual(
+		rangeSelectionAction(keys, new Set(), "c", "c"),
+		{ keys: ["c"], select: true },
+		"同一行选中",
+	);
+});
+
+test("rangeSelectionAction 跳过不可勾选的行", () => {
+	// 客户列表传进的是「有有效联系人」的行：不可勾选的行不在 keys 里，
+	// 区间仍按可见顺序覆盖两端之间的可勾选行。
+	assertEqual(
+		rangeSelectionAction(["a", "c", "e"], new Set(), "a", "e"),
+		{ keys: ["a", "c", "e"], select: true },
+		"跳过没有复选框的行",
+	);
+});
+
+test("rangeSelectionAction 整段已选中时取消勾选", () => {
+	const keys = ["a", "b", "c", "d"];
+	assertEqual(
+		rangeSelectionAction(keys, new Set(["a", "b", "c"]), "a", "c"),
+		{ keys: ["a", "b", "c"], select: false },
+		"再 Shift+点一次撤销区间",
+	);
+	assertEqual(
+		rangeSelectionAction(keys, new Set(["a", "c"]), "a", "c"),
+		{ keys: ["a", "b", "c"], select: true },
+		"部分选中时补全整段",
+	);
+});
+
+test("rangeSelectionAction 锚点失效时返回 null", () => {
+	assertEqual(
+		rangeSelectionAction(["a", "b"], new Set(), "x", "b"),
+		null,
+		"锚点已被筛选/翻页移除",
+	);
+	assertEqual(
+		rangeSelectionAction(["a", "b"], new Set(), "a", "x"),
+		null,
+		"目标行不在当前列表",
 	);
 });
 

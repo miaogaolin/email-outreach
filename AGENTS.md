@@ -62,6 +62,7 @@ node scripts/smoke-load.cjs
 
 ## 数据契约不变式
 
+- 勾选列（客户列表与邮件列表）支持 Shift 区间选择：纯逻辑在 `src/core/selection.ts` 的 `rangeSelectionAction`（按当前可见顺序取闭区间、跳过不可勾选行、整段已选中则取消），调用方只维护 anchor（上一次普通点击的行键）并在筛选/排序/搜索/翻页/全选后重置；不要用 index 当 anchor。
 - AI 开发信息文件：`src/core/ai-file.ts` 的 `renderCustomerAIFile` / `parseCustomerAIFile` 必须保持往返一致（`tests/ai-file.test.ts`）。
 - 邮件块标题格式：`### 邮件 NNN · 联系人 · 状态`；元数据为 `- key: value`；版本用动态加长反引号围栏。
 - 邮件块的可选发送元数据只有 `attachments`（`record.extraMeta.attachments`），写法是**双链单行** `- attachments: [[附件/a.pdf]], [[附件/b.jpg]]`，渲染与解析必须往返一致（`tests/email-send-state.test.ts`）。

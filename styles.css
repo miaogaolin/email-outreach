@@ -429,6 +429,8 @@
 .eo-col-select {
 	width: 40px;
 	text-align: center;
+	/* Shift 区间选择时不要连带选中表格里的文字。 */
+	user-select: none;
 }
 
 .eo-col-contacts {
