@@ -5944,6 +5944,134 @@ function suggestChannels(query, options, limit = 20) {
 }
 
 };
+__modules["src/core/column-preferences.ts"] = function(module, exports, require) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.resolveColumnPickerState = resolveColumnPickerState;
+exports.toggleColumnInState = toggleColumnInState;
+exports.reorderShownColumns = reorderShownColumns;
+exports.columnPreferencesFromState = columnPreferencesFromState;
+function uniqueKeys(keys) {
+    const seen = new Set();
+    const result = [];
+    for (const key of keys) {
+        if (typeof key !== "string" || seen.has(key))
+            continue;
+        seen.add(key);
+        result.push(key);
+    }
+    return result;
+}
+function makeEntry(key, visible, previous) {
+    const entry = { key, visible };
+    if (previous && typeof previous.width === "number") {
+        entry.width = previous.width;
+    }
+    return entry;
+}
+/**
+ * 把设置里的偏好解析成面板状态。
+ * `current === null` 表示用户还没自定义过：沿用默认属性列。
+ */
+function resolveColumnPickerState(allKeys, current, defaultKeys) {
+    const keys = uniqueKeys(allKeys);
+    const allowed = new Set(keys);
+    const previousByKey = new Map();
+    for (const item of current !== null && current !== void 0 ? current : []) {
+        if (!item || typeof item.key !== "string")
+            continue;
+        if (!previousByKey.has(item.key))
+            previousByKey.set(item.key, item);
+    }
+    const shownKeys = [];
+    const seen = new Set();
+    const sourceKeys = current === null
+        ? defaultKeys.filter((key) => allowed.has(key))
+        : current
+            .filter((item) => Boolean(item) &&
+            typeof item.key === "string" &&
+            Boolean(item.visible) &&
+            allowed.has(item.key))
+            .map((item) => item.key);
+    for (const key of sourceKeys) {
+        if (seen.has(key))
+            continue;
+        seen.add(key);
+        shownKeys.push(key);
+    }
+    return {
+        shown: shownKeys.map((key) => makeEntry(key, true, previousByKey.get(key))),
+        hidden: keys
+            .filter((key) => !seen.has(key))
+            .map((key) => makeEntry(key, false, previousByKey.get(key))),
+    };
+}
+/** 勾选一个属性时放到最前面（表格第一列），取消勾选时从显示列移除。 */
+function toggleColumnInState(state, allKeys, key, visible) {
+    const keys = uniqueKeys(allKeys);
+    if (!keys.includes(key))
+        return state;
+    const previousByKey = new Map();
+    for (const item of [...state.shown, ...state.hidden]) {
+        if (!previousByKey.has(item.key))
+            previousByKey.set(item.key, item);
+    }
+    const entry = makeEntry(key, visible, previousByKey.get(key));
+    if (visible) {
+        return {
+            shown: [entry, ...state.shown.filter((item) => item.key !== key)],
+            hidden: state.hidden.filter((item) => item.key !== key),
+        };
+    }
+    const hiddenByKey = new Map();
+    for (const item of state.hidden) {
+        if (item.key !== key)
+            hiddenByKey.set(item.key, item);
+    }
+    hiddenByKey.set(key, entry);
+    const hidden = [];
+    for (const orderedKey of keys) {
+        const item = hiddenByKey.get(orderedKey);
+        if (item) {
+            hidden.push(item);
+            hiddenByKey.delete(orderedKey);
+        }
+    }
+    // 兜底：状态里出现但 allKeys 里没有的键不丢。
+    hidden.push(...hiddenByKey.values());
+    return {
+        shown: state.shown.filter((item) => item.key !== key),
+        hidden,
+    };
+}
+/** 拖拽排序后按完整顺序重排显示列；未出现在 orderedKeys 里的列保留在末尾。 */
+function reorderShownColumns(state, orderedKeys) {
+    const byKey = new Map(state.shown.map((item) => [item.key, item]));
+    const seen = new Set();
+    const shown = [];
+    for (const key of orderedKeys) {
+        const item = byKey.get(key);
+        if (!item || seen.has(key))
+            continue;
+        seen.add(key);
+        shown.push(item);
+    }
+    for (const item of state.shown) {
+        if (seen.has(item.key))
+            continue;
+        shown.push(item);
+    }
+    return { ...state, shown };
+}
+/** 转回设置里保存的数组（显示列在前、隐藏列在后）。 */
+function columnPreferencesFromState(state) {
+    return [
+        ...state.shown.map((item) => ({ ...item, visible: true })),
+        ...state.hidden.map((item) => ({ ...item, visible: false })),
+    ];
+}
+
+};
 __modules["src/core/column-widths.ts"] = function(module, exports, require) {
 "use strict";
 /**
@@ -14014,6 +14142,63 @@ function shortLinkTarget(fullPath, resolve) {
 }
 
 };
+__modules["src/core/workbench-search.ts"] = function(module, exports, require) {
+"use strict";
+/**
+ * 工作台常驻搜索：对客户（文件名）和官网属性做大小写不敏感的模糊匹配。
+ * 纯函数，不依赖 Obsidian，方便单测。
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.websiteSearchTexts = websiteSearchTexts;
+exports.matchesWorkbenchSearch = matchesWorkbenchSearch;
+exports.filterCustomersBySearch = filterCustomersBySearch;
+const path_suggest_1 = require("src/core/path-suggest.ts");
+const website_1 = require("src/core/website.ts");
+function textValues(value) {
+    if (Array.isArray(value))
+        return value.flatMap(textValues);
+    if (typeof value === "string") {
+        const text = value.trim();
+        return text ? [text] : [];
+    }
+    if (typeof value === "number" && Number.isFinite(value)) {
+        return [String(value)];
+    }
+    return [];
+}
+/** 找出 frontmatter 里所有官网属性值（原始文本 + 归一化后的链接）。 */
+function websiteSearchTexts(fm) {
+    const texts = [];
+    for (const [key, value] of Object.entries(fm)) {
+        if (!(0, website_1.isWebsiteProperty)(key))
+            continue;
+        for (const text of textValues(value)) {
+            texts.push(text);
+            const link = (0, website_1.parseWebsiteValue)(text);
+            if (link && link.href !== text)
+                texts.push(link.href);
+        }
+    }
+    return texts;
+}
+/** 客户是否匹配搜索词：只匹配客户名（文件名）和官网，空查询 = 全部匹配。 */
+function matchesWorkbenchSearch(customer, query) {
+    const trimmed = query.trim();
+    if (!trimmed)
+        return true;
+    if ((0, path_suggest_1.fuzzyScore)(trimmed, customer.name) !== null)
+        return true;
+    return websiteSearchTexts(customer.fm).some((text) => (0, path_suggest_1.fuzzyScore)(trimmed, text) !== null);
+}
+/** 按搜索词过滤客户列表，保持原顺序。 */
+function filterCustomersBySearch(customers, query) {
+    const trimmed = query.trim();
+    if (!trimmed)
+        return customers.slice();
+    return customers.filter((customer) => matchesWorkbenchSearch(customer, trimmed));
+}
+
+};
 __modules["src/obsidian/ai-client.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -15506,6 +15691,293 @@ async function copyText(text) {
 }
 
 };
+__modules["src/obsidian/column-picker.ts"] = function(module, exports, require) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.ColumnPicker = void 0;
+const obsidian_1 = require("obsidian");
+const column_preferences_1 = require("src/core/column-preferences.ts");
+/**
+ * 工作台属性菜单：交互对齐 Obsidian Bases 的属性选择。
+ *
+ * - 显示的属性按表格列顺序排在前面，拖拽手柄可排序。
+ * - 隐藏的属性在下面，勾选后直接放到最前面。
+ * - 改动即时生效并落盘，没有单独的保存按钮。
+ */
+class ColumnPicker {
+    constructor(options) {
+        var _a;
+        this.query = "";
+        this.closed = false;
+        this.handlePointerDown = (event) => {
+            const target = event.target;
+            if (!(target instanceof Node))
+                return;
+            if (this.el.contains(target))
+                return;
+            // 交给「属性」按钮自己的点击事件去切换开关，避免先关再开。
+            if (target instanceof Element && target.closest(".eo-columns-trigger")) {
+                return;
+            }
+            this.close();
+        };
+        this.handleKeyDown = (event) => {
+            if (event.key !== "Escape")
+                return;
+            event.preventDefault();
+            event.stopPropagation();
+            this.close();
+        };
+        this.handleResize = () => {
+            if (!this.closed)
+                this.position();
+        };
+        this.options = options;
+        this.anchor = options.anchor;
+        this.doc = options.anchor.ownerDocument;
+        this.win = (_a = this.doc.defaultView) !== null && _a !== void 0 ? _a : window;
+        this.state = (0, column_preferences_1.resolveColumnPickerState)(options.allKeys, options.current, options.defaultKeys);
+        this.el = this.doc.body.createDiv({ cls: "eo-property-menu" });
+        this.el.setAttr("role", "dialog");
+        this.el.setAttr("aria-label", "选择工作台显示的属性");
+        const searchWrap = this.el.createDiv({ cls: "eo-property-search" });
+        this.searchInput = searchWrap.createEl("input", {
+            type: "search",
+            attr: { placeholder: "搜索属性", "aria-label": "搜索属性" },
+        });
+        this.searchInput.value = this.query;
+        this.searchInput.addEventListener("input", () => {
+            this.query = this.searchInput.value;
+            this.renderList();
+            this.position();
+        });
+        this.scrollEl = this.el.createDiv({ cls: "eo-property-scroll" });
+        const footer = this.el.createDiv({ cls: "eo-property-footer" });
+        footer
+            .createEl("button", {
+            text: "恢复默认",
+            attr: { type: "button" },
+        })
+            .addEventListener("click", () => this.reset());
+        this.renderList();
+        this.position();
+        this.doc.addEventListener("pointerdown", this.handlePointerDown, true);
+        this.doc.addEventListener("keydown", this.handleKeyDown, true);
+        this.win.addEventListener("resize", this.handleResize);
+        this.win.setTimeout(() => {
+            if (!this.closed)
+                this.searchInput.focus();
+        }, 0);
+    }
+    /** 工作台整页重绘后按钮会换新，位置仍跟着新的「属性」按钮。 */
+    setAnchor(anchor) {
+        this.anchor = anchor;
+        this.position();
+    }
+    close() {
+        var _a, _b;
+        if (this.closed)
+            return;
+        this.closed = true;
+        this.doc.removeEventListener("pointerdown", this.handlePointerDown, true);
+        this.doc.removeEventListener("keydown", this.handleKeyDown, true);
+        this.win.removeEventListener("resize", this.handleResize);
+        this.el.remove();
+        (_b = (_a = this.options).onClose) === null || _b === void 0 ? void 0 : _b.call(_a);
+    }
+    position() {
+        if (this.closed)
+            return;
+        const rect = this.anchor.getBoundingClientRect();
+        const width = Math.min(280, Math.max(180, this.win.innerWidth - 16));
+        this.el.style.width = `${width}px`;
+        const left = Math.min(Math.max(8, rect.left), Math.max(8, this.win.innerWidth - width - 8));
+        this.el.style.left = `${left}px`;
+        const height = this.el.offsetHeight || 320;
+        const below = rect.bottom + 6;
+        const top = below + height <= this.win.innerHeight - 8
+            ? below
+            : Math.max(8, rect.top - height - 6);
+        this.el.style.top = `${top}px`;
+    }
+    renderList() {
+        this.scrollEl.empty();
+        const query = this.query.trim().toLowerCase();
+        const matches = (key) => query === "" || key.toLowerCase().includes(query);
+        const shown = this.state.shown.filter((item) => matches(item.key));
+        const hidden = this.state.hidden.filter((item) => matches(item.key));
+        if (this.state.shown.length === 0 && this.state.hidden.length === 0) {
+            this.scrollEl.createDiv({
+                cls: "eo-property-empty",
+                text: "没有可显示的属性：请确认客户目录里已有带 frontmatter 的客户笔记。",
+            });
+            return;
+        }
+        if (shown.length === 0 && hidden.length === 0) {
+            this.scrollEl.createDiv({
+                cls: "eo-property-empty",
+                text: "没有匹配的属性。",
+            });
+            return;
+        }
+        if (shown.length > 0) {
+            const section = this.scrollEl.createDiv({ cls: "eo-property-section" });
+            section.createDiv({
+                cls: "eo-property-section-title",
+                text: "显示的属性（拖拽排序）",
+            });
+            const list = section.createDiv({
+                cls: "eo-property-list eo-property-shown-list",
+            });
+            for (const entry of shown) {
+                this.renderRow(list, entry.key, true);
+            }
+        }
+        if (hidden.length > 0) {
+            const section = this.scrollEl.createDiv({ cls: "eo-property-section" });
+            section.createDiv({
+                cls: "eo-property-section-title",
+                text: "隐藏的属性（选中后放到最前）",
+            });
+            const list = section.createDiv({
+                cls: "eo-property-list eo-property-hidden-list",
+            });
+            for (const entry of hidden) {
+                this.renderRow(list, entry.key, false);
+            }
+        }
+    }
+    renderRow(list, key, visible) {
+        const row = list.createDiv({
+            cls: visible
+                ? "eo-property-row is-shown"
+                : "eo-property-row is-hidden",
+        });
+        row.dataset.key = key;
+        const grip = row.createSpan({
+            cls: "eo-property-grip",
+            attr: {
+                "aria-label": `拖拽排序 ${key}`,
+                title: "拖拽排序",
+            },
+        });
+        if (visible) {
+            (0, obsidian_1.setIcon)(grip, "grip-vertical");
+            this.attachDrag(row, grip, list);
+        }
+        const label = row.createEl("label", { cls: "eo-property-label" });
+        const checkbox = label.createEl("input", {
+            type: "checkbox",
+            attr: {
+                "aria-label": `${visible ? "隐藏" : "显示"}属性 ${key}`,
+            },
+        });
+        checkbox.checked = visible;
+        checkbox.addEventListener("change", () => {
+            this.setVisibility(key, checkbox.checked);
+        });
+        label.createSpan({ cls: "eo-property-key", text: key });
+    }
+    setVisibility(key, visible) {
+        this.state = (0, column_preferences_1.toggleColumnInState)(this.state, this.options.allKeys, key, visible);
+        this.renderList();
+        this.position();
+        this.emitChange();
+    }
+    reset() {
+        this.state = (0, column_preferences_1.resolveColumnPickerState)(this.options.allKeys, null, this.options.defaultKeys);
+        this.query = "";
+        this.searchInput.value = "";
+        this.renderList();
+        this.position();
+        this.options.onChange(null);
+    }
+    emitChange() {
+        this.options.onChange((0, column_preferences_1.columnPreferencesFromState)(this.state));
+    }
+    attachDrag(row, grip, list) {
+        grip.addEventListener("pointerdown", (event) => {
+            if (event.button !== 0)
+                return;
+            event.preventDefault();
+            event.stopPropagation();
+            const pointerId = event.pointerId;
+            const host = this.win;
+            row.addClass("is-dragging");
+            list.addClass("is-sorting");
+            try {
+                grip.setPointerCapture(pointerId);
+            }
+            catch (_a) {
+                // 旧内核不支持捕获时靠 window 监听兜底。
+            }
+            const move = (moveEvent) => {
+                if (moveEvent.pointerId !== pointerId)
+                    return;
+                const rows = Array.from(list.querySelectorAll(".eo-property-row"));
+                let before = null;
+                for (const other of rows) {
+                    if (other === row)
+                        continue;
+                    const rect = other.getBoundingClientRect();
+                    if (moveEvent.clientY < rect.top + rect.height / 2) {
+                        before = other;
+                        break;
+                    }
+                }
+                if (before) {
+                    if (row.nextElementSibling !== before) {
+                        list.insertBefore(row, before);
+                    }
+                }
+                else if (list.lastElementChild !== row) {
+                    list.appendChild(row);
+                }
+            };
+            const finish = (finishEvent) => {
+                if (finishEvent.pointerId !== pointerId)
+                    return;
+                host.removeEventListener("pointermove", move);
+                host.removeEventListener("pointerup", finish);
+                host.removeEventListener("pointercancel", finish);
+                row.removeClass("is-dragging");
+                list.removeClass("is-sorting");
+                if (grip.hasPointerCapture(pointerId)) {
+                    grip.releasePointerCapture(pointerId);
+                }
+                if (this.closed)
+                    return;
+                const domKeys = Array.from(list.querySelectorAll(".eo-property-row"))
+                    .map((item) => { var _a; return (_a = item.dataset.key) !== null && _a !== void 0 ? _a : ""; })
+                    .filter((key) => key !== "");
+                this.applyDraggedOrder(domKeys);
+            };
+            host.addEventListener("pointermove", move);
+            host.addEventListener("pointerup", finish);
+            host.addEventListener("pointercancel", finish);
+        });
+    }
+    applyDraggedOrder(domKeys) {
+        const filtered = new Set(domKeys);
+        const queue = [...domKeys];
+        const ordered = this.state.shown.map((item) => {
+            var _a;
+            if (!filtered.has(item.key))
+                return item.key;
+            return (_a = queue.shift()) !== null && _a !== void 0 ? _a : item.key;
+        });
+        const next = (0, column_preferences_1.reorderShownColumns)(this.state, ordered);
+        const changed = next.shown.length !== this.state.shown.length ||
+            next.shown.some((item, index) => { var _a; return item.key !== ((_a = this.state.shown[index]) === null || _a === void 0 ? void 0 : _a.key); });
+        this.state = next;
+        this.renderList();
+        if (changed)
+            this.emitChange();
+    }
+}
+exports.ColumnPicker = ColumnPicker;
+
+};
 __modules["src/obsidian/column-resize.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -15715,6 +16187,8 @@ function buildCombo(container, options) {
     let highlight = -1;
     let dirty = false;
     let open = false;
+    let globalBound = false;
+    let observer = null;
     const combo = container.createDiv({
         cls: options.cls ? `eo-combo ${options.cls}` : "eo-combo",
     });
@@ -15733,8 +16207,16 @@ function buildCombo(container, options) {
         text: "▾",
         attr: { "aria-hidden": "true" },
     });
-    const list = combo.createDiv({ cls: "eo-combo-list" });
-    list.hide();
+    // 候选列表按需挂到 body 上做 fixed 浮层：不参与弹窗布局，也不会被弹窗的
+    // overflow 裁掉或撑出滚动条。
+    let list = null;
+    const ensureList = () => {
+        if (!list) {
+            list = document.body.createDiv({ cls: "eo-combo-list" });
+            list.hide();
+        }
+        return list;
+    };
     const setSelected = (next) => {
         selected = next;
         onChange(next);
@@ -15784,19 +16266,49 @@ function buildCombo(container, options) {
         }
         return result;
     };
+    const positionList = () => {
+        if (!open || !combo.isConnected)
+            return;
+        const el = ensureList();
+        const rect = combo.getBoundingClientRect();
+        const margin = 8;
+        const width = Math.min(Math.max(rect.width, 160), Math.max(160, window.innerWidth - margin * 2));
+        el.style.width = `${width}px`;
+        el.style.maxHeight = "240px";
+        let left = rect.left;
+        if (left + width > window.innerWidth - margin) {
+            left = window.innerWidth - width - margin;
+        }
+        if (left < margin)
+            left = margin;
+        const spaceBelow = window.innerHeight - rect.bottom - 2 - margin;
+        const spaceAbove = rect.top - 2 - margin;
+        const naturalHeight = el.offsetHeight;
+        const placeAbove = naturalHeight > spaceBelow && spaceAbove > spaceBelow;
+        const available = Math.max(60, placeAbove ? spaceAbove : spaceBelow);
+        el.style.maxHeight = `${Math.min(240, available)}px`;
+        const height = el.offsetHeight;
+        const top = placeAbove
+            ? Math.max(margin, rect.top - 2 - height)
+            : rect.bottom + 2;
+        el.style.left = `${left}px`;
+        el.style.top = `${top}px`;
+    };
     const renderList = () => {
         if (!open)
             return;
-        list.empty();
+        const el = ensureList();
+        el.empty();
         const rows = items();
         if (rows.length === 0) {
-            list.createDiv({ cls: "eo-combo-empty", text: "没有匹配的值" });
+            el.createDiv({ cls: "eo-combo-empty", text: "没有匹配的值" });
+            positionList();
             return;
         }
         if (highlight >= rows.length)
             highlight = rows.length - 1;
         rows.forEach((item, index) => {
-            const option = list.createDiv({
+            const option = el.createDiv({
                 cls: [
                     "eo-combo-option",
                     item.create ? "eo-combo-create" : "",
@@ -15814,11 +16326,59 @@ function buildCombo(container, options) {
             });
             option.addEventListener("click", () => activate(item));
         });
+        positionList();
+    };
+    const onDocumentMouseDown = (event) => {
+        if (!open)
+            return;
+        const target = event.target;
+        if (target && (combo.contains(target) || (list === null || list === void 0 ? void 0 : list.contains(target))))
+            return;
+        closeList();
+    };
+    const onViewportChange = () => {
+        if (!open)
+            return;
+        if (!combo.isConnected) {
+            closeList();
+            return;
+        }
+        positionList();
+    };
+    const onScroll = (event) => {
+        const target = event.target;
+        if (target instanceof Node && (list === null || list === void 0 ? void 0 : list.contains(target)))
+            return;
+        onViewportChange();
+    };
+    const bindGlobal = () => {
+        if (globalBound)
+            return;
+        globalBound = true;
+        document.addEventListener("mousedown", onDocumentMouseDown, true);
+        document.addEventListener("scroll", onScroll, true);
+        window.addEventListener("resize", onViewportChange);
+        observer = new MutationObserver(() => {
+            if (open && !combo.isConnected)
+                closeList();
+        });
+        observer.observe(document.body, { childList: true, subtree: true });
+    };
+    const unbindGlobal = () => {
+        if (!globalBound)
+            return;
+        globalBound = false;
+        document.removeEventListener("mousedown", onDocumentMouseDown, true);
+        document.removeEventListener("scroll", onScroll, true);
+        window.removeEventListener("resize", onViewportChange);
+        observer === null || observer === void 0 ? void 0 : observer.disconnect();
+        observer = null;
     };
     const openList = () => {
         open = true;
         highlight = -1;
-        list.show();
+        ensureList().show();
+        bindGlobal();
         renderList();
     };
     const closeList = () => {
@@ -15826,7 +16386,16 @@ function buildCombo(container, options) {
             return;
         open = false;
         highlight = -1;
-        list.hide();
+        unbindGlobal();
+        if (!list)
+            return;
+        if (!combo.isConnected) {
+            list.remove();
+            list = null;
+        }
+        else {
+            list.hide();
+        }
     };
     const activate = (item) => {
         if (multi) {
@@ -18189,111 +18758,6 @@ class MailSender {
 exports.MailSender = MailSender;
 
 };
-__modules["src/obsidian/modals/columns.ts"] = function(module, exports, require) {
-"use strict";
-Object.defineProperty(exports, "__esModule", { value: true });
-exports.ColumnsModal = void 0;
-const obsidian_1 = require("obsidian");
-class ColumnsModal extends obsidian_1.Modal {
-    constructor(app, allKeys, current) {
-        super(app);
-        this.resolvePromise = () => undefined;
-        const currentMap = new Map(current.map((item) => [item.key, item]));
-        this.preferences = allKeys.map((key) => {
-            var _a, _b, _c;
-            return ({
-                key,
-                visible: (_b = (_a = currentMap.get(key)) === null || _a === void 0 ? void 0 : _a.visible) !== null && _b !== void 0 ? _b : false,
-                width: (_c = currentMap.get(key)) === null || _c === void 0 ? void 0 : _c.width,
-            });
-        });
-        // Keep the user's existing order first.
-        this.preferences.sort((a, b) => {
-            const ai = current.findIndex((item) => item.key === a.key);
-            const bi = current.findIndex((item) => item.key === b.key);
-            if (ai >= 0 && bi >= 0)
-                return ai - bi;
-            if (ai >= 0)
-                return -1;
-            if (bi >= 0)
-                return 1;
-            return a.key.localeCompare(b.key, "zh-CN");
-        });
-    }
-    openAndWait() {
-        return new Promise((resolve) => {
-            this.resolvePromise = resolve;
-            this.open();
-        });
-    }
-    onOpen() {
-        const { contentEl } = this;
-        contentEl.addClass("eo-modal", "eo-columns-modal");
-        contentEl.createEl("h2", { text: "工作台显示哪些属性" });
-        contentEl.createEl("p", {
-            cls: "eo-muted",
-            text: "固定列（选择框、客户、邮件状态）始终显示。勾选要展示的属性，用 ↑↓ 调整顺序。",
-        });
-        const list = contentEl.createDiv({ cls: "eo-columns-list" });
-        const render = () => {
-            list.empty();
-            if (this.preferences.length === 0) {
-                list.createDiv({
-                    cls: "eo-empty",
-                    text: "没有可显示的属性：请确认客户目录里已有带 frontmatter 的客户笔记。",
-                });
-            }
-            this.preferences.forEach((preference, index) => {
-                const row = list.createDiv({ cls: "eo-columns-row" });
-                const label = row.createEl("label");
-                const checkbox = label.createEl("input", { type: "checkbox" });
-                checkbox.checked = preference.visible;
-                checkbox.addEventListener("change", () => {
-                    preference.visible = checkbox.checked;
-                });
-                label.createSpan({ text: preference.key });
-                const up = row.createEl("button", { text: "↑" });
-                up.disabled = index === 0;
-                up.addEventListener("click", () => {
-                    const [item] = this.preferences.splice(index, 1);
-                    this.preferences.splice(index - 1, 0, item);
-                    render();
-                });
-                const down = row.createEl("button", { text: "↓" });
-                down.disabled = index === this.preferences.length - 1;
-                down.addEventListener("click", () => {
-                    const [item] = this.preferences.splice(index, 1);
-                    this.preferences.splice(index + 1, 0, item);
-                    render();
-                });
-            });
-        };
-        render();
-        const buttons = contentEl.createDiv({ cls: "eo-modal-buttons" });
-        buttons
-            .createEl("button", { text: "恢复默认" })
-            .addEventListener("click", () => this.finish([]));
-        buttons
-            .createEl("button", { text: "取消" })
-            .addEventListener("click", () => this.finish(null));
-        buttons
-            .createEl("button", { cls: "mod-cta", text: "保存" })
-            .addEventListener("click", () => {
-            this.finish(this.preferences.filter((item) => item.visible));
-        });
-    }
-    finish(value) {
-        this.resolvePromise(value);
-        this.resolvePromise = () => undefined;
-        this.close();
-    }
-    onClose() {
-        this.contentEl.empty();
-    }
-}
-exports.ColumnsModal = ColumnsModal;
-
-};
 __modules["src/obsidian/modals/confirm.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -19889,7 +20353,7 @@ const obsidian_1 = require("obsidian");
 const filters_1 = require("src/core/filters.ts");
 const combo_input_1 = require("src/obsidian/combo-input.ts");
 /**
- * 客户筛选弹窗：属性条件 + 最近生成。
+ * 客户筛选弹窗：只编辑属性条件。
  *
  * 交互对齐 Obsidian Bases 的筛选弹窗——改动即时生效、弹窗不关闭；
  * 值选择是「输入 + 已选」一体的控件，候选随输入过滤，输入没命中时可直接新建。
@@ -19911,10 +20375,7 @@ class FilterModal extends obsidian_1.Modal {
             cls: "eo-muted",
             text: "改动立即生效；公海/共享默认排除，不受筛选条件影响。",
         });
-        contentEl.createEl("h3", { text: "属性条件" });
         this.renderConditions(contentEl);
-        contentEl.createEl("h3", { text: "最近生成" });
-        this.renderGeneration(contentEl);
         const footer = contentEl.createDiv({ cls: "eo-modal-buttons" });
         footer
             .createEl("button", { text: "清空全部条件" })
@@ -19965,6 +20426,7 @@ class FilterModal extends obsidian_1.Modal {
     renderConditionRow(list, condition, index) {
         const row = list.createDiv({ cls: "eo-filter-row" });
         const keySelect = row.createEl("select", {
+            cls: "eo-filter-key",
             attr: { "aria-label": "属性" },
         });
         keySelect.createEl("option", { value: "", text: "选择属性" });
@@ -19985,6 +20447,7 @@ class FilterModal extends obsidian_1.Modal {
             this.redraw();
         });
         const opSelect = row.createEl("select", {
+            cls: "eo-filter-op",
             attr: { "aria-label": "条件" },
         });
         for (const [op, label] of Object.entries(filters_1.FILTER_OP_LABELS)) {
@@ -20073,71 +20536,8 @@ class FilterModal extends obsidian_1.Modal {
             });
         }
     }
-    // ------------------------------------------------------------- generation
-    renderGeneration(container) {
-        const filter = this.settings.generationFilter;
-        const row = container.createDiv({ cls: "eo-filter-row eo-filter-generation" });
-        const modeSelect = row.createEl("select", {
-            attr: { "aria-label": "最近生成筛选" },
-        });
-        const modes = [
-            ["off", "不限"],
-            ["stale", "≥ N 天未生成"],
-            ["fresh", "N 天内生成过"],
-            ["never", "从未生成"],
-        ];
-        for (const [value, label] of modes) {
-            modeSelect.createEl("option", { value, text: label });
-        }
-        modeSelect.value = filter.mode;
-        modeSelect.addEventListener("change", () => {
-            filter.mode = modeSelect.value;
-            this.notify();
-            this.redraw();
-        });
-        if (filter.mode === "stale" || filter.mode === "fresh") {
-            const daysInput = row.createEl("input", {
-                type: "number",
-                value: String(filter.days),
-                cls: "eo-generation-days",
-                attr: { min: "0.5", step: "0.5", "aria-label": "天数" },
-            });
-            daysInput.addEventListener("change", () => {
-                const parsed = Number(daysInput.value);
-                filter.days = Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
-                this.notify();
-            });
-            row.createSpan({ text: "天" });
-        }
-        if (filter.mode === "stale") {
-            const label = row.createEl("label", { cls: "eo-filter-inline" });
-            const checkbox = label.createEl("input", { type: "checkbox" });
-            checkbox.checked = filter.includeNever;
-            checkbox.addEventListener("change", () => {
-                filter.includeNever = checkbox.checked;
-                this.notify();
-            });
-            label.createSpan({ text: "包含从未生成" });
-        }
-        const quick = container.createDiv({ cls: "eo-filter-presets" });
-        const addQuick = (label, next) => {
-            quick.createEl("button", { text: label }).addEventListener("click", () => {
-                this.settings.generationFilter = { ...next };
-                this.notify();
-                this.redraw();
-            });
-        };
-        addQuick("今日待开发", { mode: "stale", days: 1, includeNever: true });
-        addQuick("24h 内已生成", { mode: "fresh", days: 1, includeNever: true });
-        addQuick("不限", { mode: "off", days: 1, includeNever: true });
-        container.createDiv({
-            cls: "eo-muted",
-            text: "生成时间由 AI 开发信息文件推导，Base 原生筛选看不到。",
-        });
-    }
     clearAll() {
         this.settings.builtinFilters.conditions = [];
-        this.settings.generationFilter = { mode: "off", days: 1, includeNever: true };
         this.notify();
         this.redraw();
     }
@@ -23898,17 +24298,17 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.WorkbenchView = void 0;
 const obsidian_1 = require("obsidian");
 const filters_1 = require("src/core/filters.ts");
-const generation_1 = require("src/core/generation.ts");
 const table_1 = require("src/obsidian/table.ts");
 const run_bar_1 = require("src/obsidian/run-bar.ts");
 const contact_counts_1 = require("src/obsidian/contact-counts.ts");
 const run_status_1 = require("src/core/run-status.ts");
-const columns_1 = require("src/obsidian/modals/columns.ts");
+const column_picker_1 = require("src/obsidian/column-picker.ts");
 const filter_1 = require("src/obsidian/modals/filter.ts");
 const dev_status_cell_1 = require("src/obsidian/dev-status-cell.ts");
 const website_cell_1 = require("src/obsidian/website-cell.ts");
 const website_1 = require("src/core/website.ts");
 const scroll_preserve_1 = require("src/obsidian/scroll-preserve.ts");
+const workbench_search_1 = require("src/core/workbench-search.ts");
 const DEFAULT_COLUMNS = [
     "客户类型",
     "地区",
@@ -23946,8 +24346,12 @@ class WorkbenchView extends obsidian_1.ItemView {
         super(leaf);
         /** 每次重绘递增；异步补联系人数量时用它丢弃过期结果。 */
         this.renderToken = 0;
+        /** 常驻搜索词：只模糊匹配客户名（文件名）与官网。 */
+        this.search = "";
         /** 当前表格的控制器：重绘前断开列宽 ResizeObserver。 */
         this.tableHandle = null;
+        /** 属性选择菜单（挂在 body 上，不随表格重绘销毁）。 */
+        this.columnPicker = null;
         this.plugin = plugin;
         this.appRef = plugin.app;
         this.sortState = plugin.settings.builtinSort;
@@ -23968,11 +24372,13 @@ class WorkbenchView extends obsidian_1.ItemView {
         void this.plugin.refreshEmailList().then(() => this.render());
     }
     async onClose() {
-        var _a;
+        var _a, _b;
         // 视图关闭后不再往已销毁的表格里补数据。
         this.renderToken++;
         (_a = this.tableHandle) === null || _a === void 0 ? void 0 : _a.destroy();
         this.tableHandle = null;
+        (_b = this.columnPicker) === null || _b === void 0 ? void 0 : _b.close();
+        this.columnPicker = null;
     }
     refresh() {
         // 外部刷新（勾选提醒、验收、生成完成）不改变用户看到的位置。
@@ -23998,18 +24404,25 @@ class WorkbenchView extends obsidian_1.ItemView {
                 .createEl("button", { text: label })
                 .addEventListener("click", handler);
         };
-        addButton("刷新", () => {
-            plugin.repo.invalidate();
+        // 顺序与邮件列表一致：搜索 → 筛选 → 其它操作按钮，全部在同一行。
+        const searchInput = headerActions.createEl("input", {
+            type: "search",
+            cls: "eo-workbench-search",
+            attr: { "aria-label": "搜索客户或官网" },
+        });
+        searchInput.value = this.search;
+        searchInput.addEventListener("input", () => {
+            this.search = searchInput.value;
             this.render();
+            const next = container.querySelector(".eo-workbench-search");
+            if (next) {
+                next.focus();
+                const end = next.value.length;
+                next.setSelectionRange(end, end);
+            }
         });
-        addButton("显示哪些属性", () => {
-            void this.openColumnsModal(records);
-        });
-        addButton("邮件列表", () => plugin.openEmailList());
-        // 筛选不再铺在工作台上：一个按钮 + 一行摘要，点开弹窗。
-        const filterRow = container.createDiv({ cls: "eo-filter-summary-row" });
         const activeConditions = (0, filters_1.countActiveConditions)(plugin.settings.builtinFilters);
-        filterRow
+        headerActions
             .createEl("button", {
             cls: activeConditions > 0 ? "eo-filter-open active" : "eo-filter-open",
             text: activeConditions > 0 ? `筛选 (${activeConditions})` : "筛选",
@@ -24018,10 +24431,21 @@ class WorkbenchView extends obsidian_1.ItemView {
             .addEventListener("click", () => {
             void this.openFilterModal(records);
         });
-        filterRow.createSpan({
-            cls: "eo-muted eo-filter-summary",
-            text: this.filterSummaryText(),
+        addButton("刷新", () => {
+            plugin.repo.invalidate();
+            this.render();
         });
+        const columnsButton = headerActions.createEl("button", {
+            cls: "eo-columns-trigger",
+            text: "属性",
+            attr: { "aria-label": "选择工作台显示的属性" },
+        });
+        columnsButton.addEventListener("click", () => {
+            this.toggleColumnPicker(columnsButton, records);
+        });
+        if (this.columnPicker)
+            this.columnPicker.setAnchor(columnsButton);
+        addButton("邮件列表", () => plugin.openEmailList());
         // 最近生成时间来自 AI 开发信息文件。一次渲染只建一次索引，
         // 并且必须用全量客户，否则 basename 唯一性判断会失真。
         const generation = plugin.getGenerationReport();
@@ -24036,7 +24460,8 @@ class WorkbenchView extends obsidian_1.ItemView {
                 now,
             },
         });
-        const rows = this.sortRows(included.map((record) => ({
+        const searched = (0, workbench_search_1.filterCustomersBySearch)(included, this.search);
+        const rows = this.sortRows(searched.map((record) => ({
             key: record.path,
             name: record.name,
             record,
@@ -24244,7 +24669,7 @@ class WorkbenchView extends obsidian_1.ItemView {
         return columns;
     }
     filterSummaryText() {
-        return `${(0, filters_1.describeFilterConfig)(this.plugin.settings.builtinFilters)} · 最近生成：${(0, generation_1.describeGenerationFilter)(this.plugin.settings.generationFilter)}`;
+        return (0, filters_1.describeFilterConfig)(this.plugin.settings.builtinFilters);
     }
     async openFilterModal(records) {
         const modal = new filter_1.FilterModal(this.appRef, {
@@ -24257,17 +24682,27 @@ class WorkbenchView extends obsidian_1.ItemView {
         });
         modal.open();
     }
-    async openColumnsModal(records) {
-        var _a;
-        const keys = (0, filters_1.collectPropertyKeys)(records);
-        const prefs = (_a = this.plugin.settings.builtinColumns) !== null && _a !== void 0 ? _a : [];
-        const modal = new columns_1.ColumnsModal(this.appRef, keys, prefs);
-        const result = await modal.openAndWait();
-        if (result === null)
+    toggleColumnPicker(anchor, records) {
+        if (this.columnPicker) {
+            this.columnPicker.close();
             return;
-        this.plugin.settings.builtinColumns = result.length > 0 ? result : null;
-        await this.plugin.saveSettings();
-        this.render();
+        }
+        const allKeys = (0, filters_1.collectPropertyKeys)(records);
+        const defaultKeys = DEFAULT_COLUMNS.filter((key) => allKeys.includes(key));
+        this.columnPicker = new column_picker_1.ColumnPicker({
+            anchor,
+            allKeys,
+            current: this.plugin.settings.builtinColumns,
+            defaultKeys,
+            onChange: (preferences) => {
+                this.plugin.settings.builtinColumns = preferences;
+                void this.plugin.saveSettings();
+                this.refresh();
+            },
+            onClose: () => {
+                this.columnPicker = null;
+            },
+        });
     }
 }
 exports.WorkbenchView = WorkbenchView;

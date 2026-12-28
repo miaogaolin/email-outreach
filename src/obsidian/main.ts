@@ -185,7 +185,6 @@ import { VaultAdapter } from "./vault-adapter";
 import { whatsAppEditorExtension } from "./whatsapp-editor";
 import { registerWhatsAppLinkDecorator } from "./whatsapp-links";
 import { WorkbenchView } from "./workbench-view";
-import { ColumnsModal } from "./modals/columns";
 import { confirm, confirmChoice, ProgressModal } from "./modals/confirm";
 import { ContactModal } from "./modals/contacts";
 import {

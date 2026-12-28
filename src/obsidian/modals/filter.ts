@@ -9,7 +9,6 @@ import {
 	type FilterCondition,
 	type FilterOp,
 } from "../../core/filters";
-import type { GenerationFilter, GenerationFilterMode } from "../../core/generation";
 import type { CustomerRecord } from "../../core/types";
 import { buildCombo } from "../combo-input";
 import type { Settings } from "../settings";
@@ -23,7 +22,7 @@ export interface FilterModalOptions {
 }
 
 /**
- * 客户筛选弹窗：属性条件 + 最近生成。
+ * 客户筛选弹窗：只编辑属性条件。
  *
  * 交互对齐 Obsidian Bases 的筛选弹窗——改动即时生效、弹窗不关闭；
  * 值选择是「输入 + 已选」一体的控件，候选随输入过滤，输入没命中时可直接新建。
@@ -51,10 +50,7 @@ export class FilterModal extends Modal {
 			cls: "eo-muted",
 			text: "改动立即生效；公海/共享默认排除，不受筛选条件影响。",
 		});
-		contentEl.createEl("h3", { text: "属性条件" });
 		this.renderConditions(contentEl);
-		contentEl.createEl("h3", { text: "最近生成" });
-		this.renderGeneration(contentEl);
 
 		const footer = contentEl.createDiv({ cls: "eo-modal-buttons" });
 		footer
@@ -117,6 +113,7 @@ export class FilterModal extends Modal {
 		const row = list.createDiv({ cls: "eo-filter-row" });
 
 		const keySelect = row.createEl("select", {
+			cls: "eo-filter-key",
 			attr: { "aria-label": "属性" },
 		});
 		keySelect.createEl("option", { value: "", text: "选择属性" });
@@ -138,6 +135,7 @@ export class FilterModal extends Modal {
 		});
 
 		const opSelect = row.createEl("select", {
+			cls: "eo-filter-op",
 			attr: { "aria-label": "条件" },
 		});
 		for (const [op, label] of Object.entries(FILTER_OP_LABELS)) {
@@ -224,77 +222,8 @@ export class FilterModal extends Modal {
 		}
 	}
 
-	// ------------------------------------------------------------- generation
-
-	private renderGeneration(container: HTMLElement): void {
-		const filter = this.settings.generationFilter;
-		const row = container.createDiv({ cls: "eo-filter-row eo-filter-generation" });
-
-		const modeSelect = row.createEl("select", {
-			attr: { "aria-label": "最近生成筛选" },
-		});
-		const modes: Array<[GenerationFilterMode, string]> = [
-			["off", "不限"],
-			["stale", "≥ N 天未生成"],
-			["fresh", "N 天内生成过"],
-			["never", "从未生成"],
-		];
-		for (const [value, label] of modes) {
-			modeSelect.createEl("option", { value, text: label });
-		}
-		modeSelect.value = filter.mode;
-		modeSelect.addEventListener("change", () => {
-			filter.mode = modeSelect.value as GenerationFilterMode;
-			this.notify();
-			this.redraw();
-		});
-
-		if (filter.mode === "stale" || filter.mode === "fresh") {
-			const daysInput = row.createEl("input", {
-				type: "number",
-				value: String(filter.days),
-				cls: "eo-generation-days",
-				attr: { min: "0.5", step: "0.5", "aria-label": "天数" },
-			});
-			daysInput.addEventListener("change", () => {
-				const parsed = Number(daysInput.value);
-				filter.days = Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
-				this.notify();
-			});
-			row.createSpan({ text: "天" });
-		}
-
-		if (filter.mode === "stale") {
-			const label = row.createEl("label", { cls: "eo-filter-inline" });
-			const checkbox = label.createEl("input", { type: "checkbox" });
-			checkbox.checked = filter.includeNever;
-			checkbox.addEventListener("change", () => {
-				filter.includeNever = checkbox.checked;
-				this.notify();
-			});
-			label.createSpan({ text: "包含从未生成" });
-		}
-
-		const quick = container.createDiv({ cls: "eo-filter-presets" });
-		const addQuick = (label: string, next: GenerationFilter): void => {
-			quick.createEl("button", { text: label }).addEventListener("click", () => {
-				this.settings.generationFilter = { ...next };
-				this.notify();
-				this.redraw();
-			});
-		};
-		addQuick("今日待开发", { mode: "stale", days: 1, includeNever: true });
-		addQuick("24h 内已生成", { mode: "fresh", days: 1, includeNever: true });
-		addQuick("不限", { mode: "off", days: 1, includeNever: true });
-		container.createDiv({
-			cls: "eo-muted",
-			text: "生成时间由 AI 开发信息文件推导，Base 原生筛选看不到。",
-		});
-	}
-
 	private clearAll(): void {
 		this.settings.builtinFilters.conditions = [];
-		this.settings.generationFilter = { mode: "off", days: 1, includeNever: true };
 		this.notify();
 		this.redraw();
 	}

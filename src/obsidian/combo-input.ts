@@ -39,6 +39,8 @@ export function buildCombo(
 	let highlight = -1;
 	let dirty = false;
 	let open = false;
+	let globalBound = false;
+	let observer: MutationObserver | null = null;
 
 	const combo = container.createDiv({
 		cls: options.cls ? `eo-combo ${options.cls}` : "eo-combo",
@@ -58,8 +60,16 @@ export function buildCombo(
 		text: "▾",
 		attr: { "aria-hidden": "true" },
 	});
-	const list = combo.createDiv({ cls: "eo-combo-list" });
-	list.hide();
+	// 候选列表按需挂到 body 上做 fixed 浮层：不参与弹窗布局，也不会被弹窗的
+	// overflow 裁掉或撑出滚动条。
+	let list: HTMLElement | null = null;
+	const ensureList = (): HTMLElement => {
+		if (!list) {
+			list = document.body.createDiv({ cls: "eo-combo-list" });
+			list.hide();
+		}
+		return list;
+	};
 
 	const setSelected = (next: string[]): void => {
 		selected = next;
@@ -119,17 +129,51 @@ export function buildCombo(
 		return result;
 	};
 
+	const positionList = (): void => {
+		if (!open || !combo.isConnected) return;
+		const el = ensureList();
+		const rect = combo.getBoundingClientRect();
+		const margin = 8;
+		const width = Math.min(
+			Math.max(rect.width, 160),
+			Math.max(160, window.innerWidth - margin * 2),
+		);
+		el.style.width = `${width}px`;
+		el.style.maxHeight = "240px";
+		let left = rect.left;
+		if (left + width > window.innerWidth - margin) {
+			left = window.innerWidth - width - margin;
+		}
+		if (left < margin) left = margin;
+
+		const spaceBelow = window.innerHeight - rect.bottom - 2 - margin;
+		const spaceAbove = rect.top - 2 - margin;
+		const naturalHeight = el.offsetHeight;
+		const placeAbove =
+			naturalHeight > spaceBelow && spaceAbove > spaceBelow;
+		const available = Math.max(60, placeAbove ? spaceAbove : spaceBelow);
+		el.style.maxHeight = `${Math.min(240, available)}px`;
+		const height = el.offsetHeight;
+		const top = placeAbove
+			? Math.max(margin, rect.top - 2 - height)
+			: rect.bottom + 2;
+		el.style.left = `${left}px`;
+		el.style.top = `${top}px`;
+	};
+
 	const renderList = (): void => {
 		if (!open) return;
-		list.empty();
+		const el = ensureList();
+		el.empty();
 		const rows = items();
 		if (rows.length === 0) {
-			list.createDiv({ cls: "eo-combo-empty", text: "没有匹配的值" });
+			el.createDiv({ cls: "eo-combo-empty", text: "没有匹配的值" });
+			positionList();
 			return;
 		}
 		if (highlight >= rows.length) highlight = rows.length - 1;
 		rows.forEach((item, index) => {
-			const option = list.createDiv({
+			const option = el.createDiv({
 				cls: [
 					"eo-combo-option",
 					item.create ? "eo-combo-create" : "",
@@ -147,19 +191,68 @@ export function buildCombo(
 			});
 			option.addEventListener("click", () => activate(item));
 		});
+		positionList();
+	};
+
+	const onDocumentMouseDown = (event: MouseEvent): void => {
+		if (!open) return;
+		const target = event.target as Node | null;
+		if (target && (combo.contains(target) || list?.contains(target))) return;
+		closeList();
+	};
+	const onViewportChange = (): void => {
+		if (!open) return;
+		if (!combo.isConnected) {
+			closeList();
+			return;
+		}
+		positionList();
+	};
+	const onScroll = (event: Event): void => {
+		const target = event.target;
+		if (target instanceof Node && list?.contains(target)) return;
+		onViewportChange();
+	};
+	const bindGlobal = (): void => {
+		if (globalBound) return;
+		globalBound = true;
+		document.addEventListener("mousedown", onDocumentMouseDown, true);
+		document.addEventListener("scroll", onScroll, true);
+		window.addEventListener("resize", onViewportChange);
+		observer = new MutationObserver(() => {
+			if (open && !combo.isConnected) closeList();
+		});
+		observer.observe(document.body, { childList: true, subtree: true });
+	};
+	const unbindGlobal = (): void => {
+		if (!globalBound) return;
+		globalBound = false;
+		document.removeEventListener("mousedown", onDocumentMouseDown, true);
+		document.removeEventListener("scroll", onScroll, true);
+		window.removeEventListener("resize", onViewportChange);
+		observer?.disconnect();
+		observer = null;
 	};
 
 	const openList = (): void => {
 		open = true;
 		highlight = -1;
-		list.show();
+		ensureList().show();
+		bindGlobal();
 		renderList();
 	};
 	const closeList = (): void => {
 		if (!open) return;
 		open = false;
 		highlight = -1;
-		list.hide();
+		unbindGlobal();
+		if (!list) return;
+		if (!combo.isConnected) {
+			list.remove();
+			list = null;
+		} else {
+			list.hide();
+		}
 	};
 
 	const activate = (item: ComboItem): void => {

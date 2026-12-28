@@ -6,12 +6,7 @@ import {
 	describeFilterConfig,
 	inferPropertyType,
 } from "../core/filters";
-import {
-	describeGenerationFilter,
-	type CustomerGeneration,
-	type GenerationFilter,
-	type GenerationFilterMode,
-} from "../core/generation";
+import type { CustomerGeneration } from "../core/generation";
 import type { CustomerRecord } from "../core/types";
 import type { ColumnPreference } from "./settings";
 import type { OutreachPluginApi } from "./plugin-api";
@@ -24,12 +19,13 @@ import {
 import { renderRunBar, type RunBarHandle } from "./run-bar";
 import { fillContactCounts } from "./contact-counts";
 import { summarizeRunStatuses, statusLabel } from "../core/run-status";
-import { ColumnsModal } from "./modals/columns";
+import { ColumnPicker } from "./column-picker";
 import { FilterModal } from "./modals/filter";
 import { DEV_STATUS_COLUMN_ID, renderDevStatusCell } from "./dev-status-cell";
 import { renderWebsiteCell } from "./website-cell";
 import { isWebsiteProperty } from "../core/website";
 import { captureViewScroll, restoreViewScroll } from "./scroll-preserve";
+import { filterCustomersBySearch } from "../core/workbench-search";
 
 const DEFAULT_COLUMNS = [
 	"客户类型",
@@ -69,8 +65,12 @@ export class WorkbenchView extends ItemView {
 	private sortState: { key: string; dir: 1 | -1 } | null;
 	/** 每次重绘递增；异步补联系人数量时用它丢弃过期结果。 */
 	private renderToken = 0;
+	/** 常驻搜索词：只模糊匹配客户名（文件名）与官网。 */
+	private search = "";
 	/** 当前表格的控制器：重绘前断开列宽 ResizeObserver。 */
 	private tableHandle: CustomerTableHandle | null = null;
+	/** 属性选择菜单（挂在 body 上，不随表格重绘销毁）。 */
+	private columnPicker: ColumnPicker | null = null;
 
 	constructor(leaf: WorkspaceLeaf, plugin: OutreachPluginApi) {
 		super(leaf);
@@ -103,6 +103,8 @@ export class WorkbenchView extends ItemView {
 		this.renderToken++;
 		this.tableHandle?.destroy();
 		this.tableHandle = null;
+		this.columnPicker?.close();
+		this.columnPicker = null;
 	}
 
 	refresh(): void {
@@ -131,19 +133,28 @@ export class WorkbenchView extends ItemView {
 				.createEl("button", { text: label })
 				.addEventListener("click", handler);
 		};
-		addButton("刷新", () => {
-			plugin.repo.invalidate();
-			this.render();
-		});
-		addButton("显示哪些属性", () => {
-			void this.openColumnsModal(records);
-		});
-		addButton("邮件列表", () => plugin.openEmailList());
 
-		// 筛选不再铺在工作台上：一个按钮 + 一行摘要，点开弹窗。
-		const filterRow = container.createDiv({ cls: "eo-filter-summary-row" });
+		// 顺序与邮件列表一致：搜索 → 筛选 → 其它操作按钮，全部在同一行。
+		const searchInput = headerActions.createEl("input", {
+			type: "search",
+			cls: "eo-workbench-search",
+			attr: { "aria-label": "搜索客户或官网" },
+		});
+		searchInput.value = this.search;
+		searchInput.addEventListener("input", () => {
+			this.search = searchInput.value;
+			this.render();
+			const next = container.querySelector<HTMLInputElement>(
+				".eo-workbench-search",
+			);
+			if (next) {
+				next.focus();
+				const end = next.value.length;
+				next.setSelectionRange(end, end);
+			}
+		});
 		const activeConditions = countActiveConditions(plugin.settings.builtinFilters);
-		filterRow
+		headerActions
 			.createEl("button", {
 				cls: activeConditions > 0 ? "eo-filter-open active" : "eo-filter-open",
 				text:
@@ -153,10 +164,20 @@ export class WorkbenchView extends ItemView {
 			.addEventListener("click", () => {
 				void this.openFilterModal(records);
 			});
-		filterRow.createSpan({
-			cls: "eo-muted eo-filter-summary",
-			text: this.filterSummaryText(),
+		addButton("刷新", () => {
+			plugin.repo.invalidate();
+			this.render();
 		});
+		const columnsButton = headerActions.createEl("button", {
+			cls: "eo-columns-trigger",
+			text: "属性",
+			attr: { "aria-label": "选择工作台显示的属性" },
+		});
+		columnsButton.addEventListener("click", () => {
+			this.toggleColumnPicker(columnsButton, records);
+		});
+		if (this.columnPicker) this.columnPicker.setAnchor(columnsButton);
+		addButton("邮件列表", () => plugin.openEmailList());
 
 		// 最近生成时间来自 AI 开发信息文件。一次渲染只建一次索引，
 		// 并且必须用全量客户，否则 basename 唯一性判断会失真。
@@ -177,8 +198,9 @@ export class WorkbenchView extends ItemView {
 				},
 			},
 		);
+		const searched = filterCustomersBySearch(included, this.search);
 		const rows: CustomerRow[] = this.sortRows(
-			included.map((record) => ({
+			searched.map((record) => ({
 				key: record.path,
 				name: record.name,
 				record,
@@ -413,9 +435,7 @@ export class WorkbenchView extends ItemView {
 	}
 
 	private filterSummaryText(): string {
-		return `${describeFilterConfig(this.plugin.settings.builtinFilters)} · 最近生成：${describeGenerationFilter(
-			this.plugin.settings.generationFilter,
-		)}`;
+		return describeFilterConfig(this.plugin.settings.builtinFilters);
 	}
 
 	private async openFilterModal(records: CustomerRecord[]): Promise<void> {
@@ -430,15 +450,31 @@ export class WorkbenchView extends ItemView {
 		modal.open();
 	}
 
-	private async openColumnsModal(records: CustomerRecord[]): Promise<void> {
-		const keys = collectPropertyKeys(records);
-		const prefs: ColumnPreference[] =
-			this.plugin.settings.builtinColumns ?? [];
-		const modal = new ColumnsModal(this.appRef, keys, prefs);
-		const result = await modal.openAndWait();
-		if (result === null) return;
-		this.plugin.settings.builtinColumns = result.length > 0 ? result : null;
-		await this.plugin.saveSettings();
-		this.render();
+	private toggleColumnPicker(
+		anchor: HTMLElement,
+		records: CustomerRecord[],
+	): void {
+		if (this.columnPicker) {
+			this.columnPicker.close();
+			return;
+		}
+		const allKeys = collectPropertyKeys(records);
+		const defaultKeys = DEFAULT_COLUMNS.filter((key) =>
+			allKeys.includes(key),
+		);
+		this.columnPicker = new ColumnPicker({
+			anchor,
+			allKeys,
+			current: this.plugin.settings.builtinColumns,
+			defaultKeys,
+			onChange: (preferences: ColumnPreference[] | null) => {
+				this.plugin.settings.builtinColumns = preferences;
+				void this.plugin.saveSettings();
+				this.refresh();
+			},
+			onClose: () => {
+				this.columnPicker = null;
+			},
+		});
 	}
 }

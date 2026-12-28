@@ -43,28 +43,14 @@
 	min-width: 220px;
 }
 
-/* 工作台：筛选按钮 + 一行摘要 */
-.eo-filter-summary-row {
-	display: flex;
-	align-items: center;
-	gap: 8px;
-	padding: 4px 2px 8px;
+/* 工作台 / 邮件列表顶栏：搜索、筛选与操作按钮同一行 */
+.eo-header-actions .eo-workbench-search {
+	min-width: 200px;
 }
 
-.eo-filter-summary-row .eo-filter-open.active {
+.eo-header-actions .eo-filter-open.active {
 	background: var(--interactive-accent);
 	color: var(--text-on-accent);
-}
-
-.eo-filter-summary {
-	font-weight: 400;
-	font-size: 12px;
-	color: var(--text-muted);
-	flex: 1 1 auto;
-	min-width: 0;
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
 }
 
 .eo-filter-presets {
@@ -173,11 +159,10 @@
 }
 
 .eo-combo-list {
-	position: absolute;
-	top: calc(100% + 2px);
-	left: 0;
-	right: 0;
-	z-index: 40;
+	/* 候选列表是挂在 body 上的 fixed 浮层：位置与宽度由 combo-input.ts 写 inline，
+	   悬浮在弹窗之上，且不参与弹窗布局、不撑出滚动条。 */
+	position: fixed;
+	z-index: 9999;
 	max-height: 240px;
 	overflow: auto;
 	display: flex;
@@ -188,6 +173,7 @@
 	border-radius: 6px;
 	background: var(--background-primary);
 	box-shadow: var(--shadow-s);
+	box-sizing: border-box;
 }
 
 .eo-combo-option {
@@ -247,7 +233,9 @@
 	max-width: 100%;
 	min-width: 0;
 	box-sizing: border-box;
-	overflow-x: hidden;
+	/* 不能设 overflow-x: hidden：弹窗打开时会自动聚焦第一个属性下拉框，
+	   外层焦点环向左扩 3px，被内容盒裁掉后看起来就是下拉框左边没露出来。 */
+	overflow-x: visible;
 }
 
 .eo-filter-modal .eo-filter-conditions,
@@ -260,13 +248,18 @@
 .eo-filter-modal .eo-filter-row > select {
 	min-width: 0;
 	max-width: 100%;
-	flex: 0 1 auto;
+	flex: 0 0 auto;
+	box-sizing: border-box;
+	/* 固定左内边距，避免原生下拉框在不同主题下文字贴边或被左侧边框压住。 */
+	padding-left: 8px;
 }
 
-.eo-filter-modal h3 {
-	margin: 16px 0 6px;
-	font-size: 13px;
-	color: var(--text-muted);
+.eo-filter-modal .eo-filter-key {
+	width: 140px;
+}
+
+.eo-filter-modal .eo-filter-op {
+	width: 110px;
 }
 
 .eo-filter-modal .eo-filter-row {
@@ -277,19 +270,7 @@
 	min-width: 0;
 }
 
-.eo-filter-inline {
-	display: flex;
-	align-items: center;
-	gap: 4px;
-	font-size: 12px;
-	color: var(--text-muted);
-}
-
 .eo-filter-add {
-	margin-top: 8px;
-}
-
-.eo-filter-modal .eo-filter-presets {
 	margin-top: 8px;
 }
 
@@ -297,11 +278,20 @@
 	display: inline-flex;
 	align-items: center;
 	gap: 2px;
+	min-width: 0;
+	max-width: 100%;
 	padding: 1px 4px 1px 8px;
 	border-radius: 10px;
 	background: var(--background-modifier-hover);
 	font-size: 12px;
 	line-height: 18px;
+}
+
+.eo-combo-chip > span {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
 }
 
 .eo-combo-chip-remove {
@@ -1341,32 +1331,138 @@ a.eo-dev-cell:focus-visible {
 	font-size: 12px;
 }
 
-/* columns */
-.eo-columns-list {
+/* property picker (工作台「属性」下拉菜单) */
+.eo-property-menu {
+	position: fixed;
+	z-index: var(--layer-menu, var(--layer-popover, 1000));
 	display: flex;
 	flex-direction: column;
 	gap: 4px;
-	max-height: 50vh;
+	width: 280px;
+	max-width: calc(100vw - 16px);
+	padding: 6px;
+	background: var(--background-primary);
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 10px;
+	box-shadow: var(--shadow-s);
+	color: var(--text-normal);
+	font-size: var(--font-ui-small);
+}
+
+.eo-property-search input[type="search"] {
+	width: 100%;
+	height: 28px;
+	margin: 0;
+}
+
+.eo-property-scroll {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	max-height: min(60vh, 380px);
 	overflow-y: auto;
-	margin-top: 10px;
+	padding: 2px;
 }
 
-.eo-columns-row {
+.eo-property-section {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
+
+.eo-property-section-title {
+	padding: 4px 6px 2px;
+	color: var(--text-muted);
+	font-size: 11px;
+}
+
+.eo-property-list {
+	display: flex;
+	flex-direction: column;
+	gap: 1px;
+}
+
+.eo-property-row {
 	display: flex;
 	align-items: center;
-	gap: 6px;
+	gap: 2px;
+	padding: 1px 4px;
+	border-radius: 6px;
+	user-select: none;
 }
 
-.eo-columns-row label {
-	flex: 1;
+.eo-property-row:hover {
+	background: var(--background-modifier-hover);
+}
+
+.eo-property-row.is-dragging {
+	opacity: 0.6;
+	background: var(--background-modifier-hover);
+}
+
+.eo-property-grip {
 	display: flex;
 	align-items: center;
-	gap: 6px;
-}
-
-.eo-columns-row button {
-	padding: 0 8px;
+	justify-content: center;
+	flex: 0 0 auto;
+	width: 18px;
 	height: 24px;
+	border-radius: 4px;
+	color: var(--text-faint);
+	cursor: grab;
+}
+
+.eo-property-grip:hover {
+	color: var(--text-normal);
+	background: var(--background-modifier-hover);
+}
+
+.eo-property-row.is-dragging .eo-property-grip {
+	cursor: grabbing;
+}
+
+.eo-property-row.is-hidden .eo-property-grip {
+	visibility: hidden;
+	pointer-events: none;
+}
+
+.eo-property-list.is-sorting {
+	cursor: grabbing;
+}
+
+.eo-property-label {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	flex: 1;
+	min-width: 0;
+	padding: 3px 0;
+	cursor: pointer;
+}
+
+.eo-property-key {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.eo-property-empty {
+	padding: 8px 6px;
+	color: var(--text-muted);
+	font-size: 12px;
+}
+
+.eo-property-footer {
+	display: flex;
+	justify-content: flex-end;
+	padding-top: 4px;
+	border-top: 1px solid var(--background-modifier-border);
+}
+
+.eo-property-footer button {
+	height: 24px;
+	padding: 0 8px;
+	font-size: 12px;
 }
 
 /* self check */
