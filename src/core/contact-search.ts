@@ -431,6 +431,75 @@ function readFields(
 }
 
 /**
+ * 备注里只允许写补充信息：
+ * - 去掉「无姓名 / 没有名称 / 无岗位 / 岗位未知 / 未提供职位」这类没有实际信息、
+ *   能直接从前面的 name / role 字段判断出来的空话；
+ * - 去掉重复的姓名 / 岗位本身（包括「姓名：Jane」「岗位：采购经理」这种片段）。
+ * 保留原顺序（优先级高的仍在最前面），多段用「；」分隔。
+ */
+function isMissingFieldFragment(fragment: string): boolean {
+	const compact = fragment
+		.toLowerCase()
+		.replace(/[\s:：,，。.;；、/\\()（）\-—|]/g, "");
+	if (!compact) return true;
+	if (/^(未知|不详|不明|无|没有|未提供|未填写|未注明|缺失|无信息|n\/a|none|unknown)$/.test(compact)) {
+		return true;
+	}
+	const rest = compact.replace(
+		/(姓名|名字|名称|岗位|职位|职务|name|role|title|未知|不明|不详|未提供|未填写|未注明|没有|无|缺失|信息|unknown|missing|notprovided|none|n\/a|和|与|及|或|and|or|都|均)/g,
+		"",
+	);
+	return rest === "";
+}
+
+function isRedundantNameOrRole(
+	fragment: string,
+	name: string,
+	role: string,
+): boolean {
+	let rest = fragment
+		.toLowerCase()
+		.replace(/(姓名|名字|名称|岗位|职位|职务|name|role|title)\s*[:：]?/g, "")
+		.replace(/[\s,，。.;；、/\\()（）\-—|]/g, "");
+	const nameKey = canonicalContactName(name).toLowerCase().replace(/\s+/g, "");
+	const roleKey = role.trim().toLowerCase().replace(/\s+/g, "");
+	if (nameKey) rest = rest.split(nameKey).join("");
+	if (roleKey) rest = rest.split(roleKey).join("");
+	return rest === "";
+}
+
+const UNHELPFUL_NOTE_ONLY =
+	/^(?:公司简介|公司介绍|公司网站|官方网站|官网|网站|主页|地址|公司地址|办公地址|行业|所属行业|新闻|公司新闻|产品|产品介绍|展会|展会信息|名录|目录|简介|介绍|公司|contact|about|website|homepage|address|industry|news)$/i;
+
+function isUnhelpfulNoteFragment(fragment: string): boolean {
+	const compact = fragment
+		.trim()
+		.replace(/[\s:：,，。.;；、/\\()（）\-—|]/g, "")
+		.toLowerCase();
+	if (!compact) return true;
+	if (NOTE_LABEL_ONLY.has(compact)) return true;
+	return UNHELPFUL_NOTE_ONLY.test(compact);
+}
+
+export function cleanContactNote(
+	note: string,
+	name: string,
+	role: string | null | undefined,
+): string {
+	const text = collapse(note ?? "");
+	if (!text) return "";
+	const knownRole = role ?? "";
+	const parts = text
+		.split(/[；;，,\n]+/)
+		.map((part) => part.trim())
+		.filter((part) => part !== "")
+		.filter((part) => !isMissingFieldFragment(part))
+		.filter((part) => !isRedundantNameOrRole(part, name, knownRole))
+		.filter((part) => !isUnhelpfulNoteFragment(part));
+	return parts.join("；");
+}
+
+/**
  * 把模型写错位置的邮箱 / 电话 / 链接从 `name`、`note` 里挪回对应字段，
  * 并清掉残留的“邮箱：”之类标签。不这么做的话邮箱会被当成备注写进联系人首行。
  */
@@ -457,10 +526,11 @@ function candidateFromEntry(
 	readFields(entry, reader);
 	const name = absorbStrayContacts(asString(entry.name) ?? "", reader);
 	const role = absorbStrayContacts(asString(entry.role) ?? "", reader);
-	const note = absorbStrayContacts(
+	const rawNote = absorbStrayContacts(
 		collapse(asString(entry.note) ?? ""),
 		reader,
 	);
+	const note = cleanContactNote(rawNote, name, role);
 	const fields = reader.result;
 	if (
 		fields.emails.length === 0 &&
@@ -582,9 +652,14 @@ export function validateContactSearchResult(
 		readFields(entry, reader);
 		const name = absorbStrayContacts(asString(entry.name) ?? "", reader);
 		const role = absorbStrayContacts(asString(entry.role) ?? "", reader);
-		const note = absorbStrayContacts(
+		const rawNote = absorbStrayContacts(
 			collapse(asString(entry.note) ?? ""),
 			reader,
+		);
+		const note = cleanContactNote(
+			rawNote,
+			name || contact.name,
+			role || contact.role,
 		);
 		const fields = reader.result;
 		const update: SearchUpdateInput = {
@@ -742,7 +817,12 @@ export function candidateToDraft(candidate: SearchCandidate): ContactDraft {
 	// 备注里再兜一道：就算上游漏了，也不把邮箱 / 电话 / 链接当备注写进首行
 	const noteStray = stripLooseContacts(candidate.note ?? "");
 	const noteClean = stripBareWebsiteText(noteStray.text);
-	const noteText = NOTE_LABEL_ONLY.has(noteClean.toLowerCase()) ? "" : noteClean;
+	const noteBase = NOTE_LABEL_ONLY.has(noteClean.toLowerCase()) ? "" : noteClean;
+	const noteText = cleanContactNote(
+		noteBase,
+		candidate.name,
+		candidate.role,
+	);
 	return {
 		name: canonicalContactName(candidate.name),
 		role: candidate.role?.trim() || null,
@@ -861,7 +941,11 @@ export function mergeContactCandidate(
 		}
 	}
 
-	const note = candidate.note.trim();
+	const note = cleanContactNote(
+		candidate.note,
+		candidate.name ?? existing.name,
+		candidate.role ?? existing.role,
+	);
 	if (note && !base.note.trim()) {
 		base.note = note;
 		changes.push(`备注：+ ${note}`);

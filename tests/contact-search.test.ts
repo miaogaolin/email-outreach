@@ -488,6 +488,52 @@ test("validateContactSearchResult：重要备注完整保留且按原顺序排�
 	assert(candidate.note.startsWith(important), "重要信息保留在最前面");
 });
 
+test("validateContactSearchResult：备注只留补充信息，去掉无姓名/无岗位和重复的姓名岗位", () => {
+	const contacts = contactsOf();
+	const result = validateContactSearchResult(
+		{
+			contacts: [
+				{
+					name: "Jane Doe",
+					role: "采购经理",
+					note:
+						"姓名：Jane Doe；岗位：采购经理；无姓名；没有岗位；岗位未知；负责北美采购；无岗位；英语沟通；公司简介；地址；采购经理",
+					emails: ["jane@acme-gloves.com"],
+					phones: [],
+					links: [],
+				},
+			],
+			updates: [],
+		},
+		{ contacts, material: MATERIAL },
+	);
+	assert(result.ok, `校验应通过：${result.errors.join("；")}`);
+	assertEqual(
+		result.contacts[0]!.note,
+		"负责北美采购；英语沟通",
+		"备注只剩对发邮件有帮助的补充信息且顺序不变",
+	);
+
+	const unnamed = validateContactSearchResult(
+		{
+			contacts: [
+				{
+					name: "",
+					role: "",
+					note: "没有名称，没有岗位，负责北美采购",
+					emails: ["buyer@acme-gloves.com"],
+					phones: [],
+					links: [],
+				},
+			],
+			updates: [],
+		},
+		{ contacts, material: MATERIAL },
+	);
+	assert(unnamed.ok, `校验应通过：${unnamed.errors.join("；")}`);
+	assertEqual(unnamed.contacts[0]!.note, "负责北美采购", "无姓名无岗位的空话被清掉");
+});
+
 test("validateContactSearchResult：姓名保留字归一、候选去重、非空列表全非法报错", () => {
 	const contacts = contactsOf();
 	const result = validateContactSearchResult(

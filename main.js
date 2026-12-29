@@ -7749,6 +7749,7 @@ exports.linkKey = linkKey;
 exports.phoneTagsForChannel = phoneTagsForChannel;
 exports.linkTags = linkTags;
 exports.isContactPlatformLink = isContactPlatformLink;
+exports.cleanContactNote = cleanContactNote;
 exports.validateContactSearchResult = validateContactSearchResult;
 exports.candidatesSamePerson = candidatesSamePerson;
 exports.candidateToDraft = candidateToDraft;
@@ -8083,6 +8084,64 @@ function readFields(entry, reader) {
     reader.result.evidence = collapse((_d = asString(entry.evidence)) !== null && _d !== void 0 ? _d : "").slice(0, exports.MAX_EVIDENCE_CHARS);
 }
 /**
+ * 备注里只允许写补充信息：
+ * - 去掉「无姓名 / 没有名称 / 无岗位 / 岗位未知 / 未提供职位」这类没有实际信息、
+ *   能直接从前面的 name / role 字段判断出来的空话；
+ * - 去掉重复的姓名 / 岗位本身（包括「姓名：Jane」「岗位：采购经理」这种片段）。
+ * 保留原顺序（优先级高的仍在最前面），多段用「；」分隔。
+ */
+function isMissingFieldFragment(fragment) {
+    const compact = fragment
+        .toLowerCase()
+        .replace(/[\s:：,，。.;；、/\\()（）\-—|]/g, "");
+    if (!compact)
+        return true;
+    if (/^(未知|不详|不明|无|没有|未提供|未填写|未注明|缺失|无信息|n\/a|none|unknown)$/.test(compact)) {
+        return true;
+    }
+    const rest = compact.replace(/(姓名|名字|名称|岗位|职位|职务|name|role|title|未知|不明|不详|未提供|未填写|未注明|没有|无|缺失|信息|unknown|missing|notprovided|none|n\/a|和|与|及|或|and|or|都|均)/g, "");
+    return rest === "";
+}
+function isRedundantNameOrRole(fragment, name, role) {
+    let rest = fragment
+        .toLowerCase()
+        .replace(/(姓名|名字|名称|岗位|职位|职务|name|role|title)\s*[:：]?/g, "")
+        .replace(/[\s,，。.;；、/\\()（）\-—|]/g, "");
+    const nameKey = (0, contact_name_1.canonicalContactName)(name).toLowerCase().replace(/\s+/g, "");
+    const roleKey = role.trim().toLowerCase().replace(/\s+/g, "");
+    if (nameKey)
+        rest = rest.split(nameKey).join("");
+    if (roleKey)
+        rest = rest.split(roleKey).join("");
+    return rest === "";
+}
+const UNHELPFUL_NOTE_ONLY = /^(?:公司简介|公司介绍|公司网站|官方网站|官网|网站|主页|地址|公司地址|办公地址|行业|所属行业|新闻|公司新闻|产品|产品介绍|展会|展会信息|名录|目录|简介|介绍|公司|contact|about|website|homepage|address|industry|news)$/i;
+function isUnhelpfulNoteFragment(fragment) {
+    const compact = fragment
+        .trim()
+        .replace(/[\s:：,，。.;；、/\\()（）\-—|]/g, "")
+        .toLowerCase();
+    if (!compact)
+        return true;
+    if (NOTE_LABEL_ONLY.has(compact))
+        return true;
+    return UNHELPFUL_NOTE_ONLY.test(compact);
+}
+function cleanContactNote(note, name, role) {
+    const text = collapse(note !== null && note !== void 0 ? note : "");
+    if (!text)
+        return "";
+    const knownRole = role !== null && role !== void 0 ? role : "";
+    const parts = text
+        .split(/[；;，,\n]+/)
+        .map((part) => part.trim())
+        .filter((part) => part !== "")
+        .filter((part) => !isMissingFieldFragment(part))
+        .filter((part) => !isRedundantNameOrRole(part, name, knownRole))
+        .filter((part) => !isUnhelpfulNoteFragment(part));
+    return parts.join("；");
+}
+/**
  * 把模型写错位置的邮箱 / 电话 / 链接从 `name`、`note` 里挪回对应字段，
  * 并清掉残留的“邮箱：”之类标签。不这么做的话邮箱会被当成备注写进联系人首行。
  */
@@ -8107,7 +8166,8 @@ function candidateFromEntry(entry, warnings, region) {
     readFields(entry, reader);
     const name = absorbStrayContacts((_a = asString(entry.name)) !== null && _a !== void 0 ? _a : "", reader);
     const role = absorbStrayContacts((_b = asString(entry.role)) !== null && _b !== void 0 ? _b : "", reader);
-    const note = absorbStrayContacts(collapse((_c = asString(entry.note)) !== null && _c !== void 0 ? _c : ""), reader);
+    const rawNote = absorbStrayContacts(collapse((_c = asString(entry.note)) !== null && _c !== void 0 ? _c : ""), reader);
+    const note = cleanContactNote(rawNote, name, role);
     const fields = reader.result;
     if (fields.emails.length === 0 &&
         fields.phones.length === 0 &&
@@ -8217,7 +8277,8 @@ function validateContactSearchResult(raw, ctx) {
         readFields(entry, reader);
         const name = absorbStrayContacts((_b = asString(entry.name)) !== null && _b !== void 0 ? _b : "", reader);
         const role = absorbStrayContacts((_c = asString(entry.role)) !== null && _c !== void 0 ? _c : "", reader);
-        const note = absorbStrayContacts(collapse((_d = asString(entry.note)) !== null && _d !== void 0 ? _d : ""), reader);
+        const rawNote = absorbStrayContacts(collapse((_d = asString(entry.note)) !== null && _d !== void 0 ? _d : ""), reader);
+        const note = cleanContactNote(rawNote, name || contact.name, role || contact.role);
         const fields = reader.result;
         const update = {
             contactId,
@@ -8365,7 +8426,8 @@ function candidateToDraft(candidate) {
     // 备注里再兜一道：就算上游漏了，也不把邮箱 / 电话 / 链接当备注写进首行
     const noteStray = (0, web_search_1.stripLooseContacts)((_a = candidate.note) !== null && _a !== void 0 ? _a : "");
     const noteClean = stripBareWebsiteText(noteStray.text);
-    const noteText = NOTE_LABEL_ONLY.has(noteClean.toLowerCase()) ? "" : noteClean;
+    const noteBase = NOTE_LABEL_ONLY.has(noteClean.toLowerCase()) ? "" : noteClean;
+    const noteText = cleanContactNote(noteBase, candidate.name, candidate.role);
     return {
         name: (0, contact_name_1.canonicalContactName)(candidate.name),
         role: ((_b = candidate.role) === null || _b === void 0 ? void 0 : _b.trim()) || null,
@@ -8398,7 +8460,7 @@ function candidateToDraft(candidate) {
  * - 没有任何变化时返回 null。
  */
 function mergeContactCandidate(existing, candidate) {
-    var _a, _b, _c;
+    var _a, _b, _c, _d, _e;
     const base = (0, contact_editor_1.contactDraftFromContact)(existing);
     const changes = [];
     const currentName = (0, contact_name_1.canonicalContactName)(base.name);
@@ -8466,7 +8528,7 @@ function mergeContactCandidate(existing, candidate) {
             changes.push(`备注：移除已写进备注的联系方式（${moved.join("、")}）`);
         }
     }
-    const note = candidate.note.trim();
+    const note = cleanContactNote(candidate.note, (_d = candidate.name) !== null && _d !== void 0 ? _d : existing.name, (_e = candidate.role) !== null && _e !== void 0 ? _e : existing.role);
     if (note && !base.note.trim()) {
         base.note = note;
         changes.push(`备注：+ ${note}`);
@@ -12799,7 +12861,7 @@ exports.CONTACT_SEARCH_SYSTEM_PROMPT = [
     "   - 同一家公司有多个不同姓名的人时，每位单独一条，各自带上自己的联系方式；不要因为他们共用公司电话/公共邮箱而合并成一条。",
     "   - 看不出姓名、只有联系方式的人：name 写「无姓名」；只有公司公共邮箱（info@ / sales@ / contact@ 这类）时 name 写「官网公共」，不要把邮箱当人名。",
     "6. 岗位 role 照抄材料原文的职位（如 Purchasing Manager / 采购经理），没有就给空字符串；人名、公司名、岗位名保留原文语言，不要翻译。",
-    "7. note 是联系人的重要备注：把与联系该人有关的重要信息都写进 note（例如决策权/影响力、负责区域、采购品类、职责范围、兼任职务、所属部门、材料里的称呼、联系偏好与最佳联系时间等），按重要性从高到低排列，最重要的放最前面，用「；」分隔；信息多时优先保留重要信息，不要因为篇幅省略或丢掉重要备注。不要写公司简介、公司网站、地址、行业、新闻等与联系该人无关的内容；**绝对不要把邮箱、电话、网址写进 note、role 或 name**，它们只能放进 emails / phones / links 数组（写错位置会被程序当备注写进首行，导致联系方式丢失）。",
+    "7. note 只写补充信息，而且只保留对给这个人发开发邮件有帮助的信息：把关键补充信息写进 note（例如决策权/影响力、职责范围、负责区域、采购品类、兼任职务、所属部门、称呼偏好、沟通语言偏好、最佳联系时间/时区等），按重要性从高到低排列，最重要的放最前面，用「；」分隔；信息多时优先保留重要信息，优先留下能帮助写对邮件、写准称呼、安排跟进的内容。与发邮件无关的内容一律不写（公司简介、公司网站、地址、行业、新闻、产品介绍、展会流水账、内部八卦等）。不要重复姓名和岗位（name / role 已经单独给出），也不要写「无姓名」「没有名称」「无岗位」「没有岗位」「岗位未知」「未提供职位」这类没有实际信息、能从前两个字段判断出来的空话，没有有帮助的补充信息就留空字符串。**绝对不要把邮箱、电话、网址写进 note、role 或 name**，它们只能放进 emails / phones / links 数组（写错位置会被程序当备注写进首行，导致联系方式丢失）。",
     "8. emails：材料里属于该联系人的每一个邮箱都要放进去，不要漏，也不要只写在 note / evidence / 文本里；每项是纯字符串，只写地址本身，不带「邮箱：」「Email:」等标签、不带 mailto:、不带尖括号或引号；没有就给 []。",
     "9. phones：每项是 { value, channel } 对象；value 必须是带国际区号的完整号码，统一写成 `+<国家区号><号码>`（只保留 + 和数字，例如 `+15550100199`、`+8613800138000`）；不要写缺少国家区号的本地格式（如 `0555…`、`138…`），材料里没有国际区号时按客户资料里的地区补上国家区号；channel 只在材料明确标注或你能确定该号码就是某个可联系平台时填写，写可读平台名（如 WhatsApp / WeChat / Telegram / Line），程序会据此在电话后面加上 #Contact/... 标签；不能确定就填空字符串，channel 里不要带 #Contact/ 标签；不要把 LinkedIn / Facebook / Instagram / Email 当成电话渠道，也不要把传真、投诉热线等无关号码当联系人电话。",
     "10. links：只放该联系人的社媒 / 即时通讯资料链接（LinkedIn、X/Twitter、Facebook、Instagram、Telegram、WhatsApp、Line 等），每项是完整的 http(s) URL 字符串，不带标签，也不要加 #Contact/... 标签；公司官网、联系页、产品页、新闻页、目录页等网站链接一律不要放进来；没有就给 []。",
@@ -12844,7 +12906,8 @@ exports.CONTACT_SEARCH_SYSTEM_PROMPT = [
     "- 每个电话、LinkedIn / WhatsApp / Telegram 等资料链接是否都放进了对应联系人的 phones / links？每个电话是否都是带国际区号的 `+<国家区号><号码>` 格式？电话能确定是 WhatsApp / WeChat 等平台时是否填了 channel？",
     "- 有没有把公司官网 / 联系页 / 产品页等网站链接放进 links 或备注？",
     "- 有没有把联系方式误写进 note / role / name？",
-    "- 每个联系人的重要信息是否都写进了 note，并且最重要的排在最前面？",
+    "- 每个联系人对发邮件有帮助的重要补充信息是否都写进了 note，并且最重要的排在最前面？无关信息是否都删掉了？",
+    "- note 里有没有重复姓名/岗位，或写「无姓名」「没有名称」「无岗位」「没有岗位」这类能直接从前两个字段判断出来的空话？",
     "- 有没有编造不存在的地址？",
 ].join("\n");
 const USER_OPEN = "<<<USER_PROVIDED>>>";
