@@ -11,7 +11,6 @@ import { canonicalContactName, contactNameKind } from "./contact-name";
 import { emailStatusOf, isDepartedContact } from "./contact-parser";
 import { isInvalidStatus } from "./contact-status";
 import {
-	normalizeContactText,
 	normalizeSearchUrl,
 	stripLooseContacts,
 } from "./web-search";
@@ -21,7 +20,7 @@ import type { Contact } from "./types";
  * 联网查找联系人的抽取结果校验 + 合并逻辑（纯函数）：
  *
  * - `validateContactSearchResult`：把模型返回的 `{ contacts, updates }` 清洗成
- *   合法候选（邮箱/电话/链接必须真的出现在材料里，挡编造）；
+ *   合法候选（校验格式与字段完整性；材料只用来补充整合与提示，不作为丢弃依据）；
  * - `buildContactSearchProposals`：与笔记里现有联系人比对，分成「新增」和
  *   「更新已有联系人」两类提案；
  * - `mergeContactCandidate`：已有联系人的合并只做增补，不删任何已有联系方式、
@@ -30,19 +29,19 @@ import type { Contact } from "./types";
  */
 
 /** 一次最多返回多少个新候选 / 更新提案。 */
-export const MAX_SEARCH_CONTACTS = 10;
-export const MAX_SEARCH_UPDATES = 10;
-/** 单个候选的联系方式条数上限。 */
-export const MAX_CANDIDATE_EMAILS = 3;
-export const MAX_CANDIDATE_PHONES = 3;
-export const MAX_CANDIDATE_LINKS = 5;
-export const MAX_CANDIDATE_SOURCES = 3;
+export const MAX_SEARCH_CONTACTS = 20;
+export const MAX_SEARCH_UPDATES = 20;
+/** 单个候选的联系方式条数上限（只防异常输出，不为了简洁而丢信息）。 */
+export const MAX_CANDIDATE_EMAILS = 10;
+export const MAX_CANDIDATE_PHONES = 10;
+export const MAX_CANDIDATE_LINKS = 10;
+export const MAX_CANDIDATE_SOURCES = 5;
 /** 证据片段最多保留多少字。 */
-export const MAX_EVIDENCE_CHARS = 300;
+export const MAX_EVIDENCE_CHARS = 600;
 /** 备注最多保留多少字（多余的当噪音丢掉）。 */
-export const MAX_NOTE_CHARS = 200;
+export const MAX_NOTE_CHARS = 300;
 /** 「你自己找到的内容」文本框最多接受多少字。 */
-export const USER_TEXT_MAX_CHARS = 20000;
+export const USER_TEXT_MAX_CHARS = 30000;
 
 const PHONE_RE = /\+?\d[\d\s().-]{4,}\d/;
 const PHONE_LIMIT = 15;
@@ -89,7 +88,7 @@ export interface SearchUpdateInput {
 export interface ContactSearchValidationContext {
 	/** 当前客户笔记里的联系人（用于校验 contact_id 与标出已离职）。 */
 	contacts: Contact[];
-	/** 本次能用的全部材料原文（用户粘贴 + 搜索摘要），用来挡编造。 */
+	/** 本次能用的全部材料原文（用户粘贴 + 搜索摘要）；保留字段兼容调用方。 */
 	material: string;
 }
 
@@ -165,63 +164,74 @@ export function linkKey(raw: string | null | undefined): string {
 		.toLowerCase();
 }
 
+/** 模型可能写中文渠道名，先归一到 channelKey 认识的英文写法。 */
+const CHANNEL_NAME_ALIASES: Record<string, string> = {
+	微信: "WeChat",
+	领英: "LinkedIn",
+	电报: "Telegram",
+};
+
 /** 电话渠道名 → `#Contact/...` 标签；不是可联系的电话渠道返回空数组。 */
 export function phoneTagsForChannel(
 	channel: string | null | undefined,
 ): string[] {
 	const raw = (channel ?? "").trim();
 	if (!raw) return [];
-	const key = channelKey(raw);
+	const aliased = CHANNEL_NAME_ALIASES[raw] ?? raw;
+	const key = channelKey(aliased);
 	if (!key || PHONE_INCOMPATIBLE_CHANNELS.has(key)) return [];
 	const tag = CONTACT_TAG_OPTIONS.find((item) => channelKey(item) === key);
 	return tag ? [tag] : [];
 }
 
-/** 链接自动识别平台标签（`#Contact/LinkedIn` 等）；认不出返回空数组。 */
+/**
+ * 链接自动识别平台标签（`#Contact/WA` 等）；认不出返回空数组。
+ * LinkedIn 不加标签：是不是已建立联系只能人工确认，不能由链接自动判断。
+ */
 export function linkTags(value: string): string[] {
 	const tag = detectLinkPlatformTag(value);
-	return tag ? [tag] : [];
+	if (!tag || tag === "#Contact/LinkedIn") return [];
+	return [tag];
 }
 
-function materialIndex(material: string): {
-	lower: string;
-	digits: string;
-	compact: string;
-} {
-	// 	材料里可能把邮箱写成 sales [at] acme [dot] com 或被 HTML 实体转义，
-	// 归一后再比，否则 AI 把它写回正常邮箱会被当成编造丢掉
-	const normalized = normalizeContactText(material ?? "");
-	const lower = normalized.toLowerCase();
-	return {
-		lower,
-		digits: normalized.replace(/\D/g, ""),
-		// 材料里可能只写域名 / 不带协议，统一去掉协议与 www 便于比对
-		compact: lower
-			.replace(/https?:\/\//g, "")
-			.replace(/www\./g, "")
-			.replace(/[?#][^\s]*/g, ""),
-	};
+/** 社媒 / 即时通讯资料页域名（只保留这些链接，公司官网、联系页等网站一律不要）。 */
+const CONTACT_LINK_DOMAINS = [
+	"linkedin.com",
+	"lnkd.in",
+	"facebook.com",
+	"fb.com",
+	"fb.me",
+	"instagram.com",
+	"instagr.am",
+	"t.me",
+	"telegram.me",
+	"telegram.org",
+	"wa.me",
+	"whatsapp.com",
+	"api.whatsapp.com",
+	"line.me",
+	"twitter.com",
+	"x.com",
+	"weixin.qq.com",
+	"wechat.com",
+];
+
+function hostMatchesDomain(host: string, domain: string): boolean {
+	return host === domain || host.endsWith(`.${domain}`);
 }
 
-interface MaterialProbe {
-	hasEmail: (email: string) => boolean;
-	hasPhone: (phone: string) => boolean;
-	hasLink: (url: string) => boolean;
-}
-
-function materialProbe(material: string): MaterialProbe {
-	const index = materialIndex(material);
-	return {
-		hasEmail: (email) => index.lower.includes(email.trim().toLowerCase()),
-		hasPhone: (phone) => {
-			const digits = phoneDigits(phone);
-			return digits.length >= PHONE_MIN_DIGITS && index.digits.includes(digits);
-		},
-		hasLink: (url) => {
-			const key = linkKey(url);
-			return key !== "" && index.compact.includes(key);
-		},
-	};
+/** 是不是该联系人的社媒 / 即时通讯资料链接（不是公司官网、联系页、新闻页等网站）。 */
+export function isContactPlatformLink(value: string): boolean {
+	const url = normalizeSearchUrl(value);
+	if (!url) return false;
+	let host = "";
+	try {
+		host = new URL(url).hostname.toLowerCase().replace(/\.$/, "").replace(/^www\./, "");
+	} catch {
+		return false;
+	}
+	if (!host) return false;
+	return CONTACT_LINK_DOMAINS.some((domain) => hostMatchesDomain(host, domain));
 }
 
 /**
@@ -282,7 +292,23 @@ const NOTE_LABEL_ONLY = new Set([
 	"contact",
 	"备注",
 	"note",
+	"官网",
+	"主页",
+	"homepage",
 ]);
+
+/** 没写协议的裸网址（`www.acme.com`、`acme-gloves.com/contact`、`官网：acme.com`）。 */
+const BARE_WEBSITE_RE =
+	/(^|[\s(（:：,，;；|·•\-—/\\])(?:(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/[^\s"'<>()\]]*)?)(?=$|[\s)）:：,，;；|·•\-—/\\])/gi;
+
+/** 把备注 / 姓名 / 岗位里残留的裸网址清掉（真正的联系方式链接由 stripLooseContacts 先拆走）。 */
+function stripBareWebsiteText(text: string): string {
+	const stripped = collapse(text.replace(BARE_WEBSITE_RE, "$1 "));
+	return stripped
+		.replace(/^[\s:：,，;；|·•\-—/\\]+/, "")
+		.replace(/[\s:：,，;；|·•\-—/\\]+$/, "")
+		.trim();
+}
 
 interface FieldReadResult {
 	emails: string[];
@@ -292,7 +318,7 @@ interface FieldReadResult {
 	evidence: string;
 }
 
-/** 逐项清洗并追加邮箱 / 电话 / 链接（只保留材料里出现过的），带条数上限。 */
+/** 逐项清洗并追加邮箱 / 电话 / 链接，带条数上限。 */
 interface FieldReader {
 	result: FieldReadResult;
 	addEmail: (raw: string) => void;
@@ -300,11 +326,7 @@ interface FieldReader {
 	addLink: (raw: string) => void;
 }
 
-function createFieldReader(
-	field: string,
-	probe: MaterialProbe,
-	warnings: string[],
-): FieldReader {
+function createFieldReader(warnings: string[]): FieldReader {
 	const result: FieldReadResult = {
 		emails: [],
 		phones: [],
@@ -325,26 +347,22 @@ function createFieldReader(
 		email = email.trim().replace(/[.,;:]+$/g, "");
 		if (!email) return;
 		if (result.emails.length >= MAX_CANDIDATE_EMAILS) {
-			warnings.push(`${field}.emails：超过 ${MAX_CANDIDATE_EMAILS} 个，多余的已忽略`);
+			warnings.push(`邮箱数量超过上限，已忽略多余的`);
 			return;
 		}
 		if (!isValidEmail(email)) {
-			warnings.push(`${field}.emails：邮箱格式不合法，已丢弃：${email}`);
+			warnings.push(`邮箱格式不合法，已忽略：${email}`);
 			return;
 		}
 		const key = email.toLowerCase();
 		if (seenEmails.has(key)) return;
-		if (!probe.hasEmail(email)) {
-			warnings.push(`${field}.emails：材料里找不到这个邮箱，已丢弃：${email}`);
-			return;
-		}
 		seenEmails.add(key);
 		result.emails.push(email);
 	};
 
 	const addPhone = (raw: string, channel: string | null = null): void => {
 		if (result.phones.length >= MAX_CANDIDATE_PHONES) {
-			warnings.push(`${field}.phones：超过 ${MAX_CANDIDATE_PHONES} 个，多余的已忽略`);
+			warnings.push(`电话数量超过上限，已忽略多余的`);
 			return;
 		}
 		// `tel: +1 …` / `电话：+1 …` 先取号码部分
@@ -356,37 +374,31 @@ function createFieldReader(
 			value = stray ?? null;
 		}
 		if (!value) {
-			warnings.push(`${field}.phones：电话不合法，已丢弃：${raw || "（空）"}`);
+			warnings.push(`电话格式不合法，已忽略：${raw || "（空）"}`);
 			return;
 		}
 		const digits = phoneDigits(value);
 		if (seenPhones.has(digits)) return;
-		if (!probe.hasPhone(value)) {
-			warnings.push(`${field}.phones：材料里找不到这个电话，已丢弃：${value}`);
-			return;
-		}
 		seenPhones.add(digits);
 		result.phones.push({ value, channel });
 	};
 
 	const addLink = (raw: string): void => {
 		if (result.links.length >= MAX_CANDIDATE_LINKS) {
-			warnings.push(`${field}.links：超过 ${MAX_CANDIDATE_LINKS} 个，多余的已忽略`);
+			warnings.push(`社媒链接数量超过上限，已忽略多余的`);
 			return;
 		}
 		// `领英：https://…` / `[LinkedIn](https://…)` 先拿出 URL
 		let url = normalizeSearchUrl(raw);
 		if (!url) url = normalizeSearchUrl(stripLooseContacts(raw).urls[0] ?? "");
 		if (!url) {
-			warnings.push(`${field}.links：链接必须是 http(s) 地址，已丢弃：${raw}`);
+			warnings.push(`链接格式不合法，已忽略：${raw}`);
 			return;
 		}
+		// 公司官网 / 联系页 / 新闻页等网站不是联系方式，直接丢掉（不留提示）
+		if (!isContactPlatformLink(url)) return;
 		const key = linkKey(url);
 		if (!key || seenLinks.has(key)) return;
-		if (!probe.hasLink(url)) {
-			warnings.push(`${field}.links：材料里找不到这个链接，已丢弃：${url}`);
-			return;
-		}
 		seenLinks.add(key);
 		result.links.push(url);
 	};
@@ -450,7 +462,7 @@ function absorbStrayContacts(
 	for (const email of stray.emails) reader.addEmail(email);
 	for (const phone of stray.phones) reader.addPhone(phone, null);
 	for (const url of stray.urls) reader.addLink(url);
-	const cleaned = stray.text.trim();
+	const cleaned = stripBareWebsiteText(stray.text);
 	if (!cleaned) return "";
 	if (NOTE_LABEL_ONLY.has(cleaned.toLowerCase())) return "";
 	return cleaned;
@@ -458,11 +470,9 @@ function absorbStrayContacts(
 
 function candidateFromEntry(
 	entry: Record<string, unknown>,
-	field: string,
-	probe: MaterialProbe,
 	warnings: string[],
 ): SearchCandidate | null {
-	const reader = createFieldReader(field, probe, warnings);
+	const reader = createFieldReader(warnings);
 	readFields(entry, reader);
 	const name = absorbStrayContacts(asString(entry.name) ?? "", reader);
 	const role = absorbStrayContacts(asString(entry.role) ?? "", reader);
@@ -476,7 +486,7 @@ function candidateFromEntry(
 		fields.phones.length === 0 &&
 		fields.links.length === 0
 	) {
-		warnings.push(`${field}：材料里找不到任何可验证的邮箱/电话/链接，已跳过`);
+		warnings.push("有一位联系人的资料里没有任何可用的邮箱 / 电话 / 社媒链接，已跳过");
 		return null;
 	}
 	return {
@@ -494,10 +504,11 @@ function candidateFromEntry(
 /**
  * 校验模型返回的 `{ contacts, updates }`。
  *
- * - 邮箱 / 电话 / 链接必须真的出现在 `ctx.material` 里，编造的字段丢弃；
+ * - 邮箱 / 电话 / 链接做格式校验与去重（模型可按可靠知识补全，不再比对材料）；
  * - `contact_id` 必须在本客户现有联系人里，已离职联系人不更新；
  * - 候选之间按同邮箱 / 同电话 / 同名去重；
- * - 传了非空列表但一条都没通过时 `ok=false`，由调用方触发一次修复重试。
+ * - 传了非空列表但一条都没通过时 `ok=false`，由调用方触发一次修复重试；
+ * - 所有提示都用面向用户的中文，不暴露 JSON 字段路径或内部 id。
  */
 export function validateContactSearchResult(
 	raw: unknown,
@@ -510,7 +521,7 @@ export function validateContactSearchResult(
 	if (!isRecord(raw)) {
 		return {
 			ok: false,
-			errors: ["返回内容不是 JSON 对象"],
+			errors: ["AI 返回格式不正确：不是有效的 JSON 对象"],
 			warnings,
 			contacts,
 			updates,
@@ -521,68 +532,71 @@ export function validateContactSearchResult(
 	if (rawContacts === undefined && rawUpdates === undefined) {
 		return {
 			ok: false,
-			errors: ["返回内容缺少 contacts 与 updates 数组"],
+			errors: ["AI 返回格式不正确：缺少联系人数据"],
 			warnings,
 			contacts,
 			updates,
 		};
 	}
 	if (rawContacts !== undefined && !Array.isArray(rawContacts)) {
-		errors.push("contacts 不是数组");
+		errors.push("AI 返回格式不正确：联系人列表无法识别");
 	}
 	if (rawUpdates !== undefined && !Array.isArray(rawUpdates)) {
-		errors.push("updates 不是数组");
+		errors.push("AI 返回格式不正确：补充信息列表无法识别");
 	}
 	if (errors.length > 0) {
 		return { ok: false, errors, warnings, contacts, updates };
 	}
 
-	const probe = materialProbe(ctx.material);
 	const contactList = (rawContacts as unknown[] | undefined) ?? [];
 	const updateList = (rawUpdates as unknown[] | undefined) ?? [];
 
-	const seenKeys = new Set<string>();
-	let kept = 0;
-	contactList.forEach((item, index) => {
-		const field = `contacts[${index}]`;
-		if (kept >= MAX_SEARCH_CONTACTS) {
-			if (kept === MAX_SEARCH_CONTACTS && index === MAX_SEARCH_CONTACTS) {
-				warnings.push(`contacts：最多保留 ${MAX_SEARCH_CONTACTS} 个候选，多余的已忽略`);
+	let capWarned = false;
+	contactList.forEach((item) => {
+		const candidate = candidateFromEntry(
+			isRecord(item) ? item : {},
+			warnings,
+		);
+		if (!candidate) return;
+		const duplicate = contacts.find((existing) =>
+			candidatesSamePerson(existing, candidate),
+		);
+		if (duplicate) {
+			// 重复候选不整条丢掉：把后一条的联系方式 / 姓名 / 岗位并进前一条，
+			// 否则同一个人被 AI 拆成两条时后一条的电话 / 链接就没了。
+			mergeDuplicateCandidate(duplicate, candidate);
+			warnings.push("有重复的联系人已合并为一条");
+			return;
+		}
+		if (contacts.length >= MAX_SEARCH_CONTACTS) {
+			if (!capWarned) {
+				capWarned = true;
+				warnings.push(`候选联系人超过上限（${MAX_SEARCH_CONTACTS} 位），多余的已忽略`);
 			}
 			return;
 		}
-		const candidate = candidateFromEntry(isRecord(item) ? item : {}, field, probe, warnings);
-		if (!candidate) return;
-		const keys = candidateIdentityKeys(candidate);
-		if (keys.some((key) => seenKeys.has(key))) {
-			warnings.push(`${field}：与前面的候选重复，已跳过`);
-			return;
-		}
-		for (const key of keys) seenKeys.add(key);
-		kept++;
 		contacts.push(candidate);
 	});
 
 	const byId = new Map(ctx.contacts.map((contact) => [contact.id, contact]));
 	const seenUpdateIds = new Map<string, SearchUpdateInput>();
-	updateList.forEach((item, index) => {
-		const field = `updates[${index}]`;
+	updateList.forEach((item) => {
 		const entry = isRecord(item) ? item : {};
 		const contactId = asString(entry.contact_id) ?? asString(entry.contactId);
 		if (!contactId) {
-			warnings.push(`${field}.contact_id：缺少联系人 id，已跳过`);
+			warnings.push("有一条补充信息缺少联系人信息，已跳过");
 			return;
 		}
 		const contact = byId.get(contactId);
 		if (!contact) {
-			warnings.push(`${field}.contact_id：${contactId} 不在现有联系人里，已跳过`);
+			warnings.push("有一条补充信息对应的联系人不在当前笔记里，已跳过");
 			return;
 		}
 		if (isDepartedContact(contact)) {
-			warnings.push(`${field}.contact_id：${contactId} 备注含「离职」，不更新`);
+			warnings.push("有一条补充信息对应的联系人已离职，已跳过");
 			return;
 		}
-		const reader = createFieldReader(field, probe, warnings);
+		const reader = createFieldReader(warnings);
 		readFields(entry, reader);
 		const name = absorbStrayContacts(asString(entry.name) ?? "", reader);
 		const role = absorbStrayContacts(asString(entry.role) ?? "", reader);
@@ -610,15 +624,30 @@ export function validateContactSearchResult(
 			update.phones.length === 0 &&
 			update.links.length === 0
 		) {
-			warnings.push(`${field}：没有任何可用的补充信息，已跳过`);
+			warnings.push("有一条补充信息没有可用内容，已跳过");
 			return;
 		}
 		const existing = seenUpdateIds.get(contactId);
 		if (existing) {
-			existing.emails = [...existing.emails, ...update.emails];
-			existing.phones = [...existing.phones, ...update.phones];
-			existing.links = [...existing.links, ...update.links];
-			existing.sources = [...existing.sources, ...update.sources];
+			for (const email of update.emails) {
+				if (!existing.emails.some((item) => item.toLowerCase() === email.toLowerCase())) {
+					existing.emails.push(email);
+				}
+			}
+			for (const phone of update.phones) {
+				const digits = phoneDigits(phone.value);
+				if (!existing.phones.some((item) => phoneDigits(item.value) === digits)) {
+					existing.phones.push(phone);
+				}
+			}
+			for (const link of update.links) {
+				if (!existing.links.some((item) => linkKey(item) === linkKey(link))) {
+					existing.links.push(link);
+				}
+			}
+			for (const source of update.sources) {
+				if (!existing.sources.includes(source)) existing.sources.push(source);
+			}
 			existing.name = existing.name ?? update.name;
 			existing.role = existing.role ?? update.role;
 			existing.note = existing.note || update.note;
@@ -627,7 +656,7 @@ export function validateContactSearchResult(
 		}
 		if (seenUpdateIds.size >= MAX_SEARCH_UPDATES) {
 			if (seenUpdateIds.size === MAX_SEARCH_UPDATES) {
-				warnings.push(`updates：最多保留 ${MAX_SEARCH_UPDATES} 个更新提案，多余的已忽略`);
+				warnings.push(`补充信息超过上限（${MAX_SEARCH_UPDATES} 条），多余的已忽略`);
 			}
 			return;
 		}
@@ -636,10 +665,10 @@ export function validateContactSearchResult(
 	updates.push(...seenUpdateIds.values());
 
 	if (contactList.length > 0 && contacts.length === 0) {
-		errors.push("返回的新联系人候选全部未通过校验");
+		errors.push("没有可用的新联系人：资料格式都不合法");
 	}
 	if (updateList.length > 0 && updates.length === 0) {
-		errors.push("返回的更新提案全部未通过校验");
+		errors.push("没有可用的补充信息：资料格式都不合法");
 	}
 	return { ok: errors.length === 0, errors, warnings, contacts, updates };
 }
@@ -660,13 +689,80 @@ function candidateIdentityKeys(input: {
 	return keys;
 }
 
+/**
+ * 两条候选是不是同一个人（用于去重时合并而不是直接丢掉后一条）。
+ * 共享邮箱 / 电话 / 同名时算重复；但两位都有不同真人姓名时（同一家公司
+ * 共用电话或公共邮箱的两个人）不算，各自保留，避免把两个人合成一条。
+ */
+export function candidatesSamePerson(
+	a: { name: string; emails: string[]; phones: Array<{ value: string }> },
+	b: { name: string; emails: string[]; phones: Array<{ value: string }> },
+): boolean {
+	const nameA = canonicalContactName(a.name);
+	const nameB = canonicalContactName(b.name);
+	const personA = contactNameKind(nameA) === "person";
+	const personB = contactNameKind(nameB) === "person";
+	if (personA && personB && nameA.toLowerCase() !== nameB.toLowerCase()) {
+		return false;
+	}
+	const keysA = new Set(candidateIdentityKeys(a));
+	return candidateIdentityKeys(b).some((key) => keysA.has(key));
+}
+
+/** 把重复候选的内容并到已有候选里（只增不减，不丢任何已验证字段）。 */
+function mergeDuplicateCandidate(
+	target: SearchCandidate,
+	source: SearchCandidate,
+): void {
+	const emailKeys = new Set(target.emails.map((email) => email.toLowerCase()));
+	for (const email of source.emails) {
+		const key = email.toLowerCase();
+		if (emailKeys.has(key)) continue;
+		emailKeys.add(key);
+		target.emails.push(email);
+	}
+	const phoneKeys = new Set(target.phones.map((row) => phoneDigits(row.value)));
+	for (const phone of source.phones) {
+		const digits = phoneDigits(phone.value);
+		if (!digits || phoneKeys.has(digits)) continue;
+		phoneKeys.add(digits);
+		target.phones.push(phone);
+	}
+	const linkKeys = new Set(target.links.map((url) => linkKey(url)));
+	for (const url of source.links) {
+		if (!isContactPlatformLink(url)) continue;
+		const key = linkKey(url);
+		if (!key || linkKeys.has(key)) continue;
+		linkKeys.add(key);
+		target.links.push(url);
+	}
+	const sourceKeys = new Set(target.sources);
+	for (const url of source.sources) {
+		if (sourceKeys.has(url)) continue;
+		sourceKeys.add(url);
+		target.sources.push(url);
+	}
+	if (
+		contactNameKind(canonicalContactName(target.name)) !== "person" &&
+		contactNameKind(canonicalContactName(source.name)) === "person"
+	) {
+		target.name = source.name;
+	}
+	target.role = target.role || source.role;
+	if (source.note && source.note !== target.note) {
+		target.note = target.note
+			? `${target.note}；${source.note}`.slice(0, MAX_NOTE_CHARS)
+			: source.note;
+	}
+	target.evidence = target.evidence || source.evidence;
+}
+
 /** 单条候选 → 追加用的草稿（不写状态标签，不写来源链接）。 */
 export function candidateToDraft(candidate: SearchCandidate): ContactDraft {
 	// 备注里再兜一道：就算上游漏了，也不把邮箱 / 电话 / 链接当备注写进首行
 	const noteStray = stripLooseContacts(candidate.note ?? "");
-	const noteText = NOTE_LABEL_ONLY.has(noteStray.text.toLowerCase())
-		? ""
-		: noteStray.text;
+	const noteClean = stripBareWebsiteText(noteStray.text);
+	const noteText = NOTE_LABEL_ONLY.has(noteClean.toLowerCase()) ? "" : noteClean;
 	return {
 		name: canonicalContactName(candidate.name),
 		role: candidate.role?.trim() || null,
@@ -677,7 +773,7 @@ export function candidateToDraft(candidate: SearchCandidate): ContactDraft {
 			tags: phoneTagsForChannel(row.channel),
 			mark: "",
 		})),
-		links: candidate.links.map((value) => ({
+		links: candidate.links.filter(isContactPlatformLink).map((value) => ({
 			value,
 			tags: linkTags(value),
 			mark: "",
@@ -771,6 +867,8 @@ export function mergeContactCandidate(
 			const url = normalizeSearchUrl(raw);
 			if (!url) continue;
 			moved.push(url);
+			// 备注里混着的网站链接也清掉，但只把社媒 / 即时通讯资料链接挪回 links
+			if (!isContactPlatformLink(url)) continue;
 			const key = linkKey(url);
 			if (!key || linkKeys.has(key)) continue;
 			linkKeys.add(key);
@@ -814,7 +912,7 @@ export function mergeContactCandidate(
 
 	for (const raw of candidate.links) {
 		const url = normalizeSearchUrl(raw);
-		if (!url) continue;
+		if (!url || !isContactPlatformLink(url)) continue;
 		const key = linkKey(url);
 		if (!key || linkKeys.has(key)) continue;
 		linkKeys.add(key);
@@ -933,11 +1031,12 @@ export function buildContactSearchProposals(
 		});
 	}
 
-	const seenNew = new Set<string>();
+	const seenNew: SearchCandidate[] = [];
 	for (const candidate of newCandidates) {
-		const keys = candidateIdentityKeys(candidate);
-		if (keys.some((key) => seenNew.has(key))) continue;
-		for (const key of keys) seenNew.add(key);
+		if (seenNew.some((existing) => candidatesSamePerson(existing, candidate))) {
+			continue;
+		}
+		seenNew.push(candidate);
 		const draft = candidateToDraft(candidate);
 		if (validateContactDraft(draft).length > 0) continue;
 		proposals.push({

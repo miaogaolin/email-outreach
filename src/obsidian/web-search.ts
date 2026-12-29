@@ -165,20 +165,35 @@ export async function runWebSearch(
 ): Promise<WebSearchRunResult> {
 	const collected: SearchHit[] = [];
 	const warnings: string[] = [];
+	let emptyCount = 0;
+	let errorCount = 0;
+	let firstError = "";
 	for (const query of queries) {
 		if (token?.canceled) throw new CanceledError();
 		try {
 			const hits = await provider.search(query, { token });
-			if (hits.length === 0) {
-				warnings.push(`联网搜索没有返回结果：${query}`);
-			}
+			if (hits.length === 0) emptyCount++;
 			collected.push(...hits);
 		} catch (error) {
 			if (error instanceof CanceledError) throw error;
-			warnings.push(
-				`联网搜索失败：${error instanceof Error ? error.message : String(error)}`,
-			);
+			errorCount++;
+			if (!firstError) {
+				firstError = error instanceof Error ? error.message : String(error);
+			}
 		}
+	}
+	// 面向用户的提示不暴露内部查询语句（site:… contact email）与每条查询的结果；
+	// 只有整体没拿到任何结果、或部分查询失败时才给一句汇总提示。
+	if (collected.length === 0) {
+		if (errorCount > 0) {
+			warnings.push(
+				`联网搜索暂时不可用${firstError ? `：${firstError}` : ""}。将只使用你自己粘贴的内容。`,
+			);
+		} else if (emptyCount > 0) {
+			warnings.push("联网搜索没有找到结果，将只使用你自己粘贴的内容。");
+		}
+	} else if (errorCount > 0) {
+		warnings.push("部分联网搜索失败，已使用其余搜索结果。");
 	}
 	return { hits: mergeSearchHits(collected), warnings };
 }

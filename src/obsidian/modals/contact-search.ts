@@ -91,15 +91,6 @@ export class ContactSearchModal extends Modal {
 		const { contentEl } = this;
 		contentEl.addClass("eo-modal", "eo-contact-search");
 		contentEl.createEl("h2", { text: `${this.record.name} · 联网查找联系人` });
-		const website = findWebsiteInFrontmatter(this.record.fm);
-		contentEl.createEl("p", {
-			cls: "eo-muted",
-			text:
-				"把你自己找到的资料粘在下面，再点「开始查找」：插件会用 DeepSeek 联网搜索补全，整理出候选联系人。" +
-				"新增的联系人默认勾选；已有联系人的补充信息默认不勾选，确认后才会改。" +
-				(website ? `当前客户官网：${website}` : "当前客户没有填官网（搜索查询只用公司名）。"),
-		});
-
 		const wrap = contentEl.createDiv({ cls: "eo-form-field" });
 		wrap.createEl("label", { text: "你自己找到的内容（可空）" });
 		const textarea = wrap.createEl("textarea", {
@@ -262,6 +253,8 @@ export class ContactSearchModal extends Modal {
 				.join("\n\n");
 			if (!combinedMaterial) {
 				this.phase = "error";
+				// 已经没有材料可用时，搜索侧的「将只使用你粘贴的内容」之类提示只会造成矛盾
+				this.warnings = [];
 				this.errors.push(
 					"没有可用材料：联网搜索没有返回结果，你也没有粘贴内容。可以先粘贴资料再试。",
 				);

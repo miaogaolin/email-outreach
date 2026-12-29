@@ -9,6 +9,7 @@ import {
 	candidateToDraft,
 	defaultSelection,
 	findExistingOwner,
+	isContactPlatformLink,
 	linkKey,
 	mergeContactCandidate,
 	normalizePhone,
@@ -334,13 +335,58 @@ test("formatSearchMaterial：超长截断并标记", () => {
 	assertEqual(cut.truncated, true, "标记截断");
 });
 
+test("parseSearchResults：保留页面正文摘录（姓名/岗位不在邮箱旁边时也不丢）", () => {
+	const parsed = parseSearchResults({
+		type: "text",
+		results: [
+			{
+				url: "https://acme-gloves.com/team",
+				title: "Team",
+				summary: "Acme Gloves 团队页。",
+				content:
+					"<h1>Our Team</h1><div>采购部负责人：张伟，负责北美与欧洲区劳保手套采购，兼管物流。</div>" +
+					"<div>联系邮箱：<a href=\"mailto:zhang@acme-gloves.com\">zhang@acme-gloves.com</a></div>",
+			},
+		],
+	});
+	assertEqual(parsed.hits.length, 1, "解析出一条来源");
+	const snippet = parsed.hits[0]!.snippet;
+	assert(snippet.includes("采购部负责人：张伟"), `正文摘录要带出姓名与岗位：${snippet}`);
+	assert(snippet.includes("zhang@acme-gloves.com"), "邮箱仍在");
+});
+
+test("parseSearchResults：一条来源里的多个邮箱都保留，summary 超长也不截掉联系方式", () => {
+	const emails = [
+		"info@acme-gloves.com",
+		"sales@acme-gloves.com",
+		"purchasing@acme-gloves.com",
+		"buyer@acme-gloves.com",
+		"hr@acme-gloves.com",
+	];
+	const parsed = parseSearchResults({
+		type: "text",
+		results: [
+			{
+				url: "https://acme-gloves.com/contact",
+				title: "Contact",
+				summary: "很长的摘要".repeat(300),
+				content: emails.map((email) => `联系：${email}`).join("\n"),
+			},
+		],
+	});
+	const snippet = parsed.hits[0]!.snippet;
+	for (const email of emails) {
+		assert(snippet.includes(email), `邮箱不能丢：${email}`);
+	}
+});
+
 suite("contact-search");
 
 function contactsOf(note = NOTE) {
 	return parseContacts(note).contacts;
 }
 
-test("validateContactSearchResult：保留材料里出现过的字段，丢掉编造的", () => {
+test("validateContactSearchResult：材料只是参考，不在材料里的合法联系方式也保留并提示", () => {
 	const contacts = contactsOf();
 	const result = validateContactSearchResult(
 		{
@@ -369,11 +415,50 @@ test("validateContactSearchResult：保留材料里出现过的字段，丢掉�
 	assert(result.ok, `应该通过校验：${result.errors.join("；")}`);
 	assertEqual(result.contacts.length, 1, "保留一条候选");
 	const candidate = result.contacts[0]!;
-	assertEqual(candidate.emails, ["jane.doe@acme-gloves.com"], "编造的邮箱被丢弃");
-	assertEqual(candidate.phones.length, 1, "编造的电话被丢弃");
+	assertEqual(
+		candidate.emails,
+		["jane.doe@acme-gloves.com", "fake@evil.com"],
+		"不在材料里的合法邮箱也要保留",
+	);
+	assertEqual(candidate.phones.length, 2, "不在材料里的合法电话也要保留");
 	assertEqual(candidate.phones[0]!.channel, "WhatsApp", "保留渠道标签");
-	assertEqual(candidate.links, ["https://www.linkedin.com/in/janedoe"], "编造的链接被丢弃");
-	assert(result.warnings.some((w) => w.includes("fake@evil.com")), "丢弃编造邮箱要告警");
+	assertEqual(
+		candidate.links,
+		["https://www.linkedin.com/in/janedoe"],
+		"只保留社媒 / 即时通讯资料链接，网站链接（evil.com）丢弃",
+	);
+	assert(
+		!result.warnings.some((w) => w.includes("fake@evil.com") || w.includes("材料里")),
+		"模型补全的邮箱 / 链接不弹「材料里没有」提示",
+	);
+});
+
+test("validateContactSearchResult：备注里的裸网址和网站链接会被清掉", () => {
+	const contacts = contactsOf();
+	const result = validateContactSearchResult(
+		{
+			contacts: [
+				{
+					name: "Jane Doe",
+					role: "采购经理",
+					note: "负责北美采购，官网：www.acme-gloves.com，主页 acme-gloves.com/contact",
+					emails: ["jane@acme-gloves.com"],
+					phones: [],
+					links: ["https://acme-gloves.com/contact"],
+				},
+			],
+			updates: [],
+		},
+		{ contacts, material: MATERIAL },
+	);
+	assert(result.ok, `校验应通过：${result.errors.join("；")}`);
+	const candidate = result.contacts[0]!;
+	assertEqual(candidate.links, [], "网站链接不能留下");
+	assert(
+		!candidate.note.includes("acme-gloves.com") && !candidate.note.includes("www."),
+		`备注里不能残留网址：${candidate.note}`,
+	);
+	assert(candidate.note.includes("负责北美采购"), "正常备注保留");
 });
 
 test("validateContactSearchResult：姓名保留字归一、候选去重、非空列表全非法报错", () => {
@@ -402,7 +487,7 @@ test("validateContactSearchResult：姓名保留字归一、候选去重、非�
 	assertEqual(result.contacts[0]!.name, "无姓名", "空名字写成「无姓名」");
 
 	const allBad = validateContactSearchResult(
-		{ contacts: [{ name: "X", emails: ["nope@nowhere.com"], phones: [], links: [] }] },
+		{ contacts: [{ name: "X", emails: ["not-an-email"], phones: [], links: [] }] },
 		{ contacts, material: MATERIAL },
 	);
 	assertEqual(allBad.ok, false, "全部候选都没通过校验时 ok=false");
@@ -411,7 +496,7 @@ test("validateContactSearchResult：姓名保留字归一、候选去重、非�
 	const shape = validateContactSearchResult("nope", { contacts, material: MATERIAL });
 	assertEqual(shape.ok, false, "不是对象直接失败");
 	const missing = validateContactSearchResult({}, { contacts, material: MATERIAL });
-	assert(missing.errors[0]!.includes("contacts"), "缺少两个数组要说明");
+	assert(missing.errors[0]!.includes("缺少联系人数据"), "缺少联系人数据要说明（不暴露字段名）");
 });
 
 test("validateContactSearchResult：update 的 contact_id 必须存在，已离职的不更新", () => {
@@ -430,8 +515,16 @@ test("validateContactSearchResult：update 的 contact_id 必须存在，已离�
 	assert(result.ok, "有合法更新时 ok");
 	assertEqual(result.updates.length, 1, "只有 C1 的更新有效");
 	assertEqual(result.updates[0]!.contactId, "C1", "保留 C1");
-	assert(result.warnings.some((w) => w.includes("C99")), "未知 id 要告警");
+	assert(
+		result.warnings.some((w) => w.includes("不在当前笔记")),
+		"未知联系人要提示（不暴露内部 id）",
+	);
+	assert(!result.warnings.some((w) => w.includes("C99")), "提示里不暴露内部联系人 id");
 	assert(result.warnings.some((w) => w.includes("离职")), "已离职要告警");
+	assert(
+		result.warnings.every((w) => !/contacts\[|updates\[|\.emails|\.phones|\.links/.test(w)),
+		`提示里不暴露字段路径：${result.warnings.join("；")}`,
+	);
 });
 
 test("mergeContactCandidate：只增补，保留状态标签与人工备注", () => {
@@ -464,8 +557,8 @@ test("mergeContactCandidate：只增补，保留状态标签与人工备注", ()
 	assertEqual(wa!.tags, ["#Contact/WA"], "WhatsApp 渠道写成标签");
 	assertEqual(
 		merged!.draft.links[0]!.tags,
-		["#Contact/LinkedIn"],
-		"LinkedIn 链接自动认平台",
+		[],
+		"LinkedIn 链接不加 #Contact 标签（是否已连接只能人工确认）",
 	);
 });
 
@@ -587,10 +680,61 @@ test("candidateToDraft + appendContactToContent + parseContacts 往返", () => {
 	assertEqual(added.links[0]!, "https://www.linkedin.com/in/buyer", "链接原样保留");
 	assertEqual(
 		added.channels.some((channel) => channel.tag === "#Contact/LinkedIn"),
-		true,
-		"LinkedIn 链接识别成渠道",
+		false,
+		"LinkedIn 链接不加 #Contact 标签",
 	);
 	assertEqual(added.statuses.length, 0, "新联系人没有状态标签");
+});
+
+
+test("mergeContactCandidate：网站链接不会从候选或旧备注里被写进 links", () => {
+	const jane = contactsOf()[0]!;
+	const withSiteNote = {
+		...jane,
+		notes: ["主要联系人", "官网：https://www.acme-gloves.com/about"],
+	};
+	const merged = mergeContactCandidate(withSiteNote, {
+		name: "Jane Doe",
+		role: "采购经理",
+		note: "",
+		emails: [],
+		phones: [],
+		links: [
+			"https://www.acme-gloves.com/contact",
+			"https://www.linkedin.com/in/janedoe",
+		],
+	});
+	assert(merged, "有新信息（领英资料页 / 清理备注网站）时产出提案");
+	const links = merged!.draft.links.map((row) => row.value);
+	assert(
+		!links.some((url) => url.includes("acme-gloves.com")),
+		`网站链接不能进 links：${links.join(", ")}`,
+	);
+	assert(
+		links.includes("https://www.linkedin.com/in/janedoe"),
+		"领英资料页可以写入 links",
+	);
+	const linkedin = merged!.draft.links.find((row) => row.value.includes("linkedin.com"));
+	assertEqual(linkedin!.tags, [], "领英链接不带 #Contact 标签");
+});
+
+test("candidateToDraft：即使候选里夹着网站链接也不渲染进联系人", () => {
+	const draft = candidateToDraft({
+		name: "Jane Doe",
+		role: "Buyer",
+		note: "",
+		emails: ["jane@acme-gloves.com"],
+		phones: [],
+		links: ["https://acme-gloves.com/contact", "https://t.me/janedoe"],
+		sources: [],
+		evidence: "",
+	});
+	assertEqual(
+		draft.links.map((row) => row.value),
+		["https://t.me/janedoe"],
+		"只保留社媒 / 即时通讯资料链接",
+	);
+	assertEqual(draft.links[0]!.tags, ["#Contact/Telegram"], "Telegram 链接自动识别平台");
 });
 
 test("replaceContactInContent：勾选更新后只多出新信息，旧标签仍在", () => {
@@ -751,8 +895,8 @@ test("validateContactSearchResult：邮箱写进 note / name 时挖回来，不�
 		"emails 数组为空时要从 name 里溶邮箱",
 	);
 	assert(
-		candidate.emails.includes("buyer@acme-gloves.com") === false,
-		"材料里没有的邮箱仍然丢弃",
+		candidate.emails.includes("buyer@acme-gloves.com"),
+		"备注里的合法邮箱拆回 emails 后保留（即使材料里没有）",
 	);
 	assert(
 		!candidate.note.includes("jane@") && !candidate.note.includes("@"),
@@ -774,7 +918,11 @@ test("validateContactSearchResult：邮箱写进 note / name 时挖回来，不�
 		item.emails.includes("jane.doe@acme-gloves.com"),
 	)!;
 	assert(written, "写入后能解析出邮箱");
-	assertEqual(written.emails, ["jane.doe@acme-gloves.com"], "邮箱成了独立一行");
+	assertEqual(
+		written.emails,
+		["jane.doe@acme-gloves.com", "buyer@acme-gloves.com"],
+		"邮箱都是独立行（含备注里拆出来的）",
+	);
 	assert(!written.raw.includes("@"), "首行备注里不能出现邮箱");
 });
 
@@ -936,13 +1084,96 @@ test("mergeContactCandidate：已有备注里混着邮箱时拆回 emails，写�
 	assert(after.phones.includes("+1 555 0199"), "新电话已写入");
 });
 
+test("validateContactSearchResult：不再为简洁丢邮箱 / 电话 / 链接，重复候选合并同一个人", () => {
+	const contacts = contactsOf();
+	const emails = [
+		"info@acme-gloves.com",
+		"sales@acme-gloves.com",
+		"purchasing@acme-gloves.com",
+		"buyer@acme-gloves.com",
+		"hr@acme-gloves.com",
+	];
+	const material = `${emails.join(" ")} +1 555 0101 +1 555 0102 +1 555 0103 +1 555 0104 https://www.linkedin.com/in/janedoe https://acme-gloves.com/contact`;
+	const result = validateContactSearchResult(
+		{
+			contacts: [
+				{
+					name: "Jane Doe",
+					role: "采购经理",
+					emails: emails.slice(0, 4),
+					phones: [
+						{ value: "+1 555 0101", channel: "" },
+						{ value: "+1 555 0102", channel: "WhatsApp" },
+						{ value: "+1 555 0103", channel: "" },
+						{ value: "+1 555 0104", channel: "" },
+					],
+					links: ["https://www.linkedin.com/in/janedoe"],
+					sources: [],
+					evidence: "",
+				},
+				{
+					// 同一个人被 AI 拆成第二条：只带新邮箱 / 链接，不能整条丢掉
+					name: "jane doe",
+					role: "",
+					emails: ["hr@acme-gloves.com"],
+					phones: [],
+					links: ["https://acme-gloves.com/contact"],
+					sources: [],
+					evidence: "",
+				},
+			],
+			updates: [],
+		},
+		{ contacts, material },
+	);
+	assert(result.ok, `校验通过：${result.errors.join("；")}`);
+	assertEqual(result.contacts.length, 1, "同一个人合并成一条");
+	const candidate = result.contacts[0]!;
+	for (const email of emails) {
+		assert(candidate.emails.includes(email), `邮箱不能丢：${email}`);
+	}
+	assertEqual(candidate.phones.length, 4, "4 个电话都保留");
+	assert(
+		!candidate.links.includes("https://acme-gloves.com/contact"),
+		"公司网站联系页不是联系方式，不能进 links",
+	);
+	assert(
+		!result.warnings.some((warning) => warning.includes("acme-gloves.com/contact")),
+		"网站链接静默丢弃，不刷提示",
+	);
+	assert(
+		result.warnings.some((warning) => warning.includes("已合并")),
+		"合并重复候选要有提示",
+	);
+
+	// 同一家公司共用电话 / 邮箱的两位不同真人姓名：各自保留，不合并
+	const twoPeople = validateContactSearchResult(
+		{
+			contacts: [
+				{ name: "Jane Doe", role: "", emails: ["info@acme-gloves.com"], phones: [], links: [] },
+				{ name: "Bob Smith", role: "", emails: ["info@acme-gloves.com"], phones: [], links: [] },
+			],
+			updates: [],
+		},
+		{ contacts, material },
+	);
+	assert(twoPeople.ok, "两位不同联系人都应通过");
+	assertEqual(twoPeople.contacts.length, 2, "不同姓名的人不合并");
+});
+
 test("小工具：normalizePhone / phoneTagsForChannel / linkKey", () => {
 	assertEqual(normalizePhone("+1 (555) 010-0199"), "+1 (555) 010-0199", "保留可读分隔符");
 	assertEqual(normalizePhone("abc"), null, "非号码返回 null");
 	assertEqual(normalizePhone("123"), null, "位数不够返回 null");
 	assertEqual(phoneTagsForChannel("WhatsApp"), ["#Contact/WA"], "WhatsApp → WA 标签");
+	assertEqual(phoneTagsForChannel("WeChat"), ["#Contact/WeChat"], "WeChat → WeChat 标签");
+	assertEqual(phoneTagsForChannel("微信"), ["#Contact/WeChat"], "中文微信 → WeChat 标签");
 	assertEqual(phoneTagsForChannel("LinkedIn"), [], "电话不能挂 LinkedIn");
 	assertEqual(phoneTagsForChannel(null), [], "没有渠道就是空数组");
+	assert(isContactPlatformLink("https://www.linkedin.com/in/janedoe"), "领英资料页可保留");
+	assert(isContactPlatformLink("https://wa.me/15550100"), "WhatsApp 链接可保留");
+	assert(!isContactPlatformLink("https://acme-gloves.com/contact"), "公司联系页网站丢弃");
+	assert(!isContactPlatformLink("https://news.example.com/about"), "新闻 / 目录页丢弃");
 	assertEqual(
 		linkKey("https://www.LinkedIn.com/in/janedoe/?utm_source=x"),
 		"linkedin.com/in/janedoe",

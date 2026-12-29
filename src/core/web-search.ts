@@ -22,15 +22,21 @@ export const SEARCH_MAX_HITS = 8;
 /** 一次运行最多发几条查询（每条都是一次计费请求）。 */
 export const SEARCH_MAX_QUERIES = 2;
 /** 渲染进提示词的搜索材料最多多少字。 */
-export const SEARCH_MATERIAL_MAX_CHARS = 12000;
-/** 单条来源摘要最多多少字（summary + 正文里的联系方式行）。 */
-export const SEARCH_SNIPPET_MAX_CHARS = 1600;
-/** 官方 `summary` 给模型的部分最多取多少字（留出位置给联系方式行）。 */
-export const SEARCH_SUMMARY_MAX_CHARS = 700;
+export const SEARCH_MATERIAL_MAX_CHARS = 24000;
+/** 单条来源摘要最多多少字（summary + 正文摘录 + 联系方式行；联系方式行不会被截掉）。 */
+export const SEARCH_SNIPPET_MAX_CHARS = 4200;
+/** 官方 `summary` 给模型的部分最多取多少字（留出位置给正文摘录与联系方式行）。 */
+export const SEARCH_SUMMARY_MAX_CHARS = 1200;
+/** 页面正文摘录最多多少字（让人名、岗位、部门这些不在联系方式旁边的信息也能给到模型）。 */
+export const SEARCH_CONTENT_MAX_CHARS = 1600;
 /** 从页面正文里最多抽几条带上下文的联系方式行。 */
-export const SEARCH_CONTACT_LINES_MAX = 8;
+export const SEARCH_CONTACT_LINES_MAX = 12;
+/** 单条来源最多保留多少个邮箱 / 渠道链接 / 电话。 */
+export const SEARCH_HIGHLIGHT_EMAILS_MAX = 12;
+export const SEARCH_HIGHLIGHT_CHANNELS_MAX = 12;
+export const SEARCH_HIGHLIGHT_PHONES_MAX = 8;
 /** 联系方式上下文行最多保留多少字。 */
-export const SEARCH_CONTEXT_MAX_CHARS = 160;
+export const SEARCH_CONTEXT_MAX_CHARS = 240;
 
 const EMAIL_GLOBAL_RE = /[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const MAILTO_RE = /mailto:([^"'?<>\s)]+)/gi;
@@ -201,7 +207,7 @@ export interface LooseContacts {
 
 /** 摘走联系方式后剩下的孤立标签词（`邮箱：`、`Tel:` 这类）。 */
 const CONTACT_LABEL_WORD =
-	"(?:邮箱|邮件|e-?mail|mail|电话|手机|tel|phone|mobile|传真|fax|网址|网站|website|web|whatsapp|linkedin|联系方式|contact)";
+	"(?:邮箱|邮件|e-?mail|mail|电话|手机|tel|phone|mobile|传真|fax|网址|网站|官网|主页|website|web|homepage|whatsapp|linkedin|联系方式|contact)";
 const DATE_LIKE_RE = /^(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2}$/;
 
 function isLikelyDate(value: string): boolean {
@@ -303,6 +309,14 @@ export interface SearchHighlights {
 	channels: string[];
 	/** 带上下文的一行（包含上面某个邮箱 / 链接），让模型看出它属于谁。 */
 	lines: string[];
+	/** 去掉标签、解实体、归一混淆写法后的整段纯文本（给提示词当正文摘录用）。 */
+	plainText: string;
+}
+
+/** 页面正文转成给模型看的纯文本（去标签、解实体、归一邮箱混淆写法、折叠空白）。 */
+export function plainSearchText(raw: string): string {
+	const noTags = (raw ?? "").replace(/<[^>]*>/g, " ");
+	return collapse(normalizeContactText(noTags));
 }
 
 /** 把匹配位置前后的文字拼成一行上下文，截到 `SEARCH_CONTEXT_MAX_CHARS`。 */
@@ -311,8 +325,8 @@ function contextAround(
 	start: number,
 	end: number,
 ): string {
-	const before = text.slice(Math.max(0, start - 70), start);
-	const after = text.slice(end, Math.min(text.length, end + 70));
+	const before = text.slice(Math.max(0, start - 110), start);
+	const after = text.slice(end, Math.min(text.length, end + 110));
 	const raw = `${before}${text.slice(start, end)}${after}`;
 	const line = collapse(raw).replace(/^[\s,;:|-]+|[\s,;:|-]+$/g, "");
 	if (line.length <= SEARCH_CONTEXT_MAX_CHARS) return line;
@@ -333,7 +347,7 @@ export function extractContactHighlights(content: string): SearchHighlights {
 	const seenEmails = new Set<string>();
 	const addEmail = (value: string): void => {
 		const email = value.trim().replace(/[.,;:]+$/g, "");
-		if (!email || emails.length >= SEARCH_CONTACT_LINES_MAX) return;
+		if (!email || emails.length >= SEARCH_HIGHLIGHT_EMAILS_MAX) return;
 		if (!/^[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(email)) return;
 		if (isFileShapedEmail(email)) return;
 		const key = email.toLowerCase();
@@ -364,7 +378,7 @@ export function extractContactHighlights(content: string): SearchHighlights {
 		if (!seenEmails.has(value.toLowerCase())) continue;
 		const start = match.index ?? 0;
 		emailMatches.push({ value, start, end: start + value.length });
-		if (emailMatches.length >= SEARCH_CONTACT_LINES_MAX) break;
+		if (emailMatches.length >= SEARCH_HIGHLIGHT_EMAILS_MAX) break;
 	}
 
 	const channels: string[] = [];
@@ -372,7 +386,7 @@ export function extractContactHighlights(content: string): SearchHighlights {
 	const channelMatches: Array<{ value: string; start: number; end: number }> = [];
 	for (const match of plain.matchAll(CHANNEL_URL_RE)) {
 		const value = (match[0] ?? "").replace(/[.,;:]+$/g, "");
-		if (!value || channels.length >= SEARCH_CONTACT_LINES_MAX) continue;
+		if (!value || channels.length >= SEARCH_HIGHLIGHT_CHANNELS_MAX) continue;
 		const url = normalizeSearchUrl(value);
 		if (!url) continue;
 		const key = url.toLowerCase();
@@ -386,7 +400,7 @@ export function extractContactHighlights(content: string): SearchHighlights {
 	const phones: string[] = [];
 	const seenPhones = new Set<string>();
 	for (const match of plain.matchAll(PHONE_GLOBAL_RE)) {
-		if (phones.length >= SEARCH_CONTACT_LINES_MAX) break;
+		if (phones.length >= SEARCH_HIGHLIGHT_PHONES_MAX) break;
 		const value = collapse(match[0] ?? "");
 		if (isLikelyDate(value)) continue;
 		const digits = value.replace(/\D/g, "");
@@ -415,17 +429,18 @@ export function extractContactHighlights(content: string): SearchHighlights {
 	for (const item of channelMatches) {
 		pushLine(contextAround(plain, item.start, item.end));
 	}
-	return { emails, phones, channels, lines };
+	return { emails, phones, channels, lines, plainText: plain };
 }
 
-/** 把一条 Search API 结果拼成提示词用的摘要：`summary`（模型可读）+ 正文里的联系方式。 */
+/** 把一条 Search API 结果拼成提示词用的摘要：`summary` + 正文摘录 + 正文里的全部联系方式。 */
 function hitSnippetOf(entry: Record<string, unknown>): string {
 	const summary = collapse(asString(entry.summary) ?? (asString(entry.snippet) ?? ""));
 	const content = asString(entry.content) ?? "";
-	const highlights = extractContactHighlights(content);
-	const parts: string[] = [];
-	// summary 先给模型看到上下文，但封顶留给联系方式的预算
-	if (summary) parts.push(summary.slice(0, SEARCH_SUMMARY_MAX_CHARS));
+	// 联系方式的抽取覆盖 summary + 正文：邮箱只出现在 summary 里、或 summary
+	// 被截断时必须还能从「页面上的联系方式」里拿到，不能丢。
+	const highlights = extractContactHighlights(
+		[summary, content].filter((part) => part.trim() !== "").join("\n"),
+	);
 	const lineText = highlights.lines.join(" | ");
 	// 只有 mailto 没有可见文字、或上下文行没包住的邮箱 / 渠道 / 电话，单独补上
 	const extra: string[] = [];
@@ -437,10 +452,24 @@ function hitSnippetOf(entry: Record<string, unknown>): string {
 		if (!lineText.includes(value) && !extra.includes(value)) extra.push(value);
 	}
 	const contactParts = [...highlights.lines, ...extra];
-	if (contactParts.length > 0) {
-		parts.push(`页面上的联系方式：${contactParts.join(" | ")}`);
+	const contactBlock =
+		contactParts.length > 0 ? `页面上的联系方式：${contactParts.join(" | ")}` : "";
+	// 先给联系方式预留预算，任何情况下都不让摘要 / 正文摘录把它挤掉
+	const headBudget = Math.max(
+		240,
+		SEARCH_SNIPPET_MAX_CHARS - (contactBlock ? contactBlock.length + 1 : 0),
+	);
+	const headParts: string[] = [];
+	if (summary) {
+		headParts.push(`摘要：${summary.slice(0, SEARCH_SUMMARY_MAX_CHARS)}`);
 	}
-	return parts.join("\n").slice(0, SEARCH_SNIPPET_MAX_CHARS);
+	const plainContent = plainSearchText(content);
+	if (plainContent) {
+		// 正文摘录常包含联系人姓名 / 岗位 / 部门，这些信息不在联系方式附近时会丢
+		headParts.push(`页面正文：${plainContent.slice(0, SEARCH_CONTENT_MAX_CHARS)}`);
+	}
+	const head = headParts.join("\n").slice(0, headBudget);
+	return [head, contactBlock].filter((part) => part !== "").join("\n");
 }
 
 export interface SearchApiParseResult {
@@ -534,9 +563,21 @@ export function formatSearchMaterial(
 	let truncated = false;
 	let included = 0;
 	for (const hit of hits) {
-		const snippet = collapse(hit.snippet).slice(0, SEARCH_SNIPPET_MAX_CHARS);
+		const snippet = hit.snippet
+			.split(/\r?\n/)
+			.map((line) => collapse(line))
+			.filter((line) => line !== "")
+			.join("\n")
+			.slice(0, SEARCH_SNIPPET_MAX_CHARS);
 		const lines = [`[${included + 1}] ${collapse(hit.title) || hit.url} — ${hit.url}`];
-		if (snippet) lines.push(`    ${snippet}`);
+		if (snippet) {
+			lines.push(
+				snippet
+					.split("\n")
+					.map((line) => `    ${line}`)
+					.join("\n"),
+			);
+		}
 		const block = lines.join("\n");
 		if (used + block.length + 2 > maxChars) {
 			truncated = true;
