@@ -10,6 +10,7 @@ import {
 import { canonicalContactName, contactNameKind } from "./contact-name";
 import { emailStatusOf, isDepartedContact } from "./contact-parser";
 import { isInvalidStatus } from "./contact-status";
+import { normalizePhone, phoneDigits } from "./phone";
 import {
 	normalizeSearchUrl,
 	stripLooseContacts,
@@ -40,12 +41,7 @@ export const MAX_CANDIDATE_SOURCES = 5;
 export const MAX_EVIDENCE_CHARS = 600;
 /** 备注最多保留多少字（多余的当噪音丢掉）。 */
 export const MAX_NOTE_CHARS = 300;
-/** 「你自己找到的内容」文本框最多接受多少字。 */
-export const USER_TEXT_MAX_CHARS = 30000;
-
-const PHONE_RE = /\+?\d[\d\s().-]{4,}\d/;
-const PHONE_LIMIT = 15;
-const PHONE_MIN_DIGITS = 6;
+export { normalizePhone, phoneDigits } from "./phone";
 /** 电话行不能挂的渠道（与 contact-editor 保持一致）。 */
 const PHONE_INCOMPATIBLE_CHANNELS = new Set([
 	"linkedin",
@@ -90,6 +86,8 @@ export interface ContactSearchValidationContext {
 	contacts: Contact[];
 	/** 本次能用的全部材料原文（用户粘贴 + 搜索摘要）；保留字段兼容调用方。 */
 	material: string;
+	/** 客户地区（frontmatter `地区`），用于把缺少国际区号的电话补全。 */
+	region?: unknown;
 }
 
 export interface ContactSearchValidationResult {
@@ -134,22 +132,6 @@ function asString(value: unknown): string | null {
 
 function collapse(value: string): string {
 	return value.replace(/\s+/g, " ").trim();
-}
-
-export function phoneDigits(value: string): string {
-	return (value ?? "").replace(/\D/g, "");
-}
-
-/** 归一电话号码（允许 +、空格、-、括号、点）；取不到 6–15 位数字返回 null。 */
-export function normalizePhone(raw: string | null | undefined): string | null {
-	const value = collapse(raw ?? "");
-	if (!value || /[A-Za-z]{2,}/.test(value)) return null;
-	const match = PHONE_RE.exec(value);
-	if (!match) return null;
-	const cleaned = collapse(match[0]);
-	const digits = phoneDigits(cleaned);
-	if (digits.length < PHONE_MIN_DIGITS || digits.length > PHONE_LIMIT) return null;
-	return cleaned;
 }
 
 /** 链接去掉协议、`www.`、结尾斜杠与查询串后的比较键；不是 http(s) 返回空串。 */
@@ -326,7 +308,7 @@ interface FieldReader {
 	addLink: (raw: string) => void;
 }
 
-function createFieldReader(warnings: string[]): FieldReader {
+function createFieldReader(warnings: string[], region?: unknown): FieldReader {
 	const result: FieldReadResult = {
 		emails: [],
 		phones: [],
@@ -366,10 +348,10 @@ function createFieldReader(warnings: string[]): FieldReader {
 			return;
 		}
 		// `tel: +1 …` / `电话：+1 …` 先取号码部分
-		let value = normalizePhone(raw);
+		let value = normalizePhone(raw, region);
 		if (!value) {
 			const stray = stripLooseContacts(raw).phones
-				.map((phone) => normalizePhone(phone))
+				.map((phone) => normalizePhone(phone, region))
 				.find((phone): phone is string => phone !== null);
 			value = stray ?? null;
 		}
@@ -471,8 +453,9 @@ function absorbStrayContacts(
 function candidateFromEntry(
 	entry: Record<string, unknown>,
 	warnings: string[],
+	region?: unknown,
 ): SearchCandidate | null {
-	const reader = createFieldReader(warnings);
+	const reader = createFieldReader(warnings, region);
 	readFields(entry, reader);
 	const name = absorbStrayContacts(asString(entry.name) ?? "", reader);
 	const role = absorbStrayContacts(asString(entry.role) ?? "", reader);
@@ -556,6 +539,7 @@ export function validateContactSearchResult(
 		const candidate = candidateFromEntry(
 			isRecord(item) ? item : {},
 			warnings,
+			ctx.region,
 		);
 		if (!candidate) return;
 		const duplicate = contacts.find((existing) =>
@@ -596,7 +580,7 @@ export function validateContactSearchResult(
 			warnings.push("有一条补充信息对应的联系人已离职，已跳过");
 			return;
 		}
-		const reader = createFieldReader(warnings);
+		const reader = createFieldReader(warnings, ctx.region);
 		readFields(entry, reader);
 		const name = absorbStrayContacts(asString(entry.name) ?? "", reader);
 		const role = absorbStrayContacts(asString(entry.role) ?? "", reader);
@@ -769,7 +753,7 @@ export function candidateToDraft(candidate: SearchCandidate): ContactDraft {
 		note: noteText.slice(0, MAX_NOTE_CHARS),
 		emails: candidate.emails.map((value) => ({ value, mark: "" })),
 		phones: candidate.phones.map((row) => ({
-			value: row.value,
+			value: normalizePhone(row.value) ?? row.value,
 			tags: phoneTagsForChannel(row.channel),
 			mark: "",
 		})),

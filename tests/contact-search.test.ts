@@ -544,7 +544,7 @@ test("mergeContactCandidate：只增补，保留状态标签与人工备注", ()
 	assertEqual(merged!.draft.note, "主要联系人", "已有备注不被覆盖");
 	assert(merged!.changes.includes("岗位：采购经理 → 采购总监"), "记下岗位差异");
 	assert(merged!.changes.includes("+ 邮箱 jane.doe@acme-gloves.com"), "记下新增邮箱");
-	assert(merged!.changes.includes("+ 电话 +1 555 0199"), "记下新增电话");
+	assert(merged!.changes.includes("+ 电话 +15550199"), "记下新增电话");
 	const oldEmail = merged!.draft.emails.find((row) => row.value === "old@acme-gloves.com");
 	assert(oldEmail, "已标失效的旧邮箱仍在草稿里（不删除）");
 	assert(oldEmail!.mark.includes("联系状态/失效"), "旧邮箱的失效标签必须保留");
@@ -553,7 +553,7 @@ test("mergeContactCandidate：只增补，保留状态标签与人工备注", ()
 		3,
 		"旧邮箱不会因为候选里又出现而重复添加",
 	);
-	const wa = merged!.draft.phones.find((row) => row.value === "+1 555 0199");
+	const wa = merged!.draft.phones.find((row) => row.value === "+15550199");
 	assertEqual(wa!.tags, ["#Contact/WA"], "WhatsApp 渠道写成标签");
 	assertEqual(
 		merged!.draft.links[0]!.tags,
@@ -634,7 +634,7 @@ test("buildContactSearchProposals：同邮箱的新候选转成更新提案，�
 	assertEqual(news[0]!.draft.name, "Brand New", "新增候选姓名");
 	assertEqual(updates.length, 2, "Jane 与官网公共都转成更新提案");
 	const janeUpdate = updates.find((item) => item.contactId === "C1")!;
-	assert(janeUpdate.changes.includes("+ 电话 +1 555 0199"), "Jane 多了新电话");
+	assert(janeUpdate.changes.includes("+ 电话 +15550199"), "Jane 多了新电话");
 	const genericUpdate = updates.find((item) => item.contactId === "C2")!;
 	assert(
 		genericUpdate.changes.includes("姓名：官网公共 → Bob Public"),
@@ -675,7 +675,7 @@ test("candidateToDraft + appendContactToContent + parseContacts 往返", () => {
 	assertEqual(added.name, "无姓名", "姓名解析一致");
 	assertEqual(added.role, "Buyer", "岗位解析一致");
 	assert(added.notes.includes("展会名片"), "备注保留");
-	assertEqual(added.phones, ["+1 555 0177"], "电话解析一致");
+	assertEqual(added.phones, ["+15550177"], "电话解析一致");
 	assertEqual(added.channels[0]!.tag, "#Contact/WA", "WhatsApp 渠道标签");
 	assertEqual(added.links[0]!, "https://www.linkedin.com/in/buyer", "链接原样保留");
 	assertEqual(
@@ -1010,7 +1010,7 @@ test("validateContactSearchResult：数组项带标签 / mailto / 尖括号，�
 		"带标签 / mailto / 尖括号的邮箱都要能抽回",
 	);
 	assertEqual(candidate.phones.length, 1, "字符串形式的 phones 也能读");
-	assertEqual(candidate.phones[0]!.value, "+1 555 0100", "tel: 前缀被剥掉");
+	assertEqual(candidate.phones[0]!.value, "+15550100", "tel: 前缀被剥掉并统一成国际格式");
 	assertEqual(
 		candidate.links,
 		["https://www.linkedin.com/in/janedoe"],
@@ -1081,7 +1081,7 @@ test("mergeContactCandidate：已有备注里混着邮箱时拆回 emails，写�
 	const after = parseContacts(result.content).contacts[0]!;
 	assert(!after.raw.includes("@"), `首行不应再带邮箱：${after.raw}`);
 	assert(after.emails.includes("jane@acme-gloves.com"), "邮箱仍是独立一行");
-	assert(after.phones.includes("+1 555 0199"), "新电话已写入");
+	assert(after.phones.includes("+15550199"), "新电话已写入");
 });
 
 test("validateContactSearchResult：不再为简洁丢邮箱 / 电话 / 链接，重复候选合并同一个人", () => {
@@ -1162,7 +1162,10 @@ test("validateContactSearchResult：不再为简洁丢邮箱 / 电话 / 链接�
 });
 
 test("小工具：normalizePhone / phoneTagsForChannel / linkKey", () => {
-	assertEqual(normalizePhone("+1 (555) 010-0199"), "+1 (555) 010-0199", "保留可读分隔符");
+	assertEqual(normalizePhone("+1 (555) 010-0199"), "+15550100199", "统一成带国际区号的数字");
+	assertEqual(normalizePhone("555 010 0199", "美国"), "+15550100199", "本地号码按地区补国际区号");
+	assertEqual(normalizePhone("0555 010 0199", "英国"), "+445550100199", "去掉本地开头 0 再补区号");
+	assertEqual(normalizePhone("00 86 138 0013 8000"), "+8613800138000", "00 国际前缀转成 +");
 	assertEqual(normalizePhone("abc"), null, "非号码返回 null");
 	assertEqual(normalizePhone("123"), null, "位数不够返回 null");
 	assertEqual(phoneTagsForChannel("WhatsApp"), ["#Contact/WA"], "WhatsApp → WA 标签");

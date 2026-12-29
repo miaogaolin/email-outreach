@@ -27,6 +27,7 @@ import type {
 	ContactParseResult,
 	CustomerRecord,
 } from "../../core/types";
+import { appendClickableText } from "../link-text";
 import { confirm } from "./confirm";
 import { ContactFormModal } from "./contact-form";
 
@@ -194,6 +195,7 @@ export class ContactModal extends Modal {
 				card,
 				`链接：${link}`,
 				statusMarkOf(contact, "link", link),
+				true,
 			);
 		}
 		for (const channel of contact.channels) {
@@ -201,6 +203,7 @@ export class ContactModal extends Modal {
 				card,
 				`渠道：${channelDisplayLabel(channel.tag)}${channel.content ? ` ${channel.content}` : ""}`,
 				channel.statusTag ?? "",
+				/^https?:\/\//i.test(channel.content.trim()),
 			);
 		}
 		for (const note of contact.notes) {
@@ -213,9 +216,11 @@ export class ContactModal extends Modal {
 		card: HTMLElement,
 		label: string,
 		mark: string,
+		clickable = false,
 	): void {
 		const line = card.createDiv({ cls: "eo-contact-line" });
-		line.createSpan({ text: label });
+		if (clickable) appendClickableText(line, label);
+		else line.createSpan({ text: label });
 		if (!mark) return;
 		const status = statusOfTag(mark);
 		const invalid = status ? isInvalidStatus(status) : false;

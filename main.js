@@ -7744,9 +7744,7 @@ function findContactByEmail(contacts, email, contactRaw) {
 __modules["src/core/contact-search.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.USER_TEXT_MAX_CHARS = exports.MAX_NOTE_CHARS = exports.MAX_EVIDENCE_CHARS = exports.MAX_CANDIDATE_SOURCES = exports.MAX_CANDIDATE_LINKS = exports.MAX_CANDIDATE_PHONES = exports.MAX_CANDIDATE_EMAILS = exports.MAX_SEARCH_UPDATES = exports.MAX_SEARCH_CONTACTS = void 0;
-exports.phoneDigits = phoneDigits;
-exports.normalizePhone = normalizePhone;
+exports.phoneDigits = exports.normalizePhone = exports.MAX_NOTE_CHARS = exports.MAX_EVIDENCE_CHARS = exports.MAX_CANDIDATE_SOURCES = exports.MAX_CANDIDATE_LINKS = exports.MAX_CANDIDATE_PHONES = exports.MAX_CANDIDATE_EMAILS = exports.MAX_SEARCH_UPDATES = exports.MAX_SEARCH_CONTACTS = void 0;
 exports.linkKey = linkKey;
 exports.phoneTagsForChannel = phoneTagsForChannel;
 exports.linkTags = linkTags;
@@ -7765,6 +7763,7 @@ const contact_editor_1 = require("src/core/contact-editor.ts");
 const contact_name_1 = require("src/core/contact-name.ts");
 const contact_parser_1 = require("src/core/contact-parser.ts");
 const contact_status_1 = require("src/core/contact-status.ts");
+const phone_1 = require("src/core/phone.ts");
 const web_search_1 = require("src/core/web-search.ts");
 /**
  * 联网查找联系人的抽取结果校验 + 合并逻辑（纯函数）：
@@ -7789,11 +7788,9 @@ exports.MAX_CANDIDATE_SOURCES = 5;
 exports.MAX_EVIDENCE_CHARS = 600;
 /** 备注最多保留多少字（多余的当噪音丢掉）。 */
 exports.MAX_NOTE_CHARS = 300;
-/** 「你自己找到的内容」文本框最多接受多少字。 */
-exports.USER_TEXT_MAX_CHARS = 30000;
-const PHONE_RE = /\+?\d[\d\s().-]{4,}\d/;
-const PHONE_LIMIT = 15;
-const PHONE_MIN_DIGITS = 6;
+var phone_2 = require("src/core/phone.ts");
+Object.defineProperty(exports, "normalizePhone", { enumerable: true, get: function () { return phone_2.normalizePhone; } });
+Object.defineProperty(exports, "phoneDigits", { enumerable: true, get: function () { return phone_2.phoneDigits; } });
 /** 电话行不能挂的渠道（与 contact-editor 保持一致）。 */
 const PHONE_INCOMPATIBLE_CHANNELS = new Set([
     "linkedin",
@@ -7812,23 +7809,6 @@ function asString(value) {
 }
 function collapse(value) {
     return value.replace(/\s+/g, " ").trim();
-}
-function phoneDigits(value) {
-    return (value !== null && value !== void 0 ? value : "").replace(/\D/g, "");
-}
-/** 归一电话号码（允许 +、空格、-、括号、点）；取不到 6–15 位数字返回 null。 */
-function normalizePhone(raw) {
-    const value = collapse(raw !== null && raw !== void 0 ? raw : "");
-    if (!value || /[A-Za-z]{2,}/.test(value))
-        return null;
-    const match = PHONE_RE.exec(value);
-    if (!match)
-        return null;
-    const cleaned = collapse(match[0]);
-    const digits = phoneDigits(cleaned);
-    if (digits.length < PHONE_MIN_DIGITS || digits.length > PHONE_LIMIT)
-        return null;
-    return cleaned;
 }
 /** 链接去掉协议、`www.`、结尾斜杠与查询串后的比较键；不是 http(s) 返回空串。 */
 function linkKey(raw) {
@@ -7985,7 +7965,7 @@ function stripBareWebsiteText(text) {
         .replace(/[\s:：,，;；|·•\-—/\\]+$/, "")
         .trim();
 }
-function createFieldReader(warnings) {
+function createFieldReader(warnings, region) {
     const result = {
         emails: [],
         phones: [],
@@ -8026,10 +8006,10 @@ function createFieldReader(warnings) {
             return;
         }
         // `tel: +1 …` / `电话：+1 …` 先取号码部分
-        let value = normalizePhone(raw);
+        let value = (0, phone_1.normalizePhone)(raw, region);
         if (!value) {
             const stray = (0, web_search_1.stripLooseContacts)(raw).phones
-                .map((phone) => normalizePhone(phone))
+                .map((phone) => (0, phone_1.normalizePhone)(phone, region))
                 .find((phone) => phone !== null);
             value = stray !== null && stray !== void 0 ? stray : null;
         }
@@ -8037,7 +8017,7 @@ function createFieldReader(warnings) {
             warnings.push(`电话格式不合法，已忽略：${raw || "（空）"}`);
             return;
         }
-        const digits = phoneDigits(value);
+        const digits = (0, phone_1.phoneDigits)(value);
         if (seenPhones.has(digits))
             return;
         seenPhones.add(digits);
@@ -8123,9 +8103,9 @@ function absorbStrayContacts(text, reader) {
         return "";
     return cleaned;
 }
-function candidateFromEntry(entry, warnings) {
+function candidateFromEntry(entry, warnings, region) {
     var _a, _b, _c;
-    const reader = createFieldReader(warnings);
+    const reader = createFieldReader(warnings, region);
     readFields(entry, reader);
     const name = absorbStrayContacts((_a = asString(entry.name)) !== null && _a !== void 0 ? _a : "", reader);
     const role = absorbStrayContacts((_b = asString(entry.role)) !== null && _b !== void 0 ? _b : "", reader);
@@ -8196,7 +8176,7 @@ function validateContactSearchResult(raw, ctx) {
     const updateList = (_b = rawUpdates) !== null && _b !== void 0 ? _b : [];
     let capWarned = false;
     contactList.forEach((item) => {
-        const candidate = candidateFromEntry(isRecord(item) ? item : {}, warnings);
+        const candidate = candidateFromEntry(isRecord(item) ? item : {}, warnings, ctx.region);
         if (!candidate)
             return;
         const duplicate = contacts.find((existing) => candidatesSamePerson(existing, candidate));
@@ -8235,7 +8215,7 @@ function validateContactSearchResult(raw, ctx) {
             warnings.push("有一条补充信息对应的联系人已离职，已跳过");
             return;
         }
-        const reader = createFieldReader(warnings);
+        const reader = createFieldReader(warnings, ctx.region);
         readFields(entry, reader);
         const name = absorbStrayContacts((_b = asString(entry.name)) !== null && _b !== void 0 ? _b : "", reader);
         const role = absorbStrayContacts((_c = asString(entry.role)) !== null && _c !== void 0 ? _c : "", reader);
@@ -8269,8 +8249,8 @@ function validateContactSearchResult(raw, ctx) {
                 }
             }
             for (const phone of update.phones) {
-                const digits = phoneDigits(phone.value);
-                if (!existing.phones.some((item) => phoneDigits(item.value) === digits)) {
+                const digits = (0, phone_1.phoneDigits)(phone.value);
+                if (!existing.phones.some((item) => (0, phone_1.phoneDigits)(item.value) === digits)) {
                     existing.phones.push(phone);
                 }
             }
@@ -8311,7 +8291,7 @@ function candidateIdentityKeys(input) {
     for (const email of input.emails)
         keys.push(`email:${email.trim().toLowerCase()}`);
     for (const phone of input.phones) {
-        const digits = phoneDigits(phone.value);
+        const digits = (0, phone_1.phoneDigits)(phone.value);
         if (digits)
             keys.push(`phone:${digits}`);
     }
@@ -8346,9 +8326,9 @@ function mergeDuplicateCandidate(target, source) {
         emailKeys.add(key);
         target.emails.push(email);
     }
-    const phoneKeys = new Set(target.phones.map((row) => phoneDigits(row.value)));
+    const phoneKeys = new Set(target.phones.map((row) => (0, phone_1.phoneDigits)(row.value)));
     for (const phone of source.phones) {
-        const digits = phoneDigits(phone.value);
+        const digits = (0, phone_1.phoneDigits)(phone.value);
         if (!digits || phoneKeys.has(digits))
             continue;
         phoneKeys.add(digits);
@@ -8395,11 +8375,14 @@ function candidateToDraft(candidate) {
         role: ((_b = candidate.role) === null || _b === void 0 ? void 0 : _b.trim()) || null,
         note: noteText.slice(0, exports.MAX_NOTE_CHARS),
         emails: candidate.emails.map((value) => ({ value, mark: "" })),
-        phones: candidate.phones.map((row) => ({
-            value: row.value,
-            tags: phoneTagsForChannel(row.channel),
-            mark: "",
-        })),
+        phones: candidate.phones.map((row) => {
+            var _a;
+            return ({
+                value: (_a = (0, phone_1.normalizePhone)(row.value)) !== null && _a !== void 0 ? _a : row.value,
+                tags: phoneTagsForChannel(row.channel),
+                mark: "",
+            });
+        }),
         links: candidate.links.filter(isContactPlatformLink).map((value) => ({
             value,
             tags: linkTags(value),
@@ -8437,7 +8420,7 @@ function mergeContactCandidate(existing, candidate) {
         changes.push(currentRole ? `岗位：${currentRole} → ${role}` : `岗位：+ ${role}`);
     }
     const emailKeys = new Set(base.emails.map((row) => row.value.trim().toLowerCase()).filter(Boolean));
-    const phoneKeys = new Set(base.phones.map((row) => phoneDigits(row.value)).filter(Boolean));
+    const phoneKeys = new Set(base.phones.map((row) => (0, phone_1.phoneDigits)(row.value)).filter(Boolean));
     const linkKeys = new Set(base.links.map((row) => linkKey(row.value)).filter(Boolean));
     // 已有备注里如果混进了邮箱 / 电话 / 链接（早先误写入的），顺手拆回对应字段；
     // 否则首行会一直带着邮箱，看着就像「邮箱跟在备注后面」。
@@ -8456,11 +8439,11 @@ function mergeContactCandidate(existing, candidate) {
             changes.push(`+ 邮箱 ${email}`);
         }
         for (const phone of stray.phones) {
-            const value = normalizePhone(phone);
+            const value = (0, phone_1.normalizePhone)(phone);
             if (!value)
                 continue;
             moved.push(value);
-            const digits = phoneDigits(value);
+            const digits = (0, phone_1.phoneDigits)(value);
             if (phoneKeys.has(digits))
                 continue;
             phoneKeys.add(digits);
@@ -8502,10 +8485,10 @@ function mergeContactCandidate(existing, candidate) {
         changes.push(`+ 邮箱 ${email}`);
     }
     for (const row of candidate.phones) {
-        const value = normalizePhone(row.value);
+        const value = (0, phone_1.normalizePhone)(row.value);
         if (!value)
             continue;
-        const digits = phoneDigits(value);
+        const digits = (0, phone_1.phoneDigits)(value);
         if (phoneKeys.has(digits))
             continue;
         phoneKeys.add(digits);
@@ -8584,7 +8567,7 @@ function buildContactSearchProposals(validation, contacts) {
                 byEmail.set(key, contact);
         }
         for (const phone of contact.phones) {
-            const digits = phoneDigits(phone);
+            const digits = (0, phone_1.phoneDigits)(phone);
             if (digits && !byPhone.has(digits))
                 byPhone.set(digits, contact);
         }
@@ -8602,7 +8585,7 @@ function buildContactSearchProposals(validation, contacts) {
                 return hit;
         }
         for (const phone of candidate.phones) {
-            const hit = byPhone.get(phoneDigits(phone.value));
+            const hit = byPhone.get((0, phone_1.phoneDigits)(phone.value));
             if (hit)
                 return hit;
         }
@@ -12212,6 +12195,259 @@ function pathSuggestionInsertText(entry, mode = "both") {
 }
 
 };
+__modules["src/core/phone.ts"] = function(module, exports, require) {
+"use strict";
+/**
+ * 电话号码规范化：统一成带国际区号的 E.164 写法（`+` + 数字）。
+ * 客户地区来自客户笔记 frontmatter 的 `地区`，用于给缺少 `+` 的本地号码补国家区号。
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.guessDialCode = guessDialCode;
+exports.normalizePhone = normalizePhone;
+exports.phoneDigits = phoneDigits;
+const DIAL_ENTRIES = [
+    // 东亚
+    { dial: "86", names: ["中国", "china", "cn", "中华人民共和国"] },
+    { dial: "886", names: ["台湾", "taiwan", "tw"] },
+    { dial: "852", names: ["香港", "hong kong", "hk"] },
+    { dial: "853", names: ["澳门", "macau", "macao", "mo"] },
+    { dial: "81", names: ["日本", "japan", "jp"] },
+    { dial: "82", names: ["韩国", "南韩", "south korea", "korea", "kr"] },
+    { dial: "850", names: ["朝鲜", "north korea"] },
+    { dial: "976", names: ["蒙古", "mongolia", "mn"] },
+    // 东南亚
+    { dial: "84", names: ["越南", "vietnam", "viet nam", "vn"] },
+    { dial: "66", names: ["泰国", "thailand", "th"] },
+    { dial: "62", names: ["印尼", "印度尼西亚", "indonesia", "id"] },
+    { dial: "60", names: ["马来西亚", "malaysia", "my"] },
+    { dial: "65", names: ["新加坡", "singapore", "sg"] },
+    { dial: "63", names: ["菲律宾", "philippines", "ph"] },
+    { dial: "855", names: ["柬埔寨", "cambodia", "kh"] },
+    { dial: "95", names: ["缅甸", "myanmar", "burma", "mm"] },
+    { dial: "856", names: ["老挝", "laos", "la"] },
+    { dial: "673", names: ["文莱", "brunei", "bn"] },
+    // 南亚
+    { dial: "91", names: ["印度", "india", "in"] },
+    { dial: "92", names: ["巴基斯坦", "pakistan", "pk"] },
+    { dial: "880", names: ["孟加拉", "孟加拉国", "bangladesh", "bd"] },
+    { dial: "94", names: ["斯里兰卡", "sri lanka", "lk"] },
+    { dial: "977", names: ["尼泊尔", "nepal", "np"] },
+    { dial: "975", names: ["不丹", "bhutan", "bt"] },
+    { dial: "960", names: ["马尔代夫", "maldives", "mv"] },
+    // 中亚 / 高加索
+    { dial: "7", names: ["哈萨克斯坦", "kazakhstan", "kz"] },
+    { dial: "998", names: ["乌兹别克斯坦", "uzbekistan", "uz"] },
+    { dial: "996", names: ["吉尔吉斯斯坦", "kyrgyzstan", "kg"] },
+    { dial: "992", names: ["塔吉克斯坦", "tajikistan", "tj"] },
+    { dial: "993", names: ["土库曼斯坦", "turkmenistan", "tm"] },
+    { dial: "994", names: ["阿塞拜疆", "azerbaijan", "az"] },
+    { dial: "995", names: ["格鲁吉亚", "georgia", "ge"] },
+    { dial: "374", names: ["亚美尼亚", "armenia", "am"] },
+    // 中东
+    { dial: "90", names: ["土耳其", "turkey", "türkiye", "tr"] },
+    { dial: "972", names: ["以色列", "israel", "il"] },
+    { dial: "962", names: ["约旦", "jordan", "jo"] },
+    { dial: "966", names: ["沙特阿拉伯", "沙特", "saudi arabia", "sa"] },
+    { dial: "971", names: ["阿联酋", "uae", "united arab emirates", "ae", "迪拜"] },
+    { dial: "974", names: ["卡塔尔", "qatar", "qa"] },
+    { dial: "965", names: ["科威特", "kuwait", "kw"] },
+    { dial: "968", names: ["阿曼", "oman", "om"] },
+    { dial: "973", names: ["巴林", "bahrain", "bh"] },
+    { dial: "964", names: ["伊拉克", "iraq", "iq"] },
+    { dial: "98", names: ["伊朗", "iran", "ir"] },
+    { dial: "961", names: ["黎巴嫩", "lebanon", "lb"] },
+    { dial: "963", names: ["叙利亚", "syria", "sy"] },
+    { dial: "967", names: ["也门", "yemen", "ye"] },
+    // 欧洲
+    { dial: "44", names: ["英国", "uk", "united kingdom", "england", "gb", "britain"] },
+    { dial: "353", names: ["爱尔兰", "ireland", "ie"] },
+    { dial: "33", names: ["法国", "france", "fr"] },
+    { dial: "49", names: ["德国", "germany", "de", "deutschland"] },
+    { dial: "39", names: ["意大利", "italy", "it"] },
+    { dial: "34", names: ["西班牙", "spain", "es"] },
+    { dial: "351", names: ["葡萄牙", "portugal", "pt"] },
+    { dial: "31", names: ["荷兰", "netherlands", "holland", "nl"] },
+    { dial: "32", names: ["比利时", "belgium", "be"] },
+    { dial: "352", names: ["卢森堡", "luxembourg", "lu"] },
+    { dial: "41", names: ["瑞士", "switzerland", "ch"] },
+    { dial: "43", names: ["奥地利", "austria", "at"] },
+    { dial: "46", names: ["瑞典", "sweden", "se"] },
+    { dial: "47", names: ["挪威", "norway", "no"] },
+    { dial: "45", names: ["丹麦", "denmark", "dk"] },
+    { dial: "358", names: ["芬兰", "finland", "fi"] },
+    { dial: "354", names: ["冰岛", "iceland", "is"] },
+    { dial: "48", names: ["波兰", "poland", "pl"] },
+    { dial: "420", names: ["捷克", "czech", "cz", "czechia"] },
+    { dial: "421", names: ["斯洛伐克", "slovakia", "sk"] },
+    { dial: "36", names: ["匈牙利", "hungary", "hu"] },
+    { dial: "40", names: ["罗马尼亚", "romania", "ro"] },
+    { dial: "359", names: ["保加利亚", "bulgaria", "bg"] },
+    { dial: "30", names: ["希腊", "greece", "gr"] },
+    { dial: "385", names: ["克罗地亚", "croatia", "hr"] },
+    { dial: "381", names: ["塞尔维亚", "serbia", "rs"] },
+    { dial: "386", names: ["斯洛文尼亚", "slovenia", "si"] },
+    { dial: "387", names: ["波黑", "波斯尼亚", "bosnia", "ba"] },
+    { dial: "382", names: ["黑山", "montenegro", "me"] },
+    { dial: "389", names: ["北马其顿", "macedonia", "mk"] },
+    { dial: "355", names: ["阿尔巴尼亚", "albania", "al"] },
+    { dial: "380", names: ["乌克兰", "ukraine", "ua"] },
+    { dial: "375", names: ["白俄罗斯", "belarus", "by"] },
+    { dial: "7", names: ["俄罗斯", "russia", "ru", "俄国"] },
+    { dial: "370", names: ["立陶宛", "lithuania", "lt"] },
+    { dial: "371", names: ["拉脱维亚", "latvia", "lv"] },
+    { dial: "372", names: ["爱沙尼亚", "estonia", "ee"] },
+    { dial: "373", names: ["摩尔多瓦", "moldova", "md"] },
+    { dial: "357", names: ["塞浦路斯", "cyprus", "cy"] },
+    { dial: "356", names: ["马耳他", "malta", "mt"] },
+    // 北美
+    { dial: "1", names: ["美国", "usa", "us", "united states", "america"] },
+    { dial: "1", names: ["加拿大", "canada", "ca"] },
+    // 拉美
+    { dial: "52", names: ["墨西哥", "mexico", "mx"] },
+    { dial: "55", names: ["巴西", "brazil", "br", "brasil"] },
+    { dial: "54", names: ["阿根廷", "argentina", "ar"] },
+    { dial: "56", names: ["智利", "chile", "cl"] },
+    { dial: "51", names: ["秘鲁", "peru", "pe"] },
+    { dial: "57", names: ["哥伦比亚", "colombia", "co"] },
+    { dial: "593", names: ["厄瓜多尔", "ecuador", "ec"] },
+    { dial: "591", names: ["玻利维亚", "bolivia", "bo"] },
+    { dial: "58", names: ["委内瑞拉", "venezuela", "ve"] },
+    { dial: "598", names: ["乌拉圭", "uruguay", "uy"] },
+    { dial: "595", names: ["巴拉圭", "paraguay", "py"] },
+    { dial: "592", names: ["圭亚那", "guyana", "gy"] },
+    { dial: "597", names: ["苏里南", "suriname", "sr"] },
+    { dial: "507", names: ["巴拿马", "panama", "pa"] },
+    { dial: "506", names: ["哥斯达黎加", "costa rica", "cr"] },
+    { dial: "502", names: ["危地马拉", "guatemala", "gt"] },
+    { dial: "503", names: ["萨尔瓦多", "el salvador", "sv"] },
+    { dial: "504", names: ["洪都拉斯", "honduras", "hn"] },
+    { dial: "505", names: ["尼加拉瓜", "nicaragua", "ni"] },
+    { dial: "1", names: ["多米尼加", "dominican republic", "do"] },
+    { dial: "53", names: ["古巴", "cuba", "cu"] },
+    { dial: "1", names: ["波多黎各", "puerto rico", "pr"] },
+    { dial: "1", names: ["牙买加", "jamaica", "jm"] },
+    { dial: "1", names: ["特立尼达和多巴哥", "trinidad", "tt"] },
+    { dial: "501", names: ["伯利兹", "belize", "bz"] },
+    // 非洲
+    { dial: "27", names: ["南非", "south africa", "za"] },
+    { dial: "20", names: ["埃及", "egypt", "eg"] },
+    { dial: "212", names: ["摩洛哥", "morocco", "ma"] },
+    { dial: "213", names: ["阿尔及利亚", "algeria", "dz"] },
+    { dial: "216", names: ["突尼斯", "tunisia", "tn"] },
+    { dial: "218", names: ["利比亚", "libya", "ly"] },
+    { dial: "234", names: ["尼日利亚", "nigeria", "ng"] },
+    { dial: "233", names: ["加纳", "ghana", "gh"] },
+    { dial: "254", names: ["肯尼亚", "kenya", "ke"] },
+    { dial: "255", names: ["坦桑尼亚", "tanzania", "tz"] },
+    { dial: "256", names: ["乌干达", "uganda", "ug"] },
+    { dial: "251", names: ["埃塞俄比亚", "ethiopia", "et"] },
+    { dial: "249", names: ["苏丹", "sudan", "sd"] },
+    { dial: "237", names: ["喀麦隆", "cameroon", "cm"] },
+    { dial: "225", names: ["科特迪瓦", "ivory coast", "cote d'ivoire", "ci"] },
+    { dial: "221", names: ["塞内加尔", "senegal", "sn"] },
+    { dial: "263", names: ["津巴布韦", "zimbabwe", "zw"] },
+    { dial: "260", names: ["赞比亚", "zambia", "zm"] },
+    { dial: "258", names: ["莫桑比克", "mozambique", "mz"] },
+    { dial: "244", names: ["安哥拉", "angola", "ao"] },
+    { dial: "267", names: ["博茨瓦纳", "botswana", "bw"] },
+    { dial: "264", names: ["纳米比亚", "namibia", "na"] },
+    { dial: "250", names: ["卢旺达", "rwanda", "rw"] },
+    { dial: "261", names: ["马达加斯加", "madagascar", "mg"] },
+    { dial: "230", names: ["毛里求斯", "mauritius", "mu"] },
+    // 大洋洲
+    { dial: "61", names: ["澳大利亚", "australia", "au"] },
+    { dial: "64", names: ["新西兰", "new zealand", "nz"] },
+];
+function normalizeRegion(value) {
+    return value
+        .trim()
+        .toLowerCase()
+        .replace(/\s+/g, " ")
+        .replace(/[()（）【】[\]]/g, "");
+}
+const DIAL_KEYS = [];
+for (const entry of DIAL_ENTRIES) {
+    for (const name of entry.names) {
+        const key = normalizeRegion(name);
+        if (!key)
+            continue;
+        DIAL_KEYS.push({ key, dial: entry.dial });
+        DIAL_KEYS.push({ key: normalizeRegion(name.replace(/\s+/g, "")), dial: entry.dial });
+    }
+}
+DIAL_KEYS.sort((a, b) => b.key.length - a.key.length);
+const DIRECT_DIAL = new Map(DIAL_KEYS.map((item) => [item.key, item.dial]));
+/** 从客户地区文本推断国家区号（不含 `+`）；无法识别返回 null。 */
+function guessDialCode(region) {
+    if (typeof region !== "string")
+        return null;
+    const raw = normalizeRegion(region);
+    if (!raw)
+        return null;
+    const direct = DIRECT_DIAL.get(raw);
+    if (direct)
+        return direct;
+    for (const item of DIAL_KEYS) {
+        // 两字母 ISO 码太容易误伤英文单词，只在整词匹配时使用
+        if (item.key.length <= 2) {
+            if (raw.split(/[^a-z0-9]+/).includes(item.key))
+                return item.dial;
+            continue;
+        }
+        if (raw.includes(item.key))
+            return item.dial;
+    }
+    return null;
+}
+const PHONE_RE = /\+?\d[\d\s().-]{4,}\d/;
+const PHONE_LIMIT = 15;
+const PHONE_MIN_DIGITS = 6;
+function collapse(value) {
+    return value.replace(/\s+/g, " ").trim();
+}
+/**
+ * 归一电话号码并统一成带国际区号的格式 `+<区号><号码>`（E.164，仅 `+` 和数字）。
+ * - 已有 `+` 或 `00` 国际前缀：保留其国际区号，去掉分隔符；
+ * - 没有国际前缀：用客户地区推断国家区号后补上（本地号码开头的 `0` 去掉）；
+ * - 地区无法识别且没有国际前缀：保留原号码文本（只清多余空白），不编造区号。
+ */
+function normalizePhone(raw, region) {
+    const value = collapse(raw !== null && raw !== void 0 ? raw : "");
+    if (!value || /[A-Za-z]{2,}/.test(value))
+        return null;
+    const match = PHONE_RE.exec(value);
+    if (!match)
+        return null;
+    const text = collapse(match[0]);
+    let digits = text.replace(/\D/g, "");
+    if (digits.length < PHONE_MIN_DIGITS)
+        return null;
+    let international = text.startsWith("+");
+    if (!international && digits.startsWith("00")) {
+        digits = digits.slice(2);
+        international = true;
+    }
+    if (!international) {
+        const dial = guessDialCode(region);
+        if (!dial)
+            return text;
+        const national = digits.replace(/^0+/, "");
+        if (!national)
+            return null;
+        digits = national.startsWith(dial) && national.length >= dial.length + 7
+            ? national
+            : `${dial}${national}`;
+    }
+    if (digits.length < PHONE_MIN_DIGITS || digits.length > PHONE_LIMIT)
+        return null;
+    return `+${digits}`;
+}
+/** 电话比较键：只留数字（去掉国际前缀里的 +）。 */
+function phoneDigits(value) {
+    return (value !== null && value !== void 0 ? value : "").replace(/\D/g, "");
+}
+
+};
 __modules["src/core/prompt.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -12569,7 +12805,7 @@ exports.CONTACT_SEARCH_SYSTEM_PROMPT = [
     "6. 岗位 role 照抄材料原文的职位（如 Purchasing Manager / 采购经理），没有就给空字符串；人名、公司名、岗位名保留原文语言，不要翻译。",
     "7. note 只写与联系人职责相关的补充说明（负责区域、兼任职务、所属部门、材料里的称呼等），不超过 300 字；不要写公司简介、公司网站、地址、行业、新闻等与联系该人无关的内容；**绝对不要把邮箱、电话、网址写进 note、role 或 name**，它们只能放进 emails / phones / links 数组（写错位置会被程序当备注写进首行，导致联系方式丢失）。",
     "8. emails：材料里属于该联系人的每一个邮箱都要放进去，不要漏，也不要只写在 note / evidence / 文本里；每项是纯字符串，只写地址本身，不带「邮箱：」「Email:」等标签、不带 mailto:、不带尖括号或引号；没有就给 []。",
-    "9. phones：每项是 { value, channel } 对象；value 只写号码本身（可保留 +、空格、-、括号）；channel 只在材料明确标注或你能确定该号码就是某个可联系平台时填写，写可读平台名（如 WhatsApp / WeChat / Telegram / Line），程序会据此在电话后面加上 #Contact/... 标签；不能确定就填空字符串，channel 里不要带 #Contact/ 标签；不要把 LinkedIn / Facebook / Instagram / Email 当成电话渠道，也不要把传真、投诉热线等无关号码当联系人电话。",
+    "9. phones：每项是 { value, channel } 对象；value 必须是带国际区号的完整号码，统一写成 `+<国家区号><号码>`（只保留 + 和数字，例如 `+15550100199`、`+8613800138000`）；不要写缺少国家区号的本地格式（如 `0555…`、`138…`），材料里没有国际区号时按客户资料里的地区补上国家区号；channel 只在材料明确标注或你能确定该号码就是某个可联系平台时填写，写可读平台名（如 WhatsApp / WeChat / Telegram / Line），程序会据此在电话后面加上 #Contact/... 标签；不能确定就填空字符串，channel 里不要带 #Contact/ 标签；不要把 LinkedIn / Facebook / Instagram / Email 当成电话渠道，也不要把传真、投诉热线等无关号码当联系人电话。",
     "10. links：只放该联系人的社媒 / 即时通讯资料链接（LinkedIn、X/Twitter、Facebook、Instagram、Telegram、WhatsApp、Line 等），每项是完整的 http(s) URL 字符串，不带标签，也不要加 #Contact/... 标签；公司官网、联系页、产品页、新闻页、目录页等网站链接一律不要放进来；没有就给 []。",
     "11. sources：填写这条信息来自的联网搜索结果条目 URL（就是 WEB_RESULTS 里 `[n] 标题 — URL` 中的 URL），可多个；来自用户粘贴内容且没有 URL 时留空数组。",
     "12. evidence：照抄材料里支撑这条信息的一小段原文（不要改写、不要总结）；没有就给空字符串。",
@@ -12586,7 +12822,7 @@ exports.CONTACT_SEARCH_SYSTEM_PROMPT = [
     '      "role": "Purchasing Manager",',
     '      "note": "负责北美采购（不写邮箱/电话/网址），没有就空字符串",',
     '      "emails": ["jane@example.com", "purchasing@example.com"],',
-    '      "phones": [{ "value": "+1 555 0100", "channel": "WhatsApp" }],',
+    '      "phones": [{ "value": "+15550100100", "channel": "WhatsApp" }],',
     '      "links": ["https://www.linkedin.com/in/janedoe"],',
     '      "sources": ["https://example.com/contact"],',
     '      "evidence": "材料里支撑这条信息的原文片段"',
@@ -12609,7 +12845,7 @@ exports.CONTACT_SEARCH_SYSTEM_PROMPT = [
     "",
     "输出前自检（在心里过一遍，不要输出自检过程）：",
     "- 材料里出现的每个邮箱是否都放进了某个 contact 或 update 的 emails？",
-    "- 每个电话、LinkedIn / WhatsApp / Telegram 等资料链接是否都放进了对应联系人的 phones / links？电话能确定是 WhatsApp / WeChat 等平台时是否填了 channel？",
+    "- 每个电话、LinkedIn / WhatsApp / Telegram 等资料链接是否都放进了对应联系人的 phones / links？每个电话是否都是带国际区号的 `+<国家区号><号码>` 格式？电话能确定是 WhatsApp / WeChat 等平台时是否填了 channel？",
     "- 有没有把公司官网 / 联系页 / 产品页等网站链接放进 links 或备注？",
     "- 有没有把联系方式误写进 note / role / name？",
     "- 有没有编造不存在的地址？",
@@ -20493,6 +20729,37 @@ class KnowledgeLoader {
 exports.KnowledgeLoader = KnowledgeLoader;
 
 };
+__modules["src/obsidian/link-text.ts"] = function(module, exports, require) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.appendClickableText = appendClickableText;
+/** 把一段文本里的 http(s) 链接渲染成可点击的外链，其余按纯文本展示。 */
+function appendClickableText(container, text) {
+    var _a;
+    const pattern = /https?:\/\/[^\s<>"'）)】\]]+/g;
+    let last = 0;
+    for (const match of text.matchAll(pattern)) {
+        const index = (_a = match.index) !== null && _a !== void 0 ? _a : 0;
+        if (index > last)
+            container.appendText(text.slice(last, index));
+        const raw = match[0];
+        const trimmed = raw.replace(/[.,;:!?]+$/g, "");
+        const anchor = container.createEl("a", {
+            text: trimmed,
+            href: trimmed,
+        });
+        anchor.setAttr("target", "_blank");
+        anchor.setAttr("rel", "noopener");
+        const rest = raw.slice(trimmed.length);
+        if (rest)
+            container.appendText(rest);
+        last = index + raw.length;
+    }
+    if (last < text.length)
+        container.appendText(text.slice(last));
+}
+
+};
 __modules["src/obsidian/mail-sender.ts"] = function(module, exports, require) {
 "use strict";
 /**
@@ -21658,6 +21925,7 @@ const schema_1 = require("src/core/schema.ts");
 const website_1 = require("src/core/website.ts");
 const web_search_1 = require("src/core/web-search.ts");
 const ai_client_1 = require("src/obsidian/ai-client.ts");
+const link_text_1 = require("src/obsidian/link-text.ts");
 /**
  * 手动触发的「联网查找联系人」弹窗：
  * 用户粘贴自己找到的内容 → 联网搜索（DeepSeek 官方）→ AI 抽取候选 →
@@ -21687,9 +21955,7 @@ class ContactSearchModal extends obsidian_1.Modal {
         wrap.createEl("label", { text: "你自己找到的内容（可空）" });
         const textarea = wrap.createEl("textarea", {
             cls: "eo-contact-search-text",
-            placeholder: "粘贴官网联系页、展会名录、LinkedIn 摘要、邮件签名……（最多 " +
-                contact_search_1.USER_TEXT_MAX_CHARS +
-                " 字，超出会截断）",
+            placeholder: "粘贴官网联系页、展会名录、LinkedIn 摘要、邮件签名……（不限字数）",
         });
         textarea.rows = 8;
         this.textareaEl = textarea;
@@ -21796,12 +22062,7 @@ class ContactSearchModal extends obsidian_1.Modal {
         this.statusText = "准备中…";
         this.renderStatus();
         try {
-            const rawText = ((_c = (_b = (_a = this.textareaEl) === null || _a === void 0 ? void 0 : _a.value) !== null && _b !== void 0 ? _b : this.userText) !== null && _c !== void 0 ? _c : "").trim();
-            let userText = rawText;
-            if (userText.length > contact_search_1.USER_TEXT_MAX_CHARS) {
-                userText = userText.slice(0, contact_search_1.USER_TEXT_MAX_CHARS);
-                this.warnings.push(`粘贴的内容超过 ${contact_search_1.USER_TEXT_MAX_CHARS} 字，已截断到前面部分`);
-            }
+            const userText = ((_c = (_b = (_a = this.textareaEl) === null || _a === void 0 ? void 0 : _a.value) !== null && _b !== void 0 ? _b : this.userText) !== null && _c !== void 0 ? _c : "").trim();
             const content = await this.host.readCustomerContent(this.record.path);
             const contacts = (0, contact_parser_1.parseContacts)(content).contacts;
             const payload = await this.host.loadCustomerPayload(this.record);
@@ -21927,7 +22188,11 @@ class ContactSearchModal extends obsidian_1.Modal {
                 updates: [],
             };
         }
-        return (0, contact_search_1.validateContactSearchResult)(parsed, { contacts, material });
+        return (0, contact_search_1.validateContactSearchResult)(parsed, {
+            contacts,
+            material,
+            region: this.record.fm["地区"],
+        });
     }
     renderResults() {
         this.resultsEl.empty();
@@ -21979,7 +22244,8 @@ class ContactSearchModal extends obsidian_1.Modal {
         });
         if (proposal.kind === "update") {
             for (const change of proposal.changes) {
-                card.createDiv({ cls: "eo-contact-search-change", text: change });
+                const line = card.createDiv({ cls: "eo-contact-search-change" });
+                (0, link_text_1.appendClickableText)(line, change);
             }
             if (proposal.contactRaw) {
                 card.createDiv({
@@ -21996,7 +22262,8 @@ class ContactSearchModal extends obsidian_1.Modal {
                 card.createDiv({ cls: "eo-contact-search-line", text: `电话：${phone}` });
             }
             for (const link of proposal.links) {
-                card.createDiv({ cls: "eo-contact-search-line", text: `链接：${link}` });
+                const line = card.createDiv({ cls: "eo-contact-search-line" });
+                (0, link_text_1.appendClickableText)(line, `链接：${link}`);
             }
             if (proposal.draft.note) {
                 card.createDiv({
@@ -22012,7 +22279,7 @@ class ContactSearchModal extends obsidian_1.Modal {
                 if (sourceIndex > 0)
                     sources.appendText(" ");
                 const anchor = sources.createEl("a", {
-                    text: url.replace(/^https?:\/\/(www\.)?/i, "").slice(0, 60),
+                    text: url.replace(/^https?:\/\/(www\.)?/i, ""),
                     href: url,
                 });
                 anchor.setAttr("target", "_blank");
@@ -22020,10 +22287,10 @@ class ContactSearchModal extends obsidian_1.Modal {
             });
         }
         if (proposal.evidence) {
-            card.createDiv({
+            const evidence = card.createDiv({
                 cls: "eo-contact-search-line eo-muted",
-                text: `证据：${proposal.evidence}`,
             });
+            (0, link_text_1.appendClickableText)(evidence, `证据：${proposal.evidence}`);
         }
     }
     async write() {
@@ -22113,6 +22380,7 @@ const contact_editor_1 = require("src/core/contact-editor.ts");
 const channel_labels_1 = require("src/core/channel-labels.ts");
 const contact_status_1 = require("src/core/contact-status.ts");
 const contact_parser_1 = require("src/core/contact-parser.ts");
+const link_text_1 = require("src/obsidian/link-text.ts");
 const confirm_1 = require("src/obsidian/modals/confirm.ts");
 const contact_form_1 = require("src/obsidian/modals/contact-form.ts");
 /** 当前客户笔记的联系人管理：查看、新增、编辑、删除。 */
@@ -22233,19 +22501,22 @@ class ContactModal extends obsidian_1.Modal {
             this.statusLine(card, `电话：${phone}`, (0, contact_editor_1.statusMarkOf)(contact, "phone", phone));
         }
         for (const link of contact.links) {
-            this.statusLine(card, `链接：${link}`, (0, contact_editor_1.statusMarkOf)(contact, "link", link));
+            this.statusLine(card, `链接：${link}`, (0, contact_editor_1.statusMarkOf)(contact, "link", link), true);
         }
         for (const channel of contact.channels) {
-            this.statusLine(card, `渠道：${(0, channel_labels_1.channelDisplayLabel)(channel.tag)}${channel.content ? ` ${channel.content}` : ""}`, (_a = channel.statusTag) !== null && _a !== void 0 ? _a : "");
+            this.statusLine(card, `渠道：${(0, channel_labels_1.channelDisplayLabel)(channel.tag)}${channel.content ? ` ${channel.content}` : ""}`, (_a = channel.statusTag) !== null && _a !== void 0 ? _a : "", /^https?:\/\//i.test(channel.content.trim()));
         }
         for (const note of contact.notes) {
             card.createDiv({ cls: "eo-contact-line eo-muted", text: `备注：${note}` });
         }
     }
     /** 一行联系方式 + 状态徽标（有效沟通 / 失效 / 失效·不存在）。 */
-    statusLine(card, label, mark) {
+    statusLine(card, label, mark, clickable = false) {
         const line = card.createDiv({ cls: "eo-contact-line" });
-        line.createSpan({ text: label });
+        if (clickable)
+            (0, link_text_1.appendClickableText)(line, label);
+        else
+            line.createSpan({ text: label });
         if (!mark)
             return;
         const status = (0, contact_status_1.statusOfTag)(mark);

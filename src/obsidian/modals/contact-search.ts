@@ -4,7 +4,6 @@ import {
 	replaceContactInContent,
 } from "../../core/contact-editor";
 import {
-	USER_TEXT_MAX_CHARS,
 	buildContactSearchProposals,
 	candidateToDraft,
 	defaultSelection,
@@ -28,6 +27,7 @@ import {
 } from "../../core/web-search";
 import type { CustomerRecord } from "../../core/types";
 import { CanceledError, type CancelToken } from "../ai-client";
+import { appendClickableText } from "../link-text";
 
 export interface ContactSearchCustomerPayload {
 	frontmatterText: string;
@@ -96,9 +96,7 @@ export class ContactSearchModal extends Modal {
 		const textarea = wrap.createEl("textarea", {
 			cls: "eo-contact-search-text",
 			placeholder:
-				"粘贴官网联系页、展会名录、LinkedIn 摘要、邮件签名……（最多 " +
-				USER_TEXT_MAX_CHARS +
-				" 字，超出会截断）",
+				"粘贴官网联系页、展会名录、LinkedIn 摘要、邮件签名……（不限字数）",
 		});
 		textarea.rows = 8;
 		this.textareaEl = textarea;
@@ -213,14 +211,7 @@ export class ContactSearchModal extends Modal {
 		this.renderStatus();
 
 		try {
-			const rawText = (this.textareaEl?.value ?? this.userText ?? "").trim();
-			let userText = rawText;
-			if (userText.length > USER_TEXT_MAX_CHARS) {
-				userText = userText.slice(0, USER_TEXT_MAX_CHARS);
-				this.warnings.push(
-					`粘贴的内容超过 ${USER_TEXT_MAX_CHARS} 字，已截断到前面部分`,
-				);
-			}
+			const userText = (this.textareaEl?.value ?? this.userText ?? "").trim();
 
 			const content = await this.host.readCustomerContent(this.record.path);
 			const contacts = parseContacts(content).contacts;
@@ -364,7 +355,11 @@ export class ContactSearchModal extends Modal {
 				updates: [],
 			};
 		}
-		return validateContactSearchResult(parsed, { contacts, material });
+		return validateContactSearchResult(parsed, {
+			contacts,
+			material,
+			region: this.record.fm["地区"],
+		});
 	}
 
 	private renderResults(): void {
@@ -425,7 +420,8 @@ export class ContactSearchModal extends Modal {
 
 		if (proposal.kind === "update") {
 			for (const change of proposal.changes) {
-				card.createDiv({ cls: "eo-contact-search-change", text: change });
+				const line = card.createDiv({ cls: "eo-contact-search-change" });
+				appendClickableText(line, change);
 			}
 			if (proposal.contactRaw) {
 				card.createDiv({
@@ -441,7 +437,8 @@ export class ContactSearchModal extends Modal {
 				card.createDiv({ cls: "eo-contact-search-line", text: `电话：${phone}` });
 			}
 			for (const link of proposal.links) {
-				card.createDiv({ cls: "eo-contact-search-line", text: `链接：${link}` });
+				const line = card.createDiv({ cls: "eo-contact-search-line" });
+				appendClickableText(line, `链接：${link}`);
 			}
 			if (proposal.draft.note) {
 				card.createDiv({
@@ -457,7 +454,7 @@ export class ContactSearchModal extends Modal {
 			proposal.sources.forEach((url, sourceIndex) => {
 				if (sourceIndex > 0) sources.appendText(" ");
 				const anchor = sources.createEl("a", {
-					text: url.replace(/^https?:\/\/(www\.)?/i, "").slice(0, 60),
+					text: url.replace(/^https?:\/\/(www\.)?/i, ""),
 					href: url,
 				});
 				anchor.setAttr("target", "_blank");
@@ -465,10 +462,10 @@ export class ContactSearchModal extends Modal {
 			});
 		}
 		if (proposal.evidence) {
-			card.createDiv({
+			const evidence = card.createDiv({
 				cls: "eo-contact-search-line eo-muted",
-				text: `证据：${proposal.evidence}`,
 			});
+			appendClickableText(evidence, `证据：${proposal.evidence}`);
 		}
 	}
 
