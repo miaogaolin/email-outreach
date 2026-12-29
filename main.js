@@ -7744,7 +7744,7 @@ function findContactByEmail(contacts, email, contactRaw) {
 __modules["src/core/contact-search.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.phoneDigits = exports.normalizePhone = exports.MAX_NOTE_CHARS = exports.MAX_EVIDENCE_CHARS = exports.MAX_CANDIDATE_SOURCES = exports.MAX_CANDIDATE_LINKS = exports.MAX_CANDIDATE_PHONES = exports.MAX_CANDIDATE_EMAILS = exports.MAX_SEARCH_UPDATES = exports.MAX_SEARCH_CONTACTS = void 0;
+exports.phoneDigits = exports.normalizePhone = exports.MAX_EVIDENCE_CHARS = exports.MAX_CANDIDATE_SOURCES = exports.MAX_CANDIDATE_LINKS = exports.MAX_CANDIDATE_PHONES = exports.MAX_CANDIDATE_EMAILS = exports.MAX_SEARCH_UPDATES = exports.MAX_SEARCH_CONTACTS = void 0;
 exports.linkKey = linkKey;
 exports.phoneTagsForChannel = phoneTagsForChannel;
 exports.linkTags = linkTags;
@@ -7786,8 +7786,6 @@ exports.MAX_CANDIDATE_LINKS = 10;
 exports.MAX_CANDIDATE_SOURCES = 5;
 /** 证据片段最多保留多少字。 */
 exports.MAX_EVIDENCE_CHARS = 600;
-/** 备注最多保留多少字（多余的当噪音丢掉）。 */
-exports.MAX_NOTE_CHARS = 300;
 var phone_2 = require("src/core/phone.ts");
 Object.defineProperty(exports, "normalizePhone", { enumerable: true, get: function () { return phone_2.normalizePhone; } });
 Object.defineProperty(exports, "phoneDigits", { enumerable: true, get: function () { return phone_2.phoneDigits; } });
@@ -8120,7 +8118,7 @@ function candidateFromEntry(entry, warnings, region) {
     return {
         name: (0, contact_name_1.canonicalContactName)(name),
         role: role || null,
-        note: note.slice(0, exports.MAX_NOTE_CHARS),
+        note,
         emails: fields.emails,
         phones: fields.phones,
         links: fields.links,
@@ -8225,7 +8223,7 @@ function validateContactSearchResult(raw, ctx) {
             contactId,
             name: name || null,
             role: role || null,
-            note: note.slice(0, exports.MAX_NOTE_CHARS),
+            note,
             emails: fields.emails,
             phones: fields.phones,
             links: fields.links,
@@ -8357,9 +8355,7 @@ function mergeDuplicateCandidate(target, source) {
     }
     target.role = target.role || source.role;
     if (source.note && source.note !== target.note) {
-        target.note = target.note
-            ? `${target.note}；${source.note}`.slice(0, exports.MAX_NOTE_CHARS)
-            : source.note;
+        target.note = target.note ? `${target.note}；${source.note}` : source.note;
     }
     target.evidence = target.evidence || source.evidence;
 }
@@ -8373,7 +8369,7 @@ function candidateToDraft(candidate) {
     return {
         name: (0, contact_name_1.canonicalContactName)(candidate.name),
         role: ((_b = candidate.role) === null || _b === void 0 ? void 0 : _b.trim()) || null,
-        note: noteText.slice(0, exports.MAX_NOTE_CHARS),
+        note: noteText,
         emails: candidate.emails.map((value) => ({ value, mark: "" })),
         phones: candidate.phones.map((row) => {
             var _a;
@@ -12803,7 +12799,7 @@ exports.CONTACT_SEARCH_SYSTEM_PROMPT = [
     "   - 同一家公司有多个不同姓名的人时，每位单独一条，各自带上自己的联系方式；不要因为他们共用公司电话/公共邮箱而合并成一条。",
     "   - 看不出姓名、只有联系方式的人：name 写「无姓名」；只有公司公共邮箱（info@ / sales@ / contact@ 这类）时 name 写「官网公共」，不要把邮箱当人名。",
     "6. 岗位 role 照抄材料原文的职位（如 Purchasing Manager / 采购经理），没有就给空字符串；人名、公司名、岗位名保留原文语言，不要翻译。",
-    "7. note 只写与联系人职责相关的补充说明（负责区域、兼任职务、所属部门、材料里的称呼等），不超过 300 字；不要写公司简介、公司网站、地址、行业、新闻等与联系该人无关的内容；**绝对不要把邮箱、电话、网址写进 note、role 或 name**，它们只能放进 emails / phones / links 数组（写错位置会被程序当备注写进首行，导致联系方式丢失）。",
+    "7. note 是联系人的重要备注：把与联系该人有关的重要信息都写进 note（例如决策权/影响力、负责区域、采购品类、职责范围、兼任职务、所属部门、材料里的称呼、联系偏好与最佳联系时间等），按重要性从高到低排列，最重要的放最前面，用「；」分隔；信息多时优先保留重要信息，不要因为篇幅省略或丢掉重要备注。不要写公司简介、公司网站、地址、行业、新闻等与联系该人无关的内容；**绝对不要把邮箱、电话、网址写进 note、role 或 name**，它们只能放进 emails / phones / links 数组（写错位置会被程序当备注写进首行，导致联系方式丢失）。",
     "8. emails：材料里属于该联系人的每一个邮箱都要放进去，不要漏，也不要只写在 note / evidence / 文本里；每项是纯字符串，只写地址本身，不带「邮箱：」「Email:」等标签、不带 mailto:、不带尖括号或引号；没有就给 []。",
     "9. phones：每项是 { value, channel } 对象；value 必须是带国际区号的完整号码，统一写成 `+<国家区号><号码>`（只保留 + 和数字，例如 `+15550100199`、`+8613800138000`）；不要写缺少国家区号的本地格式（如 `0555…`、`138…`），材料里没有国际区号时按客户资料里的地区补上国家区号；channel 只在材料明确标注或你能确定该号码就是某个可联系平台时填写，写可读平台名（如 WhatsApp / WeChat / Telegram / Line），程序会据此在电话后面加上 #Contact/... 标签；不能确定就填空字符串，channel 里不要带 #Contact/ 标签；不要把 LinkedIn / Facebook / Instagram / Email 当成电话渠道，也不要把传真、投诉热线等无关号码当联系人电话。",
     "10. links：只放该联系人的社媒 / 即时通讯资料链接（LinkedIn、X/Twitter、Facebook、Instagram、Telegram、WhatsApp、Line 等），每项是完整的 http(s) URL 字符串，不带标签，也不要加 #Contact/... 标签；公司官网、联系页、产品页、新闻页、目录页等网站链接一律不要放进来；没有就给 []。",
@@ -12820,7 +12816,7 @@ exports.CONTACT_SEARCH_SYSTEM_PROMPT = [
     "    {",
     '      "name": "Jane Doe 或 无姓名 / 官网公共",',
     '      "role": "Purchasing Manager",',
-    '      "note": "负责北美采购（不写邮箱/电话/网址），没有就空字符串",',
+    '      "note": "采购决策人（最重要）；负责北美采购与手套品类；偏好 WhatsApp 联系（不写邮箱/电话/网址），没有就空字符串",',
     '      "emails": ["jane@example.com", "purchasing@example.com"],',
     '      "phones": [{ "value": "+15550100100", "channel": "WhatsApp" }],',
     '      "links": ["https://www.linkedin.com/in/janedoe"],',
@@ -12848,6 +12844,7 @@ exports.CONTACT_SEARCH_SYSTEM_PROMPT = [
     "- 每个电话、LinkedIn / WhatsApp / Telegram 等资料链接是否都放进了对应联系人的 phones / links？每个电话是否都是带国际区号的 `+<国家区号><号码>` 格式？电话能确定是 WhatsApp / WeChat 等平台时是否填了 channel？",
     "- 有没有把公司官网 / 联系页 / 产品页等网站链接放进 links 或备注？",
     "- 有没有把联系方式误写进 note / role / name？",
+    "- 每个联系人的重要信息是否都写进了 note，并且最重要的排在最前面？",
     "- 有没有编造不存在的地址？",
 ].join("\n");
 const USER_OPEN = "<<<USER_PROVIDED>>>";

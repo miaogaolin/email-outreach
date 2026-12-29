@@ -39,8 +39,6 @@ export const MAX_CANDIDATE_LINKS = 10;
 export const MAX_CANDIDATE_SOURCES = 5;
 /** 证据片段最多保留多少字。 */
 export const MAX_EVIDENCE_CHARS = 600;
-/** 备注最多保留多少字（多余的当噪音丢掉）。 */
-export const MAX_NOTE_CHARS = 300;
 export { normalizePhone, phoneDigits } from "./phone";
 /** 电话行不能挂的渠道（与 contact-editor 保持一致）。 */
 const PHONE_INCOMPATIBLE_CHANNELS = new Set([
@@ -475,7 +473,7 @@ function candidateFromEntry(
 	return {
 		name: canonicalContactName(name),
 		role: role || null,
-		note: note.slice(0, MAX_NOTE_CHARS),
+		note,
 		emails: fields.emails,
 		phones: fields.phones,
 		links: fields.links,
@@ -593,7 +591,7 @@ export function validateContactSearchResult(
 			contactId,
 			name: name || null,
 			role: role || null,
-			note: note.slice(0, MAX_NOTE_CHARS),
+			note,
 			emails: fields.emails,
 			phones: fields.phones,
 			links: fields.links,
@@ -734,9 +732,7 @@ function mergeDuplicateCandidate(
 	}
 	target.role = target.role || source.role;
 	if (source.note && source.note !== target.note) {
-		target.note = target.note
-			? `${target.note}；${source.note}`.slice(0, MAX_NOTE_CHARS)
-			: source.note;
+		target.note = target.note ? `${target.note}；${source.note}` : source.note;
 	}
 	target.evidence = target.evidence || source.evidence;
 }
@@ -750,7 +746,7 @@ export function candidateToDraft(candidate: SearchCandidate): ContactDraft {
 	return {
 		name: canonicalContactName(candidate.name),
 		role: candidate.role?.trim() || null,
-		note: noteText.slice(0, MAX_NOTE_CHARS),
+		note: noteText,
 		emails: candidate.emails.map((value) => ({ value, mark: "" })),
 		phones: candidate.phones.map((row) => ({
 			value: normalizePhone(row.value) ?? row.value,

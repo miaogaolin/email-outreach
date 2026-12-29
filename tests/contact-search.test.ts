@@ -461,6 +461,33 @@ test("validateContactSearchResult：备注里的裸网址和网站链接会被�
 	assert(candidate.note.includes("负责北美采购"), "正常备注保留");
 });
 
+test("validateContactSearchResult：重要备注完整保留且按原顺序排在最前", () => {
+	const contacts = contactsOf();
+	const important = "采购决策人；负责北美采购与劳保手套品类；兼任可持续发展负责人";
+	const extra = "；".repeat(1) + "其余补充".repeat(80);
+	const note = `${important}${extra}`;
+	const result = validateContactSearchResult(
+		{
+			contacts: [
+				{
+					name: "Jane Doe",
+					role: "采购经理",
+					note,
+					emails: ["jane@acme-gloves.com"],
+					phones: [],
+					links: [],
+				},
+			],
+			updates: [],
+		},
+		{ contacts, material: MATERIAL },
+	);
+	assert(result.ok, `校验应通过：${result.errors.join("；")}`);
+	const candidate = result.contacts[0]!;
+	assert(candidate.note.length > 300, "备注不再按 300 字截断");
+	assert(candidate.note.startsWith(important), "重要信息保留在最前面");
+});
+
 test("validateContactSearchResult：姓名保留字归一、候选去重、非空列表全非法报错", () => {
 	const contacts = contactsOf();
 	const result = validateContactSearchResult(
