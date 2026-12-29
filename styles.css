@@ -2183,3 +2183,76 @@ a.eo-dev-cell:focus-visible {
 	color: var(--text-error);
 	font-size: 12px;
 }
+
+/* 联网查找联系人弹窗 */
+.modal:has(.eo-contact-search) {
+	width: min(780px, 94vw);
+}
+
+.eo-contact-search {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+}
+
+.eo-contact-search-text {
+	width: 100%;
+	min-height: 120px;
+	font-size: 13px;
+	resize: vertical;
+}
+
+.eo-contact-search-status {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+
+.eo-contact-search-list {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+}
+
+.eo-contact-search-card {
+	display: flex;
+	flex-direction: column;
+	gap: 3px;
+	padding: 8px 10px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 6px;
+	background: var(--background-secondary);
+}
+
+.eo-contact-search-card.is-update {
+	border-color: var(--text-warning, var(--color-orange));
+}
+
+.eo-contact-search-head {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	flex-wrap: wrap;
+}
+
+.eo-contact-search-check {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	cursor: pointer;
+}
+
+.eo-contact-search-name {
+	font-weight: 600;
+	font-size: 13px;
+}
+
+.eo-contact-search-line {
+	font-size: 12px;
+	word-break: break-all;
+}
+
+.eo-contact-search-change {
+	font-size: 12px;
+	color: var(--text-warning, var(--color-orange));
+}

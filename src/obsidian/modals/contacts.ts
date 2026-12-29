@@ -41,6 +41,8 @@ export interface ContactManageHost {
 	rememberRole(role: string | null): void;
 	/** 保存的联系人里有任意联系方式被标了 `#联系状态/有效沟通`：把客户进度改成 3.有效沟通。 */
 	onEffectiveContact(): Promise<void>;
+	/** 打开「联网查找联系人」弹窗；写完回调里刷新本弹窗。 */
+	startContactSearch: (onWritten: () => void) => void;
 }
 
 /** 当前客户笔记的联系人管理：查看、新增、编辑、删除。 */
@@ -133,6 +135,11 @@ export class ContactModal extends Modal {
 		buttons
 			.createEl("button", { text: "+ 新增联系人" })
 			.addEventListener("click", () => this.openForm(null));
+		buttons
+			.createEl("button", { text: "联网查找联系人" })
+			.addEventListener("click", () =>
+				this.host.startContactSearch(() => void this.reload()),
+			);
 		buttons
 			.createEl("button", { text: "打开客户文件" })
 			.addEventListener("click", () => {

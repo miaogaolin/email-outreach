@@ -21,6 +21,11 @@ const EMAIL_RE = /^[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
 const CHANNEL_TAG_RE = /^#Contact(?:\/[A-Za-z0-9_-]+)?$/i;
 const HEADING_LINE_RE = /^#{1,2}[ \t]+\S/;
 
+/** 邮箱格式校验：写进联系人行的邮箱必须通过。 */
+export function isValidEmail(value: string): boolean {
+	return EMAIL_RE.test(value.trim());
+}
+
 /** 渠道下拉框的固定选项（实际选项还会并入客户笔记里已用过的标签）。 */
 export const CONTACT_TAG_OPTIONS = [
 	"#Contact/WA",
@@ -382,7 +387,7 @@ export function validateContactDraft(draft: ContactDraft): string[] {
 	for (const row of draft.emails) {
 		const value = row.value.trim();
 		if (!value) continue;
-		if (!EMAIL_RE.test(value)) errors.push(`邮箱格式不正确：${value}`);
+		if (!isValidEmail(value)) errors.push(`邮箱格式不正确：${value}`);
 		if (!isContactStatusTag(row.mark)) {
 			errors.push(
 				`状态只能是 #联系状态/有效沟通、失效、不存在、已满、拒收：${row.mark}`,

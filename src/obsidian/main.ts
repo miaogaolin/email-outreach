@@ -77,6 +77,7 @@ import {
 	parseChannelGreetings,
 } from "../core/channel-greeting";
 import {
+	CONTACT_SEARCH_SYSTEM_PROMPT,
 	EMAIL_SYSTEM_PROMPT,
 	buildEmailRevisionPrompt,
 	buildEmailUserPrompt,
@@ -191,6 +192,11 @@ import { WorkbenchView } from "./workbench-view";
 import { confirm, confirmChoice, ProgressModal } from "./modals/confirm";
 import { ContactModal } from "./modals/contacts";
 import {
+	ContactSearchModal,
+	type ContactSearchHost,
+} from "./modals/contact-search";
+import { defaultSearchProvider, runWebSearch } from "./web-search";
+import {
 	EmailDetailModal,
 	type EmailDetailHost,
 	type RegenerateProgressEvent,
@@ -279,6 +285,11 @@ export default class EmailOutreachPlugin
 			id: "manage-current-contacts",
 			name: "管理当前客户文件的联系人",
 			callback: () => void this.manageCurrentContacts(),
+		});
+		this.addCommand({
+			id: "find-contacts-online",
+			name: "联网查找当前客户联系人",
+			callback: () => void this.findContactsOnline(),
 		});
 		this.addCommand({
 			id: "open-email-list",
@@ -970,14 +981,14 @@ export default class EmailOutreachPlugin
 	}
 
 	/**
-	 * ribbon 入口：管理当前打开文件对应客户笔记的联系人。
-	 * 支持客户笔记本身，也支持当前打开的是 AI 开发信息文件（按 customer 双链反查）。
+	 * 解析当前打开文件对应的客户笔记：客户笔记本身，或 AI 开发信息文件
+	 * 按 `customer` 双链反查。拿不到时给 Notice 并返回 null。
 	 */
-	async manageCurrentContacts(): Promise<void> {
+	private async activeCustomerRecord(): Promise<CustomerRecord | null> {
 		const file = this.app.workspace.getActiveFile();
 		if (!file || file.extension !== "md") {
 			new Notice("请先打开一个客户笔记");
-			return;
+			return null;
 		}
 		const fm = this.adapter.getFrontmatter(file.path) ?? {};
 		const isAIFile =
@@ -989,10 +1000,9 @@ export default class EmailOutreachPlugin
 				: null;
 			if (!resolved) {
 				new Notice("这个 AI 开发信息文件找不到对应的客户笔记");
-				return;
+				return null;
 			}
-			await this.openContacts(this.customerRecordFor(resolved));
-			return;
+			return this.customerRecordFor(resolved);
 		}
 		const customerDir = normalizeDir(this.settings.customerDir);
 		const inCustomerDir =
@@ -1000,9 +1010,98 @@ export default class EmailOutreachPlugin
 		const content = await this.readCustomerContent(file.path);
 		if (!inCustomerDir && !parseContacts(content).headingFound) {
 			new Notice("请先打开一个客户笔记");
-			return;
+			return null;
 		}
-		await this.openContacts(this.customerRecordFor(file.path));
+		return this.customerRecordFor(file.path);
+	}
+
+	/**
+	 * ribbon 入口：管理当前打开文件对应客户笔记的联系人。
+	 * 支持客户笔记本身，也支持当前打开的是 AI 开发信息文件（按 customer 双链反查）。
+	 */
+	async manageCurrentContacts(): Promise<void> {
+		const record = await this.activeCustomerRecord();
+		if (!record) return;
+		await this.openContacts(record);
+	}
+
+	/** 命令面板入口：对当前客户手动触发联网查找联系人。 */
+	async findContactsOnline(): Promise<void> {
+		const record = await this.activeCustomerRecord();
+		if (!record) return;
+		this.openContactSearch(record);
+	}
+
+	/** 联网查找联系人弹窗（命令与联系人管理弹窗共用）。 */
+	openContactSearch(
+		record: CustomerRecord,
+		onWritten?: () => void,
+	): void {
+		new ContactSearchModal(
+			this.app,
+			record,
+			this.contactSearchHost(record),
+			onWritten,
+		).open();
+	}
+
+	private contactSearchHost(record: CustomerRecord): ContactSearchHost {
+		return {
+			readCustomerContent: (path) => this.readCustomerContent(path),
+			writeCustomerContent: (path, content) =>
+				this.writeCustomerContent(path, content),
+			rememberRole: (role) => this.rememberContactRole(role),
+			loadKnowledge: async () => {
+				try {
+					const loaded = await this.knowledgeLoader.load();
+					return loaded.bundle ?? null;
+				} catch (error) {
+					console.warn("[email-outreach] 联网查找：读取 AI 指令文件失败", error);
+					return null;
+				}
+			},
+			loadCustomerPayload: async (target) => {
+				const payload = await this.repo.load(
+					target,
+					Math.max(500, this.settings.truncateBodyChars),
+				);
+				return {
+					frontmatterText: payload.frontmatterText,
+					contactSection: payload.contactSection,
+					bodyExcerpt: payload.bodyExcerpt,
+					bodyTruncated: payload.bodyTruncated,
+				};
+			},
+			runWebSearch: (queries, token) =>
+				runWebSearch(defaultSearchProvider(this.client), queries, token),
+			requestExtraction: ({ user, token, label }) =>
+				this.client.complete(
+					CONTACT_SEARCH_SYSTEM_PROMPT,
+					user,
+					token,
+					{
+						kind: "contact-search",
+						label,
+						customerName: record.name,
+						customerPath: record.path,
+					},
+				),
+		};
+	}
+
+	/** 设置页「测试联网搜索」：发一条测试查询，返回一句话结果。 */
+	async testWebSearch(): Promise<string> {
+		const provider = defaultSearchProvider(this.client);
+		const result = await runWebSearch(
+			provider,
+			["PPE gloves manufacturer contact email"],
+			{ canceled: false },
+		);
+		if (result.hits.length === 0) {
+			const detail = result.warnings.join("；") || "没有返回来源";
+			throw new Error(detail);
+		}
+		return `联网搜索可用：取到 ${result.hits.length} 条来源（${result.hits[0]!.url}）`;
 	}
 
 	async openContacts(record: CustomerRecord): Promise<void> {
@@ -1016,6 +1115,8 @@ export default class EmailOutreachPlugin
 				roleHistory: () => this.settings.contactRoleHistory.slice(),
 				rememberRole: (role) => this.rememberContactRole(role),
 				onEffectiveContact: () => this.promoteProgressToEffective(record.path),
+				startContactSearch: (onWritten) =>
+					this.openContactSearch(record, onWritten),
 			},
 			() => {
 				void this.openFile(record.path);

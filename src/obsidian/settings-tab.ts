@@ -44,6 +44,8 @@ export interface SettingsHost extends OutreachPluginApi {
 	listModels(): Promise<string[]>;
 	/** 用当前 AI 配置发一个最小请求，返回一句话结果。 */
 	testAiConnection(): Promise<string>;
+	/** 用当前 AI 配置发一条测试联网搜索，返回一句话结果。 */
+	testWebSearch(): Promise<string>;
 	reloadBasesView(): void;
 	/** 读取本机 AI 日志（最新在前）。 */
 	loadAILogs(): Promise<AILogEntry[]>;
@@ -270,6 +272,29 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 						new Notice(
 							`连接失败：${error instanceof Error ? error.message : String(error)}`,
 							12000,
+						);
+					} finally {
+						button.setDisabled(false);
+						button.setButtonText("测试");
+					}
+				}),
+			);
+
+		new Setting(containerEl)
+			.setName("测试联网搜索")
+			.setDesc(
+				"发一条测试查询给 DeepSeek 官方联网，确认联网搜索可用；失败时会原样显示服务端报错。",
+			)
+			.addButton((button) =>
+				button.setButtonText("测试").onClick(async () => {
+					button.setDisabled(true).setButtonText("搜索中…");
+					try {
+						const message = await this.host.testWebSearch();
+						new Notice(message, 10000);
+					} catch (error) {
+						new Notice(
+							`联网搜索失败：${error instanceof Error ? error.message : String(error)}`,
+							14000,
 						);
 					} finally {
 						button.setDisabled(false);

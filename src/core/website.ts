@@ -67,3 +67,19 @@ export function parseWebsiteValue(value: unknown): WebsiteLink | null {
 	}
 	return { text, href: `https://${text}` };
 }
+
+/**
+ * 从 frontmatter 里找出官网地址（第一条能解析成网址的值）；没有返回空串。
+ * 联网查找联系人时用来拼搜索查询。
+ */
+export function findWebsiteInFrontmatter(
+	frontmatter: Record<string, unknown> | null | undefined,
+): string {
+	if (!frontmatter) return "";
+	for (const [key, value] of Object.entries(frontmatter)) {
+		if (!isWebsiteProperty(key)) continue;
+		const link = parseWebsiteValue(value);
+		if (link) return link.href;
+	}
+	return "";
+}

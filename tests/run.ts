@@ -18,6 +18,7 @@ import "./greeting-schema.test";
 import "./whatsapp-line.test";
 import "./contact-log.test";
 import "./contact-editor.test";
+import "./contact-search.test";
 import "./contact-name.test";
 import "./customer-links.test";
 import "./obsidian-dom.test";
