@@ -208,7 +208,7 @@ npm run build          # 生成 main.js
 
 1. 打开客户笔记（或它的 AI 开发信息文件），命令面板选「Email Outreach: 联网查找当前客户联系人」；也可以在「管理当前客户联系人」弹窗里点「联网查找联系人」。
 2. 把你**自己找到的内容**粘进文本框（可留空），点「开始查找」。
-3. 插件用当前 AI 配置（地址 / Key，不新增密钥）调 DeepSeek 官方 Search API（`POST {base}/v1/tools/search`，Bearer 鉴权，`need_content: true`），最多发 2 条查询：有官网时用官方支持的 `site:<域名> contact email`，再用「公司名 + purchasing manager / procurement / buyer email」找采购联系人；每条取 `count: 8` 条结果，把 `summary` 与页面正文里像联系方式的行（邮箱 / 电话 / LinkedIn / WhatsApp 等）渲染成编号来源材料。搜索失败不阻断：会显示 warning 并用你粘贴的内容继续；官方建议可重试的状态（408 / 429 / 5xx 与网络错误）自动重试两次，400 / 401 / 402 直接原样报错（402 = 余额不足）。注意 Search API 按**成功请求**计费（200 且 results 非空，$0.75 / 1000 次，与 `count` 无关），每次查找最多 2 次请求。
+3. 插件用当前 AI 配置（地址 / Key，不新增密钥）调 DeepSeek 官方 Search API（`POST {base}/v1/tools/search`，Bearer 鉴权，`need_content: true`），最多发 2 条查询：有官网时用官方支持的 `site:<域名> contact email`，再用「公司名 + purchasing manager / procurement / buyer email」找采购联系人；每条取 `count: 8` 条结果，把 `summary`（封顶 700 字，给联系方式留预算）与页面正文里挖出的联系方式（`mailto:` 链接、邮箱、电话、LinkedIn / WhatsApp 等渠道链接，带上下文行；兼容 HTML 实体与 `name [at] host [dot] com` 这类混淆写法，`icon@2x.png` 不当作邮箱；先抄邮箱再抄号码，不会被一堆号码挤掉）渲染成编号来源材料。搜索失败不阻断：会显示 warning 并用你粘贴的内容继续；官方建议可重试的状态（408 / 429 / 5xx 与网络错误）自动重试两次，400 / 401 / 402 直接原样报错（402 = 余额不足）。注意 Search API 按**成功请求**计费（200 且 results 非空，$0.75 / 1000 次，与 `count` 无关），每次查找最多 2 次请求。
 4. AI 按固定 JSON 契约（`CONTACT_SEARCH_SYSTEM_PROMPT`）返回 `contacts`（新联系人）与 `updates`（已有联系人的补充）。校验会丢弃材料里找不到的邮箱 / 电话 / 链接，姓名不知道就归成 `无姓名`、公司公共邮箱归成 `官网公共`；全部非法会带错误自动重试一次。
 5. 弹窗分两组列出：**新增联系人**（默认全选）、**更新已有联系人**（默认不选，逐条显示 `+ 邮箱 …`、`岗位：旧 → 新` 这类差异，并标出目标联系人在第几行）。重复项的判定：同邮箱 / 同电话 / 同名的新候选不会重复新增，而是转成该联系人的更新提案；合并后没有变化的不出现。
 6. 勾好后点「写入选中的 N 项」：写入前重新读一次客户笔记，更新项按 line+raw、邮箱、姓名重新定位并重新合并（不覆盖并发手改，定位不到就跳过），新增项再查一次重复，然后**一次** `writeCustomerContent` 落盘，并记住新岗位到岗位历史。

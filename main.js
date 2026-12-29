@@ -7862,10 +7862,13 @@ function linkTags(value) {
     return tag ? [tag] : [];
 }
 function materialIndex(material) {
-    const lower = (material !== null && material !== void 0 ? material : "").toLowerCase();
+    // 	材料里可能把邮箱写成 sales [at] acme [dot] com 或被 HTML 实体转义，
+    // 归一后再比，否则 AI 把它写回正常邮箱会被当成编造丢掉
+    const normalized = (0, web_search_1.normalizeContactText)(material !== null && material !== void 0 ? material : "");
+    const lower = normalized.toLowerCase();
     return {
         lower,
-        digits: (material !== null && material !== void 0 ? material : "").replace(/\D/g, ""),
+        digits: normalized.replace(/\D/g, ""),
         // 材料里可能只写域名 / 不带协议，统一去掉协议与 www 便于比对
         compact: lower
             .replace(/https?:\/\//g, "")
@@ -15028,13 +15031,15 @@ function isPosition(value) {
 __modules["src/core/web-search.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.SEARCH_CONTACT_LINES_MAX = exports.SEARCH_SNIPPET_MAX_CHARS = exports.SEARCH_MATERIAL_MAX_CHARS = exports.SEARCH_MAX_QUERIES = exports.SEARCH_MAX_HITS = void 0;
+exports.SEARCH_CONTEXT_MAX_CHARS = exports.SEARCH_CONTACT_LINES_MAX = exports.SEARCH_SUMMARY_MAX_CHARS = exports.SEARCH_SNIPPET_MAX_CHARS = exports.SEARCH_MATERIAL_MAX_CHARS = exports.SEARCH_MAX_QUERIES = exports.SEARCH_MAX_HITS = void 0;
 exports.normalizeSearchUrl = normalizeSearchUrl;
 exports.websiteDomain = websiteDomain;
 exports.buildSearchQueries = buildSearchQueries;
 exports.buildSearchEndpoint = buildSearchEndpoint;
 exports.buildSearchApiBody = buildSearchApiBody;
-exports.extractContactLines = extractContactLines;
+exports.decodeHtmlEntities = decodeHtmlEntities;
+exports.normalizeContactText = normalizeContactText;
+exports.extractContactHighlights = extractContactHighlights;
 exports.parseSearchResults = parseSearchResults;
 exports.searchErrorMessage = searchErrorMessage;
 exports.isRetryableSearchStatus = isRetryableSearchStatus;
@@ -15047,13 +15052,35 @@ exports.SEARCH_MAX_HITS = 8;
 exports.SEARCH_MAX_QUERIES = 2;
 /** 渲染进提示词的搜索材料最多多少字。 */
 exports.SEARCH_MATERIAL_MAX_CHARS = 12000;
-/** 单条来源摘要最多多少字。 */
-exports.SEARCH_SNIPPET_MAX_CHARS = 1200;
-/** 从页面正文里最多抽几行「像联系方式」的内容。 */
+/** 单条来源摘要最多多少字（summary + 正文里的联系方式行）。 */
+exports.SEARCH_SNIPPET_MAX_CHARS = 1600;
+/** 官方 `summary` 给模型的部分最多取多少字（留出位置给联系方式行）。 */
+exports.SEARCH_SUMMARY_MAX_CHARS = 700;
+/** 从页面正文里最多抽几条带上下文的联系方式行。 */
 exports.SEARCH_CONTACT_LINES_MAX = 8;
-const EMAIL_LINE_RE = /[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
-const PHONE_LINE_RE = /\+?\d[\d\s().-]{5,}\d/;
-const CHANNEL_LINE_RE = /(linkedin\.com\/|wa\.me\/|whatsapp|wechat|telegram|t\.me\/)/i;
+/** 联系方式上下文行最多保留多少字。 */
+exports.SEARCH_CONTEXT_MAX_CHARS = 160;
+const EMAIL_GLOBAL_RE = /[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const MAILTO_RE = /mailto:([^"'?<>\s)]+)/gi;
+const CHANNEL_URL_RE = /(?:https?:\/\/)?(?:[a-z0-9-]+\.)*(?:linkedin\.com|wa\.me|whatsapp\.com|t\.me|instagram\.com|facebook\.com|twitter\.com|x\.com)\/[^\s"'<>()\]]*/gi;
+const PHONE_GLOBAL_RE = /\+?\d[\d\s().-]{5,}\d/g;
+/** 邮箱形状的误报（图片倍图、静态资源）：`icon@2x.png` 这种不能算邮箱。 */
+const FILE_EXT_TLDS = new Set([
+    "png",
+    "jpg",
+    "jpeg",
+    "gif",
+    "webp",
+    "svg",
+    "ico",
+    "css",
+    "js",
+    "json",
+    "woff",
+    "woff2",
+    "ttf",
+    "avif",
+]);
 function collapse(value) {
     return value.replace(/\s+/g, " ").trim();
 }
@@ -15145,39 +15172,184 @@ function buildSearchApiBody(query, options = {}) {
         need_content: (_b = options.needContent) !== null && _b !== void 0 ? _b : true,
     };
 }
+/** 解码常见 HTML 实体（邮箱常被写成 `&#64;` / `&commat;`）。 */
+function decodeHtmlEntities(text) {
+    return (text !== null && text !== void 0 ? text : "")
+        .replace(/&#(\d+);/g, (_match, code) => {
+        const point = Number(code);
+        return Number.isFinite(point) && point > 0 && point < 0x10ffff
+            ? String.fromCodePoint(point)
+            : "";
+    })
+        .replace(/&#x([0-9a-f]+);/gi, (_match, code) => {
+        const point = Number.parseInt(code, 16);
+        return Number.isFinite(point) && point > 0 && point < 0x10ffff
+            ? String.fromCodePoint(point)
+            : "";
+    })
+        .replace(/&commat;/gi, "@")
+        .replace(/&period;/gi, ".")
+        .replace(/&nbsp;/gi, " ")
+        .replace(/&amp;/gi, "&");
+}
 /**
- * 页面正文里挑出像联系方式的行（邮箱 / 电话 / 领英 / WhatsApp 等渠道），
- * 去重、去掉过长行。用来把「联系页」里的关键信息带进提示词，而不整页塞进去。
+ * 把常见邮箱混淆写法归一回来：`sales [at] acme [dot] com`、`sales(at)acme.com`、
+ * `&#64;` 都变回 `sales@acme.com`。用来做匹配与校验，不改变原文展示。
  */
-function extractContactLines(content) {
-    const out = [];
-    const seen = new Set();
-    for (const rawLine of (content !== null && content !== void 0 ? content : "").split(/\r?\n/)) {
-        const line = collapse(rawLine);
-        if (!line || line.length > 300)
-            continue;
-        if (!EMAIL_LINE_RE.test(line) &&
-            !CHANNEL_LINE_RE.test(line) &&
-            !PHONE_LINE_RE.test(line)) {
-            continue;
+function normalizeContactText(text) {
+    return decodeHtmlEntities(text !== null && text !== void 0 ? text : "")
+        .replace(/\s*[\[\(\{]\s*at\s*[\]\)\}]\s*/gi, "@")
+        .replace(/\s*[\[\(\{]\s*dot\s*[\]\)\}]\s*/gi, ".");
+}
+/** 邮箱形状的字符串是不是文件（`icon@2x.png`）而不是邮箱。 */
+function isFileShapedEmail(value) {
+    var _a, _b;
+    const tld = (_b = (_a = value.split(".").pop()) === null || _a === void 0 ? void 0 : _a.toLowerCase()) !== null && _b !== void 0 ? _b : "";
+    return FILE_EXT_TLDS.has(tld);
+}
+/** 把匹配位置前后的文字拼成一行上下文，截到 `SEARCH_CONTEXT_MAX_CHARS`。 */
+function contextAround(text, start, end) {
+    const before = text.slice(Math.max(0, start - 70), start);
+    const after = text.slice(end, Math.min(text.length, end + 70));
+    const raw = `${before}${text.slice(start, end)}${after}`;
+    const line = collapse(raw).replace(/^[\s,;:|-]+|[\s,;:|-]+$/g, "");
+    if (line.length <= exports.SEARCH_CONTEXT_MAX_CHARS)
+        return line;
+    return line.slice(0, exports.SEARCH_CONTEXT_MAX_CHARS).trim();
+}
+/**
+ * 从 Search API 返回的页面正文里挑出联系方式：邮箱 / 渠道链接 / 电话，
+ * 以及包着它们的上下文行。
+ *
+ * 不能按「行」切：真实页面常常是一整行压缩 HTML、或者整段没有换行；
+ * 所以先解实体 + 拆掉标签 + 归一混淆，再全局匹配。邮箱优先，不会被
+ * 一堆手机号 / 数字挤掉；`icon@2x.png` 这类静态资源不算邮箱。
+ */
+function extractContactHighlights(content) {
+    var _a, _b, _c, _d, _e, _f, _g;
+    const rawContent = content !== null && content !== void 0 ? content : "";
+    const emails = [];
+    const seenEmails = new Set();
+    const addEmail = (value) => {
+        const email = value.trim().replace(/[.,;:]+$/g, "");
+        if (!email || emails.length >= exports.SEARCH_CONTACT_LINES_MAX)
+            return;
+        if (!/^[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(email))
+            return;
+        if (isFileShapedEmail(email))
+            return;
+        const key = email.toLowerCase();
+        if (seenEmails.has(key))
+            return;
+        seenEmails.add(key);
+        emails.push(email);
+    };
+    // mailto: 里的地址在拆标签时会丢，先单独收一遍
+    for (const match of rawContent.matchAll(MAILTO_RE)) {
+        let target = (_a = match[1]) !== null && _a !== void 0 ? _a : "";
+        try {
+            target = decodeURIComponent(target);
         }
-        const key = line.toLowerCase();
-        if (seen.has(key))
+        catch (_h) {
+            // 保持原样
+        }
+        addEmail(decodeHtmlEntities(target));
+    }
+    const noTags = rawContent.replace(/<[^>]*>/g, " ");
+    const normalized = normalizeContactText(noTags);
+    const plain = collapse(normalized);
+    const emailMatches = [];
+    for (const match of plain.matchAll(EMAIL_GLOBAL_RE)) {
+        const value = ((_b = match[0]) !== null && _b !== void 0 ? _b : "").replace(/[.,;:]+$/g, "");
+        addEmail(value);
+        if (!seenEmails.has(value.toLowerCase()))
             continue;
-        seen.add(key);
-        out.push(line);
-        if (out.length >= exports.SEARCH_CONTACT_LINES_MAX)
+        const start = (_c = match.index) !== null && _c !== void 0 ? _c : 0;
+        emailMatches.push({ value, start, end: start + value.length });
+        if (emailMatches.length >= exports.SEARCH_CONTACT_LINES_MAX)
             break;
     }
-    return out;
+    const channels = [];
+    const seenChannels = new Set();
+    const channelMatches = [];
+    for (const match of plain.matchAll(CHANNEL_URL_RE)) {
+        const value = ((_d = match[0]) !== null && _d !== void 0 ? _d : "").replace(/[.,;:]+$/g, "");
+        if (!value || channels.length >= exports.SEARCH_CONTACT_LINES_MAX)
+            continue;
+        const url = normalizeSearchUrl(value);
+        if (!url)
+            continue;
+        const key = url.toLowerCase();
+        if (seenChannels.has(key))
+            continue;
+        seenChannels.add(key);
+        channels.push(url);
+        const start = (_e = match.index) !== null && _e !== void 0 ? _e : 0;
+        channelMatches.push({ value, start, end: start + value.length });
+    }
+    const phones = [];
+    const seenPhones = new Set();
+    for (const match of plain.matchAll(PHONE_GLOBAL_RE)) {
+        if (phones.length >= exports.SEARCH_CONTACT_LINES_MAX)
+            break;
+        const value = collapse((_f = match[0]) !== null && _f !== void 0 ? _f : "");
+        const digits = value.replace(/\D/g, "");
+        if (digits.length < 7 || digits.length > 15)
+            continue;
+        // 纯数字串里夹着 @ 的是邮箱的一部分，不当电话
+        const start = (_g = match.index) !== null && _g !== void 0 ? _g : 0;
+        const around = plain.slice(Math.max(0, start - 1), start + value.length + 1);
+        if (around.includes("@"))
+            continue;
+        if (seenPhones.has(digits))
+            continue;
+        seenPhones.add(digits);
+        phones.push(value);
+    }
+    const lines = [];
+    const seenLines = new Set();
+    const pushLine = (line) => {
+        const key = line.toLowerCase();
+        if (!line || seenLines.has(key))
+            return;
+        if (lines.length >= exports.SEARCH_CONTACT_LINES_MAX)
+            return;
+        seenLines.add(key);
+        lines.push(line);
+    };
+    for (const item of emailMatches) {
+        pushLine(contextAround(plain, item.start, item.end));
+    }
+    for (const item of channelMatches) {
+        pushLine(contextAround(plain, item.start, item.end));
+    }
+    return { emails, phones, channels, lines };
 }
-/** 把一条 Search API 结果拼成提示词用的摘要：`summary`（模型可读）+ 正文里的联系方式行。 */
+/** 把一条 Search API 结果拼成提示词用的摘要：`summary`（模型可读）+ 正文里的联系方式。 */
 function hitSnippetOf(entry) {
     var _a, _b, _c;
-    const summary = collapse((_b = (_a = asString(entry.summary)) !== null && _a !== void 0 ? _a : asString(entry.snippet)) !== null && _b !== void 0 ? _b : "");
+    const summary = collapse((_a = asString(entry.summary)) !== null && _a !== void 0 ? _a : ((_b = asString(entry.snippet)) !== null && _b !== void 0 ? _b : ""));
     const content = (_c = asString(entry.content)) !== null && _c !== void 0 ? _c : "";
-    const lines = extractContactLines(content).filter((line) => !summary.includes(line));
-    const parts = [summary, ...lines].filter((part) => part !== "");
+    const highlights = extractContactHighlights(content);
+    const parts = [];
+    // summary 先给模型看到上下文，但封顶留给联系方式的预算
+    if (summary)
+        parts.push(summary.slice(0, exports.SEARCH_SUMMARY_MAX_CHARS));
+    const lineText = highlights.lines.join(" | ");
+    // 只有 mailto 没有可见文字、或上下文行没包住的邮箱 / 渠道 / 电话，单独补上
+    const extra = [];
+    for (const value of [
+        ...highlights.emails,
+        ...highlights.channels,
+        ...highlights.phones,
+    ]) {
+        if (!lineText.includes(value) && !extra.includes(value))
+            extra.push(value);
+    }
+    const contactParts = [...highlights.lines, ...extra];
+    if (contactParts.length > 0) {
+        parts.push(`页面上的联系方式：${contactParts.join(" | ")}`);
+    }
     return parts.join("\n").slice(0, exports.SEARCH_SNIPPET_MAX_CHARS);
 }
 /**

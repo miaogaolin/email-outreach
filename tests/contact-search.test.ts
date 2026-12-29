@@ -21,10 +21,12 @@ import {
 	buildSearchApiBody,
 	buildSearchEndpoint,
 	buildSearchQueries,
-	extractContactLines,
+	decodeHtmlEntities,
+	extractContactHighlights,
 	formatSearchMaterial,
 	isRetryableSearchStatus,
 	mergeSearchHits,
+	normalizeContactText,
 	normalizeSearchUrl,
 	parseSearchResults,
 	searchErrorMessage,
@@ -114,27 +116,118 @@ test("buildSearchApiBody：text + count + need_content", () => {
 	assertEqual(buildSearchApiBody("x", { count: 0 }).count, 1, "count 最小 1");
 });
 
-test("extractContactLines：只挑邮箱 / 电话 / 渠道行，去重且有上限", () => {
-	const lines = extractContactLines(
-		[
-			"Welcome to Acme Gloves",
-			"Sales: sales@acme-gloves.com",
-			"Tel: +1 555 010 0199",
-			"https://www.linkedin.com/in/janedoe",
-			"sales@acme-gloves.com",
-			"x".repeat(400) + " a@b.com",
-		].join("\n"),
-	);
-	assert(lines.some((line) => line.includes("sales@acme-gloves.com")), "保留邮箱行");
-	assert(lines.some((line) => line.includes("+1 555 010 0199")), "保留电话行");
-	assert(lines.some((line) => line.includes("linkedin.com")), "保留渠道链接行");
-	assert(!lines.some((line) => line.includes("Welcome")), "普通正文不要");
+test("decodeHtmlEntities / normalizeContactText：HTML 实体与 [at]/[dot] 混淆写法", () => {
+	assertEqual(decodeHtmlEntities("sales&#64;acme-gloves.com"), "sales@acme-gloves.com", "解数字实体");
+	assertEqual(decodeHtmlEntities("sales&commat;acme&#46;com"), "sales@acme.com", "解命名实体");
 	assertEqual(
-		lines.filter((line) => line === "sales@acme-gloves.com").length,
-		1,
-		"重复行只留一条",
+		normalizeContactText("sales [at] acme-gloves [dot] com"),
+		"sales@acme-gloves.com",
+		"[at] / [dot] 归一",
 	);
-	assert(!lines.some((line) => line.length > 300), "过长行丢弃");
+	assertEqual(
+		normalizeContactText("sales(at)acme-gloves.com"),
+		"sales@acme-gloves.com",
+		"(at) 归一",
+	);
+	assertEqual(
+		normalizeContactText("jane.doe at acme dot com"),
+		"jane.doe at acme dot com",
+		"无括号的 at/dot 不乱改",
+	);
+});
+
+test("extractContactHighlights：一整行压缩 HTML 也能把邮箱挖出来", () => {
+	const html =
+		'<html><body><nav>Home About</nav><div class="team"><h3>Jane Doe — Purchasing Manager</h3>' +
+		'<p>Email: <a href="mailto:jane.doe@acme-gloves.com?subject=hi">jane.doe@acme-gloves.com</a></p>' +
+		'<p>Sales: sales@acme-gloves.com, Tel: +1 555 010 0199</p>' +
+		'<img src="icon@2x.png"><p>https://www.linkedin.com/in/janedoe</p>' +
+		"</div></body></html>";
+	const highlights = extractContactHighlights(html);
+	assert(
+		highlights.emails.includes("jane.doe@acme-gloves.com"),
+		`mailto 里的邮箱要抽到：${JSON.stringify(highlights.emails)}`,
+	);
+	assert(highlights.emails.includes("sales@acme-gloves.com"), "正文里的邮箱也要抽到");
+	assert(
+		!highlights.emails.some((email) => email.endsWith(".png")),
+		"icon@2x.png 这种静态资源不能当邮箱",
+	);
+	assert(
+		highlights.channels.some((url) => url.includes("linkedin.com/in/janedoe")),
+		"LinkedIn 链接要抽到",
+	);
+	assert(highlights.phones.some((phone) => phone.includes("555 010 0199")), "电话要抽到");
+	const janeLine = highlights.lines.find((line) => line.includes("jane.doe@acme-gloves.com"));
+	assert(janeLine, "要带出邮箱的上下文行");
+	assert(janeLine!.includes("Jane Doe") || janeLine!.includes("Email"), "上下文带上姓名 / 标签");
+});
+
+test("extractContactHighlights：先抄邮箱，不被一堆号码挤掉；混淆写法归一", () => {
+	const content = [
+		"传真 111 222 3334",
+		"电话 222 333 4445",
+		"电话 333 444 5556",
+		"电话 444 555 6667",
+		"电话 555 666 7778",
+		"电话 666 777 8889",
+		"电话 777 888 9990",
+		"电话 888 999 0001",
+		"电话 999 000 1112",
+		"采购：sales [at] acme-gloves [dot] com",
+	].join("\n");
+	const highlights = extractContactHighlights(content);
+	assertEqual(highlights.emails, ["sales@acme-gloves.com"], "邮箱归一并能抽到");
+	assert(
+		highlights.lines.some((line) => line.includes("sales@acme-gloves.com")),
+		"上下文行包含归一后的邮箱",
+	);
+	assert(highlights.phones.length <= 8, "电话条数有上限");
+	// 邮箱不能出现在电话里（避免 +1 555… 把邮箱拆碎）
+	assert(
+		!highlights.phones.some((phone) => phone.includes("@")),
+		"电话里不能带 @",
+	);
+});
+
+test("parseSearchResults：summary 很长时也要保留联系方式行", () => {
+	const longSummary = "很长的摘要".repeat(200);
+	const parsed = parseSearchResults({
+		type: "text",
+		results: [
+			{
+				url: "https://acme-gloves.com/contact",
+				title: "Contact",
+				summary: longSummary,
+				content:
+					'<div>Sales team: <a href="mailto:sales@acme-gloves.com">mail us</a></div>',
+			},
+		],
+	});
+	assertEqual(parsed.hits.length, 1, "解析出一条来源");
+	assert(
+		parsed.hits[0]!.snippet.includes("sales@acme-gloves.com"),
+		"长 summary 不能把联系方式行截掉",
+	);
+});
+
+test("parseSearchResults：只有 mailto（页面上没写明文邮箱）也要带上邮箱", () => {
+	const parsed = parseSearchResults({
+		type: "text",
+		results: [
+			{
+				url: "https://acme-gloves.com/contact",
+				title: "Contact",
+				summary: "Contact our sales team via the email button.",
+				content:
+					'<a class="btn" href="mailto:sales@acme-gloves.com?subject=Inquiry">Email us</a>',
+			},
+		],
+	});
+	assert(
+		parsed.hits[0]!.snippet.includes("sales@acme-gloves.com"),
+		`mailto 邮箱要进摘要：${parsed.hits[0]!.snippet}`,
+	);
 });
 
 test("parseSearchResults：读 results，summary 优先 + 正文里的联系方式行，丢非法/重复 URL", () => {
@@ -584,6 +677,32 @@ test("relocateContact / findExistingOwner：按 line+raw、邮箱、姓名重新
 		phones: [],
 	});
 	assertEqual(none, null, "没有命中就是新联系人");
+});
+
+test("validateContactSearchResult：粘贴内容里是混淆写法时，AI 归一的邮箱也算真实", () => {
+	const contacts = contactsOf();
+	const result = validateContactSearchResult(
+		{
+			contacts: [
+				{
+					name: "New Buyer",
+					role: "Buyer",
+					emails: ["buyer@acme-gloves.com"],
+					phones: [],
+					links: [],
+				},
+			],
+			updates: [],
+		},
+		{
+			contacts,
+			material: "联系页写着：采购 buyer [at] acme-gloves [dot] com",
+		},
+	);
+	assert(
+		result.ok && result.contacts.length === 1,
+		`混淆写法归一后应通过校验：${result.warnings.join("；")}`,
+	);
 });
 
 test("小工具：normalizePhone / phoneTagsForChannel / linkKey", () => {

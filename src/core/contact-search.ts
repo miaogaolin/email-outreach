@@ -10,7 +10,7 @@ import {
 import { canonicalContactName, contactNameKind } from "./contact-name";
 import { emailStatusOf, isDepartedContact } from "./contact-parser";
 import { isInvalidStatus } from "./contact-status";
-import { normalizeSearchUrl } from "./web-search";
+import { normalizeContactText, normalizeSearchUrl } from "./web-search";
 import type { Contact } from "./types";
 
 /**
@@ -189,10 +189,13 @@ function materialIndex(material: string): {
 	digits: string;
 	compact: string;
 } {
-	const lower = (material ?? "").toLowerCase();
+	// 	材料里可能把邮箱写成 sales [at] acme [dot] com 或被 HTML 实体转义，
+	// 归一后再比，否则 AI 把它写回正常邮箱会被当成编造丢掉
+	const normalized = normalizeContactText(material ?? "");
+	const lower = normalized.toLowerCase();
 	return {
 		lower,
-		digits: (material ?? "").replace(/\D/g, ""),
+		digits: normalized.replace(/\D/g, ""),
 		// 材料里可能只写域名 / 不带协议，统一去掉协议与 www 便于比对
 		compact: lower
 			.replace(/https?:\/\//g, "")
