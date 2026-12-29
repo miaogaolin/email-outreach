@@ -30,6 +30,7 @@ import {
 	normalizeSearchUrl,
 	parseSearchResults,
 	searchErrorMessage,
+	stripLooseContacts,
 	websiteDomain,
 } from "../src/core/web-search";
 import { findWebsiteInFrontmatter } from "../src/core/website";
@@ -702,6 +703,125 @@ test("validateContactSearchResult：粘贴内容里是混淆写法时，AI 归�
 	assert(
 		result.ok && result.contacts.length === 1,
 		`混淆写法归一后应通过校验：${result.warnings.join("；")}`,
+	);
+});
+
+test("stripLooseContacts：把写在备注里的邮箱 / 电话 / 链接拆出来并清掉残留标签", () => {
+	const stray = stripLooseContacts(
+		"主要联系人 · Email: jane.doe@acme-gloves.com Tel: +1 555 010 0199 https://www.linkedin.com/in/janedoe",
+	);
+	assertEqual(stray.emails, ["jane.doe@acme-gloves.com"], "邮箱拆出来");
+	assertEqual(stray.phones, ["+1 555 010 0199"], "电话拆出来");
+	assert(
+		stray.urls.some((url) => url.includes("linkedin.com/in/janedoe")),
+		"链接拆出来",
+	);
+	assertEqual(stray.text, "主要联系人", "剩下的才是备注");
+	assertEqual(stripLooseContacts("邮箱：").text, "", "只剩标签词时清空");
+	assertEqual(
+		stripLooseContacts("采购 buyer [at] acme-gloves [dot] com").emails[0],
+		"buyer@acme-gloves.com",
+		"混淆写法也能拆出来",
+	);
+});
+
+test("validateContactSearchResult：邮箱写进 note / name 时挖回来，不当备注写进首行", () => {
+	const contacts = contactsOf();
+	const result = validateContactSearchResult(
+		{
+			contacts: [
+				{
+					name: "Jane Doe <jane.doe@acme-gloves.com>",
+					role: "采购总监",
+					note: "负责北美采购 Email: buyer@acme-gloves.com Tel: +1 555 0199",
+					emails: [],
+					phones: [],
+					links: [],
+				},
+			],
+			updates: [],
+		},
+		{ contacts, material: MATERIAL },
+	);
+	assert(result.ok, `校验应通过：${result.errors.join("；")}`);
+	const candidate = result.contacts[0]!;
+	assertEqual(candidate.name, "Jane Doe", "姓名里的邮箱要拆掉");
+	assert(
+		candidate.emails.includes("jane.doe@acme-gloves.com"),
+		"emails 数组为空时要从 name 里溶邮箱",
+	);
+	assert(
+		candidate.emails.includes("buyer@acme-gloves.com") === false,
+		"材料里没有的邮箱仍然丢弃",
+	);
+	assert(
+		!candidate.note.includes("jane@") && !candidate.note.includes("@"),
+		`备注里不能再带邮箱：${candidate.note}`,
+	);
+	assert(!candidate.note.includes("555 0199"), "备注里不能再带电话");
+	assert(
+		candidate.note.includes("负责北美采购"),
+		"备注里真正的说明要保留",
+	);
+	const draft = candidateToDraft(candidate);
+	assert(
+		draft.emails.some((row) => row.value === "jane.doe@acme-gloves.com"),
+		"草稿有独立邮箱行",
+	);
+	const appended = appendContactToContent(NOTE, draft);
+	assert(appended.ok, `追加成功：${appended.error ?? ""}`);
+	const written = parseContacts(appended.content).contacts.find((item) =>
+		item.emails.includes("jane.doe@acme-gloves.com"),
+	)!;
+	assert(written, "写入后能解析出邮箱");
+	assertEqual(written.emails, ["jane.doe@acme-gloves.com"], "邮箱成了独立一行");
+	assert(!written.raw.includes("@"), "首行备注里不能出现邮箱");
+});
+
+test("validateContactSearchResult：update 的备注里带了邮箱也能挤回 emails，且名字 / 邮箱为对象写法时容错", () => {
+	const contacts = contactsOf();
+	const result = validateContactSearchResult(
+		{
+			contacts: [
+				{
+					name: "New Buyer",
+					role: "Buyer",
+					emails: [{ email: "info@acme-gloves.com" }],
+					phones: [],
+					links: [{ url: "https://www.linkedin.com/in/janedoe" }],
+				},
+			],
+			updates: [
+				{
+					contact_id: "C1",
+					note: "采购 jane.doe@acme-gloves.com",
+				},
+			],
+		},
+		{ contacts, material: MATERIAL },
+	);
+	assert(result.ok, `校验应通过：${result.errors.join("；")}`);
+	assertEqual(
+		result.contacts[0]!.emails,
+		["info@acme-gloves.com"],
+		"对象写法的邮箱也能读出来",
+	);
+	assertEqual(
+		result.contacts[0]!.links,
+		["https://www.linkedin.com/in/janedoe"],
+		"对象写法的链接也能读出来",
+	);
+	const update = result.updates[0]!;
+	assertEqual(update.emails, ["jane.doe@acme-gloves.com"], "更新备注里的邮箱挤回 emails");
+	assertEqual(update.note, "采购", "备注清掉邮箱");
+	const proposals = buildContactSearchProposals(result, contacts);
+	const janeUpdate = proposals.find(
+		(item) => item.kind === "update" && item.contactId === "C1",
+	)!;
+	assert(janeUpdate, "C1 应该有更新提案");
+	assert(
+		janeUpdate.changes.includes("+ 邮箱 jane.doe@acme-gloves.com"),
+		"更新提案里能看到新增邮箱",
 	);
 });
 

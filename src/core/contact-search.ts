@@ -10,7 +10,11 @@ import {
 import { canonicalContactName, contactNameKind } from "./contact-name";
 import { emailStatusOf, isDepartedContact } from "./contact-parser";
 import { isInvalidStatus } from "./contact-status";
-import { normalizeContactText, normalizeSearchUrl } from "./web-search";
+import {
+	normalizeContactText,
+	normalizeSearchUrl,
+	stripLooseContacts,
+} from "./web-search";
 import type { Contact } from "./types";
 
 /**
@@ -35,6 +39,8 @@ export const MAX_CANDIDATE_LINKS = 5;
 export const MAX_CANDIDATE_SOURCES = 3;
 /** 证据片段最多保留多少字。 */
 export const MAX_EVIDENCE_CHARS = 300;
+/** 备注最多保留多少字（多余的当噪音丢掉）。 */
+export const MAX_NOTE_CHARS = 200;
 /** 「你自己找到的内容」文本框最多接受多少字。 */
 export const USER_TEXT_MAX_CHARS = 20000;
 
@@ -125,13 +131,6 @@ function asString(value: unknown): string | null {
 	if (typeof value !== "string") return null;
 	const trimmed = value.trim();
 	return trimmed === "" ? null : trimmed;
-}
-
-function stringList(value: unknown): string[] {
-	if (!Array.isArray(value)) return [];
-	return value
-		.map((item) => (typeof item === "string" ? item.trim() : ""))
-		.filter((item) => item !== "");
 }
 
 function collapse(value: string): string {
@@ -225,6 +224,52 @@ function materialProbe(material: string): MaterialProbe {
 	};
 }
 
+/** 数组里的字符串项；容忍模型把对象塞进数组（`{email}` / `{url}` / `{value}`）。 */
+function valueList(value: unknown, keys: string[]): string[] {
+	if (!Array.isArray(value)) return [];
+	const out: string[] = [];
+	for (const item of value) {
+		if (typeof item === "string") {
+			const trimmed = item.trim();
+			if (trimmed) out.push(trimmed);
+			continue;
+		}
+		if (!isRecord(item)) continue;
+		for (const key of keys) {
+			const text = asString(item[key]);
+			if (text) {
+				out.push(text);
+				break;
+			}
+		}
+	}
+	return out;
+}
+
+/** note 去掉联系方式后只剩这些标签词时就当没有备注。 */
+const NOTE_LABEL_ONLY = new Set([
+	"邮箱",
+	"邮件",
+	"email",
+	"e-mail",
+	"mail",
+	"电话",
+	"tel",
+	"phone",
+	"mobile",
+	"联系电话",
+	"传真",
+	"fax",
+	"网址",
+	"网站",
+	"website",
+	"web",
+	"linkedin",
+	"whatsapp",
+	"联系方式",
+	"contact",
+]);
+
 interface FieldReadResult {
 	emails: string[];
 	phones: SearchCandidatePhone[];
@@ -233,99 +278,149 @@ interface FieldReadResult {
 	evidence: string;
 }
 
-/** 读取并清洗一条候选的邮箱 / 电话 / 链接 / 来源 / 证据（只保留材料里出现过的）。 */
-function readFields(
-	entry: Record<string, unknown>,
+/** 逐项清洗并追加邮箱 / 电话 / 链接（只保留材料里出现过的），带条数上限。 */
+interface FieldReader {
+	result: FieldReadResult;
+	addEmail: (raw: string) => void;
+	addPhone: (raw: string, channel?: string | null) => void;
+	addLink: (raw: string) => void;
+}
+
+function createFieldReader(
 	field: string,
 	probe: MaterialProbe,
 	warnings: string[],
-): FieldReadResult {
-	const emails: string[] = [];
+): FieldReader {
+	const result: FieldReadResult = {
+		emails: [],
+		phones: [],
+		links: [],
+		sources: [],
+		evidence: "",
+	};
 	const seenEmails = new Set<string>();
-	for (const raw of stringList(entry.emails)) {
-		if (emails.length >= MAX_CANDIDATE_EMAILS) {
+	const seenPhones = new Set<string>();
+	const seenLinks = new Set<string>();
+
+	const addEmail = (raw: string): void => {
+		const email = raw.trim().replace(/[.,;:]+$/g, "");
+		if (!email) return;
+		if (result.emails.length >= MAX_CANDIDATE_EMAILS) {
 			warnings.push(`${field}.emails：超过 ${MAX_CANDIDATE_EMAILS} 个，多余的已忽略`);
-			break;
+			return;
 		}
-		const email = raw.trim();
 		if (!isValidEmail(email)) {
 			warnings.push(`${field}.emails：邮箱格式不合法，已丢弃：${email}`);
-			continue;
+			return;
 		}
 		const key = email.toLowerCase();
-		if (seenEmails.has(key)) continue;
+		if (seenEmails.has(key)) return;
 		if (!probe.hasEmail(email)) {
 			warnings.push(`${field}.emails：材料里找不到这个邮箱，已丢弃：${email}`);
-			continue;
+			return;
 		}
 		seenEmails.add(key);
-		emails.push(email);
-	}
+		result.emails.push(email);
+	};
 
-	const phones: SearchCandidatePhone[] = [];
-	const seenPhones = new Set<string>();
-	const rawPhones = Array.isArray(entry.phones) ? entry.phones : [];
-	for (const item of rawPhones) {
-		if (phones.length >= MAX_CANDIDATE_PHONES) {
+	const addPhone = (raw: string, channel: string | null = null): void => {
+		if (result.phones.length >= MAX_CANDIDATE_PHONES) {
 			warnings.push(`${field}.phones：超过 ${MAX_CANDIDATE_PHONES} 个，多余的已忽略`);
-			break;
+			return;
 		}
-		const row = isRecord(item)
-			? { value: asString(item.value) ?? asString(item.phone) ?? "", channel: asString(item.channel) }
-			: { value: asString(item) ?? "", channel: null };
-		const value = normalizePhone(row.value);
+		const value = normalizePhone(raw);
 		if (!value) {
-			warnings.push(`${field}.phones：电话不合法，已丢弃：${row.value || "（空）"}`);
-			continue;
+			warnings.push(`${field}.phones：电话不合法，已丢弃：${raw || "（空）"}`);
+			return;
 		}
 		const digits = phoneDigits(value);
-		if (seenPhones.has(digits)) continue;
+		if (seenPhones.has(digits)) return;
 		if (!probe.hasPhone(value)) {
 			warnings.push(`${field}.phones：材料里找不到这个电话，已丢弃：${value}`);
-			continue;
+			return;
 		}
 		seenPhones.add(digits);
-		phones.push({ value, channel: row.channel });
-	}
+		result.phones.push({ value, channel });
+	};
 
-	const links: string[] = [];
-	const seenLinks = new Set<string>();
-	for (const raw of stringList(entry.links)) {
-		if (links.length >= MAX_CANDIDATE_LINKS) {
+	const addLink = (raw: string): void => {
+		if (result.links.length >= MAX_CANDIDATE_LINKS) {
 			warnings.push(`${field}.links：超过 ${MAX_CANDIDATE_LINKS} 个，多余的已忽略`);
-			break;
+			return;
 		}
 		const url = normalizeSearchUrl(raw);
 		if (!url) {
 			warnings.push(`${field}.links：链接必须是 http(s) 地址，已丢弃：${raw}`);
-			continue;
+			return;
 		}
 		const key = linkKey(url);
-		if (!key || seenLinks.has(key)) continue;
+		if (!key || seenLinks.has(key)) return;
 		if (!probe.hasLink(url)) {
 			warnings.push(`${field}.links：材料里找不到这个链接，已丢弃：${url}`);
-			continue;
+			return;
 		}
 		seenLinks.add(key);
-		links.push(url);
+		result.links.push(url);
+	};
+
+	return { result, addEmail, addPhone, addLink };
+}
+
+/** 读取并清洗一条候选的邮箱 / 电话 / 链接 / 来源 / 证据（只保留材料里出现过的）。 */
+function readFields(
+	entry: Record<string, unknown>,
+	reader: FieldReader,
+): void {
+	for (const raw of valueList(entry.emails, ["email", "value", "address"])) {
+		reader.addEmail(raw);
+	}
+	const rawPhones = Array.isArray(entry.phones) ? entry.phones : [];
+	for (const item of rawPhones) {
+		if (isRecord(item)) {
+			reader.addPhone(
+				asString(item.value) ?? asString(item.phone) ?? "",
+				asString(item.channel),
+			);
+		} else {
+			reader.addPhone(asString(item) ?? "", null);
+		}
+	}
+	for (const raw of valueList(entry.links, ["url", "value", "link"])) {
+		reader.addLink(raw);
 	}
 
 	const sources: string[] = [];
 	const seenSources = new Set<string>();
-	for (const raw of stringList(entry.sources)) {
+	for (const raw of valueList(entry.sources, ["url", "value"])) {
 		if (sources.length >= MAX_CANDIDATE_SOURCES) break;
 		const url = normalizeSearchUrl(raw);
 		if (!url || seenSources.has(url)) continue;
 		seenSources.add(url);
 		sources.push(url);
 	}
-
-	const evidence = collapse(asString(entry.evidence) ?? "").slice(
+	reader.result.sources = sources;
+	reader.result.evidence = collapse(asString(entry.evidence) ?? "").slice(
 		0,
 		MAX_EVIDENCE_CHARS,
 	);
+}
 
-	return { emails, phones, links, sources, evidence };
+/**
+ * 把模型写错位置的邮箱 / 电话 / 链接从 `name`、`note` 里挪回对应字段，
+ * 并清掉残留的“邮箱：”之类标签。不这么做的话邮箱会被当成备注写进联系人首行。
+ */
+function absorbStrayContacts(
+	text: string,
+	reader: FieldReader,
+): string {
+	const stray = stripLooseContacts(text);
+	for (const email of stray.emails) reader.addEmail(email);
+	for (const phone of stray.phones) reader.addPhone(phone, null);
+	for (const url of stray.urls) reader.addLink(url);
+	const cleaned = stray.text.trim();
+	if (!cleaned) return "";
+	if (NOTE_LABEL_ONLY.has(cleaned.toLowerCase())) return "";
+	return cleaned;
 }
 
 function candidateFromEntry(
@@ -334,7 +429,14 @@ function candidateFromEntry(
 	probe: MaterialProbe,
 	warnings: string[],
 ): SearchCandidate | null {
-	const fields = readFields(entry, field, probe, warnings);
+	const reader = createFieldReader(field, probe, warnings);
+	readFields(entry, reader);
+	const name = absorbStrayContacts(asString(entry.name) ?? "", reader);
+	const note = absorbStrayContacts(
+		collapse(asString(entry.note) ?? ""),
+		reader,
+	);
+	const fields = reader.result;
 	if (
 		fields.emails.length === 0 &&
 		fields.phones.length === 0 &&
@@ -343,11 +445,10 @@ function candidateFromEntry(
 		warnings.push(`${field}：材料里找不到任何可验证的邮箱/电话/链接，已跳过`);
 		return null;
 	}
-	const rawName = asString(entry.name) ?? "";
 	return {
-		name: canonicalContactName(rawName),
+		name: canonicalContactName(name),
 		role: asString(entry.role),
-		note: collapse(asString(entry.note) ?? ""),
+		note: note.slice(0, MAX_NOTE_CHARS),
 		emails: fields.emails,
 		phones: fields.phones,
 		links: fields.links,
@@ -447,12 +548,19 @@ export function validateContactSearchResult(
 			warnings.push(`${field}.contact_id：${contactId} 备注含「离职」，不更新`);
 			return;
 		}
-		const fields = readFields(entry, field, probe, warnings);
+		const reader = createFieldReader(field, probe, warnings);
+		readFields(entry, reader);
+		const name = absorbStrayContacts(asString(entry.name) ?? "", reader);
+		const note = absorbStrayContacts(
+			collapse(asString(entry.note) ?? ""),
+			reader,
+		);
+		const fields = reader.result;
 		const update: SearchUpdateInput = {
 			contactId,
-			name: asString(entry.name),
+			name: name || null,
 			role: asString(entry.role),
-			note: collapse(asString(entry.note) ?? ""),
+			note: note.slice(0, MAX_NOTE_CHARS),
 			emails: fields.emails,
 			phones: fields.phones,
 			links: fields.links,

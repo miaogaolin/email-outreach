@@ -175,9 +175,117 @@ export function normalizeContactText(text: string): string {
 }
 
 /** 邮箱形状的字符串是不是文件（`icon@2x.png`）而不是邮箱。 */
-function isFileShapedEmail(value: string): boolean {
+export function isFileShapedEmail(value: string): boolean {
 	const tld = value.split(".").pop()?.toLowerCase() ?? "";
 	return FILE_EXT_TLDS.has(tld);
+}
+
+const URL_ANY_RE = /https?:\/\/[^\s"'<>)\]]+/gi;
+
+export interface LooseContacts {
+	/** 去掉邮箱 / 电话 / 链接后的剩余文字。 */
+	text: string;
+	emails: string[];
+	phones: string[];
+	urls: string[];
+}
+
+/** 摘走联系方式后剩下的孤立标签词（`邮箱：`、`Tel:` 这类）。 */
+const CONTACT_LABEL_WORD =
+	"(?:邮箱|邮件|e-?mail|mail|电话|手机|tel|phone|mobile|传真|fax|网址|网站|website|web|whatsapp|linkedin|联系方式|contact)";
+const DATE_LIKE_RE = /^(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2}$/;
+
+function isLikelyDate(value: string): boolean {
+	const text = collapse(value);
+	if (DATE_LIKE_RE.test(text)) return true;
+	// 20250601 这种连写日期不是电话
+	const digits = text.replace(/\D/g, "");
+	return /^\d{8}$/.test(digits) && /^(19|20)\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])$/.test(digits);
+}
+
+function cleanResidualLabels(text: string): string {
+	let out = text;
+	const withColon = new RegExp(`${CONTACT_LABEL_WORD}\\s*[:：]`, "gi");
+	const atEdge = new RegExp(
+		`(^|[\\s·•|,，;；/\\\\-])${CONTACT_LABEL_WORD}(?=$|[\\s·•|,，;；/\\\\-])`,
+		"gi",
+	);
+	for (let i = 0; i < 4; i++) {
+		const before = out;
+		out = out.replace(withColon, " ");
+		out = out.replace(atEdge, "$1 ");
+		if (out === before) break;
+	}
+	return out;
+}
+
+/**
+ * 从一段自由文本里把邮箱 / 电话 / 链接拆出来（用于把写错位置的邮箱从 `name` 或
+ * `note` 里挪回对应字段）。混淆写法 `name [at] host [dot] com` 会归一成正常邮箱。
+ */
+export function stripLooseContacts(text: string): LooseContacts {
+	const source = normalizeContactText(text ?? "");
+	let rest = source;
+	const emails: string[] = [];
+	const phones: string[] = [];
+	const urls: string[] = [];
+	const seenEmails = new Set<string>();
+	const seenPhones = new Set<string>();
+	const seenUrls = new Set<string>();
+
+	const takeUrls = (match: string): string => {
+		const cleaned = match.replace(/[.,;:]+$/g, "");
+		const url = normalizeSearchUrl(cleaned);
+		if (!url) return match;
+		if (!seenUrls.has(url.toLowerCase())) {
+			seenUrls.add(url.toLowerCase());
+			urls.push(url);
+		}
+		return " ";
+	};
+	rest = rest.replace(URL_ANY_RE, takeUrls);
+	rest = rest.replace(CHANNEL_URL_RE, takeUrls);
+
+	rest = rest.replace(EMAIL_GLOBAL_RE, (match) => {
+		const cleaned = match.replace(/[.,;:]+$/g, "");
+		if (!/^[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(cleaned)) {
+			return match;
+		}
+		if (isFileShapedEmail(cleaned)) return match;
+		const key = cleaned.toLowerCase();
+		if (!seenEmails.has(key)) {
+			seenEmails.add(key);
+			emails.push(cleaned);
+		}
+		return " ";
+	});
+
+	rest = rest.replace(PHONE_GLOBAL_RE, (match, offset: number, whole: string) => {
+		const value = collapse(match);
+		if (isLikelyDate(value)) return match;
+		const digits = value.replace(/\D/g, "");
+		if (digits.length < 7 || digits.length > 15) return match;
+		const around = whole.slice(Math.max(0, offset - 1), offset + match.length + 1);
+		if (around.includes("@")) return match;
+		if (!seenPhones.has(digits)) {
+			seenPhones.add(digits);
+			phones.push(value);
+		}
+		return " ";
+	});
+
+	let cleanedText = cleanResidualLabels(rest);
+	// 邮箱从 `<a@b.com>` / `(a@b.com)` 里摘走后剩下的空括号
+	cleanedText = cleanedText
+		.replace(/<\s*>/g, " ")
+		.replace(/\(\s*\)/g, " ")
+		.replace(/（\s*）/g, " ")
+		.replace(/\[\s*\]/g, " ")
+		.replace(/\{\s*\}/g, " ");
+	cleanedText = collapse(cleanedText)
+		.replace(/^[\s:：,，;；|·•\-—/\\]+/, "")
+		.replace(/[\s:：,，;；|·•\-—/\\]+$/, "");
+	return { text: cleanedText, emails, phones, urls };
 }
 
 export interface SearchHighlights {
@@ -271,6 +379,7 @@ export function extractContactHighlights(content: string): SearchHighlights {
 	for (const match of plain.matchAll(PHONE_GLOBAL_RE)) {
 		if (phones.length >= SEARCH_CONTACT_LINES_MAX) break;
 		const value = collapse(match[0] ?? "");
+		if (isLikelyDate(value)) continue;
 		const digits = value.replace(/\D/g, "");
 		if (digits.length < 7 || digits.length > 15) continue;
 		// 纯数字串里夹着 @ 的是邮箱的一部分，不当电话

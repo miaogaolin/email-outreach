@@ -7744,7 +7744,7 @@ function findContactByEmail(contacts, email, contactRaw) {
 __modules["src/core/contact-search.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.USER_TEXT_MAX_CHARS = exports.MAX_EVIDENCE_CHARS = exports.MAX_CANDIDATE_SOURCES = exports.MAX_CANDIDATE_LINKS = exports.MAX_CANDIDATE_PHONES = exports.MAX_CANDIDATE_EMAILS = exports.MAX_SEARCH_UPDATES = exports.MAX_SEARCH_CONTACTS = void 0;
+exports.USER_TEXT_MAX_CHARS = exports.MAX_NOTE_CHARS = exports.MAX_EVIDENCE_CHARS = exports.MAX_CANDIDATE_SOURCES = exports.MAX_CANDIDATE_LINKS = exports.MAX_CANDIDATE_PHONES = exports.MAX_CANDIDATE_EMAILS = exports.MAX_SEARCH_UPDATES = exports.MAX_SEARCH_CONTACTS = void 0;
 exports.phoneDigits = phoneDigits;
 exports.normalizePhone = normalizePhone;
 exports.linkKey = linkKey;
@@ -7785,6 +7785,8 @@ exports.MAX_CANDIDATE_LINKS = 5;
 exports.MAX_CANDIDATE_SOURCES = 3;
 /** 证据片段最多保留多少字。 */
 exports.MAX_EVIDENCE_CHARS = 300;
+/** 备注最多保留多少字（多余的当噪音丢掉）。 */
+exports.MAX_NOTE_CHARS = 200;
 /** 「你自己找到的内容」文本框最多接受多少字。 */
 exports.USER_TEXT_MAX_CHARS = 20000;
 const PHONE_RE = /\+?\d[\d\s().-]{4,}\d/;
@@ -7805,13 +7807,6 @@ function asString(value) {
         return null;
     const trimmed = value.trim();
     return trimmed === "" ? null : trimmed;
-}
-function stringList(value) {
-    if (!Array.isArray(value))
-        return [];
-    return value
-        .map((item) => (typeof item === "string" ? item.trim() : ""))
-        .filter((item) => item !== "");
 }
 function collapse(value) {
     return value.replace(/\s+/g, " ").trim();
@@ -7890,82 +7885,149 @@ function materialProbe(material) {
         },
     };
 }
-/** 读取并清洗一条候选的邮箱 / 电话 / 链接 / 来源 / 证据（只保留材料里出现过的）。 */
-function readFields(entry, field, probe, warnings) {
-    var _a, _b, _c, _d;
-    const emails = [];
-    const seenEmails = new Set();
-    for (const raw of stringList(entry.emails)) {
-        if (emails.length >= exports.MAX_CANDIDATE_EMAILS) {
-            warnings.push(`${field}.emails：超过 ${exports.MAX_CANDIDATE_EMAILS} 个，多余的已忽略`);
-            break;
+/** 数组里的字符串项；容忍模型把对象塞进数组（`{email}` / `{url}` / `{value}`）。 */
+function valueList(value, keys) {
+    if (!Array.isArray(value))
+        return [];
+    const out = [];
+    for (const item of value) {
+        if (typeof item === "string") {
+            const trimmed = item.trim();
+            if (trimmed)
+                out.push(trimmed);
+            continue;
         }
-        const email = raw.trim();
+        if (!isRecord(item))
+            continue;
+        for (const key of keys) {
+            const text = asString(item[key]);
+            if (text) {
+                out.push(text);
+                break;
+            }
+        }
+    }
+    return out;
+}
+/** note 去掉联系方式后只剩这些标签词时就当没有备注。 */
+const NOTE_LABEL_ONLY = new Set([
+    "邮箱",
+    "邮件",
+    "email",
+    "e-mail",
+    "mail",
+    "电话",
+    "tel",
+    "phone",
+    "mobile",
+    "联系电话",
+    "传真",
+    "fax",
+    "网址",
+    "网站",
+    "website",
+    "web",
+    "linkedin",
+    "whatsapp",
+    "联系方式",
+    "contact",
+]);
+function createFieldReader(field, probe, warnings) {
+    const result = {
+        emails: [],
+        phones: [],
+        links: [],
+        sources: [],
+        evidence: "",
+    };
+    const seenEmails = new Set();
+    const seenPhones = new Set();
+    const seenLinks = new Set();
+    const addEmail = (raw) => {
+        const email = raw.trim().replace(/[.,;:]+$/g, "");
+        if (!email)
+            return;
+        if (result.emails.length >= exports.MAX_CANDIDATE_EMAILS) {
+            warnings.push(`${field}.emails：超过 ${exports.MAX_CANDIDATE_EMAILS} 个，多余的已忽略`);
+            return;
+        }
         if (!(0, contact_editor_1.isValidEmail)(email)) {
             warnings.push(`${field}.emails：邮箱格式不合法，已丢弃：${email}`);
-            continue;
+            return;
         }
         const key = email.toLowerCase();
         if (seenEmails.has(key))
-            continue;
+            return;
         if (!probe.hasEmail(email)) {
             warnings.push(`${field}.emails：材料里找不到这个邮箱，已丢弃：${email}`);
-            continue;
+            return;
         }
         seenEmails.add(key);
-        emails.push(email);
-    }
-    const phones = [];
-    const seenPhones = new Set();
-    const rawPhones = Array.isArray(entry.phones) ? entry.phones : [];
-    for (const item of rawPhones) {
-        if (phones.length >= exports.MAX_CANDIDATE_PHONES) {
+        result.emails.push(email);
+    };
+    const addPhone = (raw, channel = null) => {
+        if (result.phones.length >= exports.MAX_CANDIDATE_PHONES) {
             warnings.push(`${field}.phones：超过 ${exports.MAX_CANDIDATE_PHONES} 个，多余的已忽略`);
-            break;
+            return;
         }
-        const row = isRecord(item)
-            ? { value: (_b = (_a = asString(item.value)) !== null && _a !== void 0 ? _a : asString(item.phone)) !== null && _b !== void 0 ? _b : "", channel: asString(item.channel) }
-            : { value: (_c = asString(item)) !== null && _c !== void 0 ? _c : "", channel: null };
-        const value = normalizePhone(row.value);
+        const value = normalizePhone(raw);
         if (!value) {
-            warnings.push(`${field}.phones：电话不合法，已丢弃：${row.value || "（空）"}`);
-            continue;
+            warnings.push(`${field}.phones：电话不合法，已丢弃：${raw || "（空）"}`);
+            return;
         }
         const digits = phoneDigits(value);
         if (seenPhones.has(digits))
-            continue;
+            return;
         if (!probe.hasPhone(value)) {
             warnings.push(`${field}.phones：材料里找不到这个电话，已丢弃：${value}`);
-            continue;
+            return;
         }
         seenPhones.add(digits);
-        phones.push({ value, channel: row.channel });
-    }
-    const links = [];
-    const seenLinks = new Set();
-    for (const raw of stringList(entry.links)) {
-        if (links.length >= exports.MAX_CANDIDATE_LINKS) {
+        result.phones.push({ value, channel });
+    };
+    const addLink = (raw) => {
+        if (result.links.length >= exports.MAX_CANDIDATE_LINKS) {
             warnings.push(`${field}.links：超过 ${exports.MAX_CANDIDATE_LINKS} 个，多余的已忽略`);
-            break;
+            return;
         }
         const url = (0, web_search_1.normalizeSearchUrl)(raw);
         if (!url) {
             warnings.push(`${field}.links：链接必须是 http(s) 地址，已丢弃：${raw}`);
-            continue;
+            return;
         }
         const key = linkKey(url);
         if (!key || seenLinks.has(key))
-            continue;
+            return;
         if (!probe.hasLink(url)) {
             warnings.push(`${field}.links：材料里找不到这个链接，已丢弃：${url}`);
-            continue;
+            return;
         }
         seenLinks.add(key);
-        links.push(url);
+        result.links.push(url);
+    };
+    return { result, addEmail, addPhone, addLink };
+}
+/** 读取并清洗一条候选的邮箱 / 电话 / 链接 / 来源 / 证据（只保留材料里出现过的）。 */
+function readFields(entry, reader) {
+    var _a, _b, _c, _d;
+    for (const raw of valueList(entry.emails, ["email", "value", "address"])) {
+        reader.addEmail(raw);
+    }
+    const rawPhones = Array.isArray(entry.phones) ? entry.phones : [];
+    for (const item of rawPhones) {
+        if (isRecord(item)) {
+            reader.addPhone((_b = (_a = asString(item.value)) !== null && _a !== void 0 ? _a : asString(item.phone)) !== null && _b !== void 0 ? _b : "", asString(item.channel));
+        }
+        else {
+            reader.addPhone((_c = asString(item)) !== null && _c !== void 0 ? _c : "", null);
+        }
+    }
+    for (const raw of valueList(entry.links, ["url", "value", "link"])) {
+        reader.addLink(raw);
     }
     const sources = [];
     const seenSources = new Set();
-    for (const raw of stringList(entry.sources)) {
+    for (const raw of valueList(entry.sources, ["url", "value"])) {
         if (sources.length >= exports.MAX_CANDIDATE_SOURCES)
             break;
         const url = (0, web_search_1.normalizeSearchUrl)(raw);
@@ -7974,23 +8036,45 @@ function readFields(entry, field, probe, warnings) {
         seenSources.add(url);
         sources.push(url);
     }
-    const evidence = collapse((_d = asString(entry.evidence)) !== null && _d !== void 0 ? _d : "").slice(0, exports.MAX_EVIDENCE_CHARS);
-    return { emails, phones, links, sources, evidence };
+    reader.result.sources = sources;
+    reader.result.evidence = collapse((_d = asString(entry.evidence)) !== null && _d !== void 0 ? _d : "").slice(0, exports.MAX_EVIDENCE_CHARS);
+}
+/**
+ * 把模型写错位置的邮箱 / 电话 / 链接从 `name`、`note` 里挪回对应字段，
+ * 并清掉残留的“邮箱：”之类标签。不这么做的话邮箱会被当成备注写进联系人首行。
+ */
+function absorbStrayContacts(text, reader) {
+    const stray = (0, web_search_1.stripLooseContacts)(text);
+    for (const email of stray.emails)
+        reader.addEmail(email);
+    for (const phone of stray.phones)
+        reader.addPhone(phone, null);
+    for (const url of stray.urls)
+        reader.addLink(url);
+    const cleaned = stray.text.trim();
+    if (!cleaned)
+        return "";
+    if (NOTE_LABEL_ONLY.has(cleaned.toLowerCase()))
+        return "";
+    return cleaned;
 }
 function candidateFromEntry(entry, field, probe, warnings) {
     var _a, _b;
-    const fields = readFields(entry, field, probe, warnings);
+    const reader = createFieldReader(field, probe, warnings);
+    readFields(entry, reader);
+    const name = absorbStrayContacts((_a = asString(entry.name)) !== null && _a !== void 0 ? _a : "", reader);
+    const note = absorbStrayContacts(collapse((_b = asString(entry.note)) !== null && _b !== void 0 ? _b : ""), reader);
+    const fields = reader.result;
     if (fields.emails.length === 0 &&
         fields.phones.length === 0 &&
         fields.links.length === 0) {
         warnings.push(`${field}：材料里找不到任何可验证的邮箱/电话/链接，已跳过`);
         return null;
     }
-    const rawName = (_a = asString(entry.name)) !== null && _a !== void 0 ? _a : "";
     return {
-        name: (0, contact_name_1.canonicalContactName)(rawName),
+        name: (0, contact_name_1.canonicalContactName)(name),
         role: asString(entry.role),
-        note: collapse((_b = asString(entry.note)) !== null && _b !== void 0 ? _b : ""),
+        note: note.slice(0, exports.MAX_NOTE_CHARS),
         emails: fields.emails,
         phones: fields.phones,
         links: fields.links,
@@ -8070,7 +8154,7 @@ function validateContactSearchResult(raw, ctx) {
     const byId = new Map(ctx.contacts.map((contact) => [contact.id, contact]));
     const seenUpdateIds = new Map();
     updateList.forEach((item, index) => {
-        var _a, _b, _c, _d;
+        var _a, _b, _c, _d, _e;
         const field = `updates[${index}]`;
         const entry = isRecord(item) ? item : {};
         const contactId = (_a = asString(entry.contact_id)) !== null && _a !== void 0 ? _a : asString(entry.contactId);
@@ -8087,12 +8171,16 @@ function validateContactSearchResult(raw, ctx) {
             warnings.push(`${field}.contact_id：${contactId} 备注含「离职」，不更新`);
             return;
         }
-        const fields = readFields(entry, field, probe, warnings);
+        const reader = createFieldReader(field, probe, warnings);
+        readFields(entry, reader);
+        const name = absorbStrayContacts((_b = asString(entry.name)) !== null && _b !== void 0 ? _b : "", reader);
+        const note = absorbStrayContacts(collapse((_c = asString(entry.note)) !== null && _c !== void 0 ? _c : ""), reader);
+        const fields = reader.result;
         const update = {
             contactId,
-            name: asString(entry.name),
+            name: name || null,
             role: asString(entry.role),
-            note: collapse((_b = asString(entry.note)) !== null && _b !== void 0 ? _b : ""),
+            note: note.slice(0, exports.MAX_NOTE_CHARS),
             emails: fields.emails,
             phones: fields.phones,
             links: fields.links,
@@ -8114,8 +8202,8 @@ function validateContactSearchResult(raw, ctx) {
             existing.phones = [...existing.phones, ...update.phones];
             existing.links = [...existing.links, ...update.links];
             existing.sources = [...existing.sources, ...update.sources];
-            existing.name = (_c = existing.name) !== null && _c !== void 0 ? _c : update.name;
-            existing.role = (_d = existing.role) !== null && _d !== void 0 ? _d : update.role;
+            existing.name = (_d = existing.name) !== null && _d !== void 0 ? _d : update.name;
+            existing.role = (_e = existing.role) !== null && _e !== void 0 ? _e : update.role;
             existing.note = existing.note || update.note;
             existing.evidence = existing.evidence || update.evidence;
             return;
@@ -12280,6 +12368,8 @@ exports.CONTACT_SEARCH_SYSTEM_PROMPT = [
     "3. 只能使用材料里真实出现过的邮箱、电话、网址；材料里没有的字段留空数组，不得猜测或编造。",
     "4. 不知道联系人姓名时 name 写「无姓名」；只有公司公共邮箱（info@ / sales@ 这类）时 name 写「官网公共」，不要把邮箱当人名。",
     "5. 岗位照抄材料原文，没有就给空字符串；人名、公司名保留原文语言，不要翻译。",
+    "5.1 note 只写与联系人职责相关的补充说明（例如负责区域、兼任职务），不得超过 200 字；**绝对不要把邮箱、电话、网址写进 note、role 或 name**，它们只能放进 emails / phones / links 数组（写错位置会被程序当备注写进首行，导致邮箱丢失）。",
+    "5.2 emails / links 里每项都是纯字符串，phones 里每项是 { value, channel } 对象。",
     "6. updates 只在材料给出已有联系人的补充信息时才返回，contact_id 必须取 EXISTING_CONTACTS 里出现过的 id；没有需要补充的就返回空数组，不要为了凑数返回 updates。",
     "7. 已标失效的邮箱（invalid_emails）与已离职的联系人不要再推荐，不要再放进 contacts / updates。",
     "8. 不输出发送时间字段。",
@@ -12291,7 +12381,7 @@ exports.CONTACT_SEARCH_SYSTEM_PROMPT = [
     "    {",
     '      "name": "Jane Doe 或 无姓名 / 官网公共",',
     '      "role": "Purchasing Manager",',
-    '      "note": "可选补充说明，没有就空字符串",',
+    '      "note": "与职责有关的补充说明（不写邮箱/电话/网址），没有就空字符串",',
     '      "emails": ["jane@example.com"],',
     '      "phones": [{ "value": "+1 555 0100", "channel": "WhatsApp" }],',
     '      "links": ["https://www.linkedin.com/in/janedoe"],',
@@ -15039,6 +15129,8 @@ exports.buildSearchEndpoint = buildSearchEndpoint;
 exports.buildSearchApiBody = buildSearchApiBody;
 exports.decodeHtmlEntities = decodeHtmlEntities;
 exports.normalizeContactText = normalizeContactText;
+exports.isFileShapedEmail = isFileShapedEmail;
+exports.stripLooseContacts = stripLooseContacts;
 exports.extractContactHighlights = extractContactHighlights;
 exports.parseSearchResults = parseSearchResults;
 exports.searchErrorMessage = searchErrorMessage;
@@ -15207,6 +15299,100 @@ function isFileShapedEmail(value) {
     const tld = (_b = (_a = value.split(".").pop()) === null || _a === void 0 ? void 0 : _a.toLowerCase()) !== null && _b !== void 0 ? _b : "";
     return FILE_EXT_TLDS.has(tld);
 }
+const URL_ANY_RE = /https?:\/\/[^\s"'<>)\]]+/gi;
+/** 摘走联系方式后剩下的孤立标签词（`邮箱：`、`Tel:` 这类）。 */
+const CONTACT_LABEL_WORD = "(?:邮箱|邮件|e-?mail|mail|电话|手机|tel|phone|mobile|传真|fax|网址|网站|website|web|whatsapp|linkedin|联系方式|contact)";
+const DATE_LIKE_RE = /^(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2}$/;
+function isLikelyDate(value) {
+    const text = collapse(value);
+    if (DATE_LIKE_RE.test(text))
+        return true;
+    // 20250601 这种连写日期不是电话
+    const digits = text.replace(/\D/g, "");
+    return /^\d{8}$/.test(digits) && /^(19|20)\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])$/.test(digits);
+}
+function cleanResidualLabels(text) {
+    let out = text;
+    const withColon = new RegExp(`${CONTACT_LABEL_WORD}\\s*[:：]`, "gi");
+    const atEdge = new RegExp(`(^|[\\s·•|,，;；/\\\\-])${CONTACT_LABEL_WORD}(?=$|[\\s·•|,，;；/\\\\-])`, "gi");
+    for (let i = 0; i < 4; i++) {
+        const before = out;
+        out = out.replace(withColon, " ");
+        out = out.replace(atEdge, "$1 ");
+        if (out === before)
+            break;
+    }
+    return out;
+}
+/**
+ * 从一段自由文本里把邮箱 / 电话 / 链接拆出来（用于把写错位置的邮箱从 `name` 或
+ * `note` 里挪回对应字段）。混淆写法 `name [at] host [dot] com` 会归一成正常邮箱。
+ */
+function stripLooseContacts(text) {
+    const source = normalizeContactText(text !== null && text !== void 0 ? text : "");
+    let rest = source;
+    const emails = [];
+    const phones = [];
+    const urls = [];
+    const seenEmails = new Set();
+    const seenPhones = new Set();
+    const seenUrls = new Set();
+    const takeUrls = (match) => {
+        const cleaned = match.replace(/[.,;:]+$/g, "");
+        const url = normalizeSearchUrl(cleaned);
+        if (!url)
+            return match;
+        if (!seenUrls.has(url.toLowerCase())) {
+            seenUrls.add(url.toLowerCase());
+            urls.push(url);
+        }
+        return " ";
+    };
+    rest = rest.replace(URL_ANY_RE, takeUrls);
+    rest = rest.replace(CHANNEL_URL_RE, takeUrls);
+    rest = rest.replace(EMAIL_GLOBAL_RE, (match) => {
+        const cleaned = match.replace(/[.,;:]+$/g, "");
+        if (!/^[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(cleaned)) {
+            return match;
+        }
+        if (isFileShapedEmail(cleaned))
+            return match;
+        const key = cleaned.toLowerCase();
+        if (!seenEmails.has(key)) {
+            seenEmails.add(key);
+            emails.push(cleaned);
+        }
+        return " ";
+    });
+    rest = rest.replace(PHONE_GLOBAL_RE, (match, offset, whole) => {
+        const value = collapse(match);
+        if (isLikelyDate(value))
+            return match;
+        const digits = value.replace(/\D/g, "");
+        if (digits.length < 7 || digits.length > 15)
+            return match;
+        const around = whole.slice(Math.max(0, offset - 1), offset + match.length + 1);
+        if (around.includes("@"))
+            return match;
+        if (!seenPhones.has(digits)) {
+            seenPhones.add(digits);
+            phones.push(value);
+        }
+        return " ";
+    });
+    let cleanedText = cleanResidualLabels(rest);
+    // 邮箱从 `<a@b.com>` / `(a@b.com)` 里摘走后剩下的空括号
+    cleanedText = cleanedText
+        .replace(/<\s*>/g, " ")
+        .replace(/\(\s*\)/g, " ")
+        .replace(/（\s*）/g, " ")
+        .replace(/\[\s*\]/g, " ")
+        .replace(/\{\s*\}/g, " ");
+    cleanedText = collapse(cleanedText)
+        .replace(/^[\s:：,，;；|·•\-—/\\]+/, "")
+        .replace(/[\s:：,，;；|·•\-—/\\]+$/, "");
+    return { text: cleanedText, emails, phones, urls };
+}
 /** 把匹配位置前后的文字拼成一行上下文，截到 `SEARCH_CONTEXT_MAX_CHARS`。 */
 function contextAround(text, start, end) {
     const before = text.slice(Math.max(0, start - 70), start);
@@ -15293,6 +15479,8 @@ function extractContactHighlights(content) {
         if (phones.length >= exports.SEARCH_CONTACT_LINES_MAX)
             break;
         const value = collapse((_f = match[0]) !== null && _f !== void 0 ? _f : "");
+        if (isLikelyDate(value))
+            continue;
         const digits = value.replace(/\D/g, "");
         if (digits.length < 7 || digits.length > 15)
             continue;
