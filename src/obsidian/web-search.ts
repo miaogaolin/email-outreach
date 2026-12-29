@@ -1,19 +1,19 @@
+import { requestUrl } from "obsidian";
 import {
-	AIError,
-	CanceledError,
-	type AIClient,
-	type CancelToken,
-} from "./ai-client";
-import {
-	WEB_SEARCH_SYSTEM_PROMPT,
-	buildWebSearchUserPrompt,
+	buildSearchApiBody,
+	buildSearchEndpoint,
+	isRetryableSearchStatus,
 	mergeSearchHits,
-	parseSearchSources,
+	parseSearchResults,
+	searchErrorMessage,
 	type SearchHit,
 } from "../core/web-search";
+import { CanceledError, type CancelToken } from "./ai-client";
+import type { Settings } from "./settings";
 
 /**
- * 联网搜索来源。目前只有 DeepSeek 官方联网（chat 接口 + 联网工具）；
+ * 联网搜索来源。目前只有 DeepSeek 官方 Search API
+ * （`POST {base}/v1/tools/search`，Bearer 鉴权，复用 AI 的地址与 Key）；
  * 以后要接别的来源，在这里加一个 `SearchProvider` 实现并登记到
  * `searchProviders()`，弹窗与设置页的测试按钮都不用改。
  */
@@ -28,67 +28,130 @@ export interface WebSearchRunResult {
 	warnings: string[];
 }
 
-/** 服务端是不是在报「不认识 tools / web_search 这类字段」，用于决定要不要回退。 */
-function isUnsupportedWebSearchError(message: string): boolean {
-	return /web_search|\btools?\b|unknown (field|param)|unsupported|not support/i.test(
-		message,
-	);
+const MAX_ATTEMPTS = 3;
+const RETRY_DELAYS_MS = [1200, 2400];
+
+class SearchHttpError extends Error {
+	constructor(
+		message: string,
+		readonly retryable: boolean,
+	) {
+		super(message);
+		this.name = "SearchHttpError";
+	}
 }
 
-/** DeepSeek 官方联网：复用 AI 的地址 / Key / 模型，在 chat 请求里带联网工具。 */
+function delay(ms: number): Promise<void> {
+	return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+	return new Promise<T>((resolve, reject) => {
+		let settled = false;
+		const timer = window.setTimeout(() => {
+			if (settled) return;
+			settled = true;
+			reject(new Error(`联网搜索超时（${Math.round(timeoutMs / 1000)} 秒）`));
+		}, timeoutMs);
+		promise.then(
+			(value) => {
+				if (settled) return;
+				settled = true;
+				window.clearTimeout(timer);
+				resolve(value);
+			},
+			(error) => {
+				if (settled) return;
+				settled = true;
+				window.clearTimeout(timer);
+				reject(error);
+			},
+		);
+	});
+}
+
+/** DeepSeek 官方 Search API（文本搜索）。 */
 export class DeepSeekSearchProvider implements SearchProvider {
 	readonly id = "deepseek";
-	readonly label = "DeepSeek 官方联网";
+	readonly label = "DeepSeek 官方联网搜索";
 
-	constructor(private client: AIClient) {}
+	constructor(private getSettings: () => Settings) {}
 
 	async search(
 		query: string,
 		options: { token?: CancelToken } = {},
 	): Promise<SearchHit[]> {
-		const trimmed = query.trim();
+		const trimmed = (query ?? "").trim();
 		if (!trimmed) return [];
-		const user = buildWebSearchUserPrompt(trimmed);
-		const meta = {
-			kind: "contact-search-web" as const,
-			label: `联网搜索 · ${trimmed.slice(0, 40)}`,
-		};
-		let raw: string;
-		try {
-			raw = await this.client.complete(
-				WEB_SEARCH_SYSTEM_PROMPT,
-				user,
-				options.token,
-				meta,
-				{ tools: [{ type: "web_search" }] },
-			);
-		} catch (error) {
-			if (error instanceof CanceledError) throw error;
-			if (
-				!(error instanceof AIError) ||
-				!isUnsupportedWebSearchError(error.message)
-			) {
-				throw error;
+		const settings = this.getSettings();
+		const endpoint = buildSearchEndpoint(settings.apiBaseUrl);
+		if (!endpoint) throw new Error("未设置 AI API 地址，无法联网搜索");
+		const key = settings.apiKey.trim();
+		if (!key) throw new Error("未设置 API Key，无法联网搜索");
+		const body = JSON.stringify(buildSearchApiBody(trimmed));
+		const timeoutMs = Math.min(60000, Math.max(10000, settings.timeoutMs));
+
+		let lastError: Error | null = null;
+		for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+			if (options.token?.canceled) throw new CanceledError();
+			try {
+				return await this.requestOnce(endpoint, key, body, timeoutMs);
+			} catch (error) {
+				if (error instanceof CanceledError) throw error;
+				lastError = error instanceof Error ? error : new Error(String(error));
+				// 408 / 429 / 5xx 与网络错误按官方建议等一会重试；其它 4xx 不重试
+				const retryable =
+					error instanceof SearchHttpError ? error.retryable : true;
+				if (!retryable || attempt >= MAX_ATTEMPTS - 1) break;
+				await delay(RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)]!);
 			}
-			// 服务端不认 tools 参数时，用 enable_search 字段再试一次；两次都失败原样抛错。
-			raw = await this.client.complete(
-				WEB_SEARCH_SYSTEM_PROMPT,
-				user,
-				options.token,
-				meta,
-				{ extraBody: { enable_search: true } },
-			);
 		}
-		return parseSearchSources(raw).hits;
+		throw lastError ?? new Error("联网搜索失败");
+	}
+
+	private async requestOnce(
+		endpoint: string,
+		key: string,
+		body: string,
+		timeoutMs: number,
+	): Promise<SearchHit[]> {
+		const response = await withTimeout(
+			requestUrl({
+				url: endpoint,
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: `Bearer ${key}`,
+				},
+				body,
+				throw: false,
+			}),
+			timeoutMs,
+		);
+		if (response.status >= 200 && response.status < 300) {
+			let data: unknown = null;
+			try {
+				data = response.json;
+			} catch {
+				data = null;
+			}
+			return parseSearchResults(data).hits;
+		}
+		throw new SearchHttpError(
+			searchErrorMessage(response.status, response.text ?? ""),
+			isRetryableSearchStatus(response.status),
+		);
 	}
 }
 
-export function searchProviders(client: AIClient): SearchProvider[] {
-	return [new DeepSeekSearchProvider(client)];
+export function searchProviders(getSettings: () => Settings): SearchProvider[] {
+	return [new DeepSeekSearchProvider(getSettings)];
 }
 
-export function defaultSearchProvider(client: AIClient): SearchProvider {
-	return searchProviders(client)[0]!;
+export function defaultSearchProvider(
+	getSettings: () => Settings,
+): SearchProvider {
+	return searchProviders(getSettings)[0]!;
 }
 
 /**

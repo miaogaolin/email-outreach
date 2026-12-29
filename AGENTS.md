@@ -6,7 +6,7 @@
 
 - 插件做：筛选客户、解析联系人、调用 AI 生成开发邮件、审核、把邮件写回 Markdown，并按提醒时间通过**用户自备的 SMTP 账号**把已验收邮件发出去（AI 选择附件、正文可内嵌图、发送时附加签名）。
 - 只读收件箱（IMAP INBOX）里的退信（NDR）来判断邮箱是否还有效：不展示邮件、不解析回复与退订、不改邮件状态（一律 `BODY.PEEK[]`，不发 `UID STORE`）、不删信不移动、只读 INBOX 且默认只回溯最近 7 天；不抓客户网站、不走第三方邮件服务商中转；不支持抄送/密送。
-- 联网查找联系人只在用户手动触发时走 DeepSeek 官方联网（`src/obsidian/web-search.ts` 的 `SearchProvider`，目前只有 DeepSeek 一项，复用 AI 的地址 / Key / 模型，不新增密钥项）：把搜索摘要 + 用户粘贴的内容交给 AI 按固定 JSON 契约（`CONTACT_SEARCH_SYSTEM_PROMPT`）抽出候选，**必须经复选框确认**才写盘；新增默认全选、已有联系人的补充默认不选；写入仍只经 `src/core/contact-editor.ts`（`appendContactToContent` / `replaceContactInContent`），更新只做增补（不删已有联系方式、不改 `#联系状态/…`、不覆盖真人姓名与已有备注），只动联系人区段，来源链接与证据不落盘。
+- 联网查找联系人只在用户手动触发时走 DeepSeek 官方 Search API（`POST {base}/v1/tools/search`，Bearer 鉴权，复用 AI 的地址与 Key，不走 chat 工具；`src/obsidian/web-search.ts` 的 `SearchProvider` 目前只有 DeepSeek 一项）：把搜索结果的 `summary` / 正文里的联系方式行 + 用户粘贴的内容交给 AI 按固定 JSON 契约（`CONTACT_SEARCH_SYSTEM_PROMPT`）抽出候选，**必须经复选框确认**才写盘；新增默认全选、已有联系人的补充默认不选；写入仍只经 `src/core/contact-editor.ts`（`appendContactToContent` / `replaceContactInContent`），更新只做增补（不删已有联系方式、不改 `#联系状态/…`、不覆盖真人姓名与已有备注），只动联系人区段，来源链接与证据不落盘。
 - 一个客户可以针对多位适合的联系人各生成一封邮件（不限制每客户封数）；本地没有带邮箱联系人不调用 AI，AI 判断没有合适联系人时只标记提醒。
 - 客户原始笔记只允许写：`AI开发信息`、用户勾选发送提醒 / 邮件发送成功后更新的 `最近联系时间`，同一时机把未开发的 `进度` 提升为 `2.初步开发`，以及联系状态标记——只在 `## Contact` / `## 联系人` 区段里包含该联系方式的那一行值后面增删一个 `#联系状态/<状态>` 标签。
   - `AI开发信息` 只在验收通过时写入一个双链。

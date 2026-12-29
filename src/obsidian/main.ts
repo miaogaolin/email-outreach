@@ -1073,7 +1073,7 @@ export default class EmailOutreachPlugin
 				};
 			},
 			runWebSearch: (queries, token) =>
-				runWebSearch(defaultSearchProvider(this.client), queries, token),
+				runWebSearch(defaultSearchProvider(() => this.settings), queries, token),
 			requestExtraction: ({ user, token, label }) =>
 				this.client.complete(
 					CONTACT_SEARCH_SYSTEM_PROMPT,
@@ -1089,9 +1089,9 @@ export default class EmailOutreachPlugin
 		};
 	}
 
-	/** 设置页「测试联网搜索」：发一条测试查询，返回一句话结果。 */
+	/** 设置页「测试联网搜索」：用 DeepSeek Search API 发一条测试查询。 */
 	async testWebSearch(): Promise<string> {
-		const provider = defaultSearchProvider(this.client);
+		const provider = defaultSearchProvider(() => this.settings);
 		const result = await runWebSearch(
 			provider,
 			["PPE gloves manufacturer contact email"],

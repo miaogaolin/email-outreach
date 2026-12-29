@@ -18,11 +18,16 @@ import {
 } from "../src/core/contact-search";
 import { parseContacts } from "../src/core/contact-parser";
 import {
+	buildSearchApiBody,
+	buildSearchEndpoint,
 	buildSearchQueries,
+	extractContactLines,
 	formatSearchMaterial,
+	isRetryableSearchStatus,
 	mergeSearchHits,
 	normalizeSearchUrl,
-	parseSearchSources,
+	parseSearchResults,
+	searchErrorMessage,
 	websiteDomain,
 } from "../src/core/web-search";
 import { findWebsiteInFrontmatter } from "../src/core/website";
@@ -52,27 +57,138 @@ LinkedIn: https://www.linkedin.com/in/janedoe
 
 suite("web-search");
 
-test("buildSearchQueries：客户名 + 官网域名，最多 2 条", () => {
+test("buildSearchQueries：有官网时用 site: 限定官网，再用公司名找采购联系人", () => {
 	const queries = buildSearchQueries({
 		customerName: "Acme Gloves",
 		website: "https://www.acme-gloves.com/about",
 	});
 	assertEqual(queries.length, 2, "应该有 2 条查询");
-	assert(queries[0]!.includes("Acme Gloves"), "第一条应含客户名");
-	assert(queries[0]!.includes("acme-gloves.com"), "第一条应含域名");
-	assert(queries[1]!.toLowerCase().includes("purchasing"), "第二条应含采购关键词");
+	assertEqual(
+		queries[0],
+		"site:acme-gloves.com contact email",
+		"第一条用官方支持的 site: 限定官网",
+	);
+	assert(queries[1]!.includes("Acme Gloves"), "第二条含客户名");
+	assert(queries[1]!.toLowerCase().includes("purchasing"), "第二条含采购关键词");
 });
 
-test("buildSearchQueries：没有客户名时只用域名，没有官网时只用客户名", () => {
+test("buildSearchQueries：没有官网时用公司名，没有客户名时只用域名", () => {
+	const noSite = buildSearchQueries({ customerName: "Acme", website: "" });
+	assertEqual(noSite.length, 2, "没有官网仍给两条公司名查询");
+	assert(noSite[0]!.includes("\"Acme\""), "第一条按公司名搜联系邮箱");
 	const byDomain = buildSearchQueries({
 		customerName: "  ",
 		website: "acme-gloves.com",
 	});
-	assertEqual(byDomain.length, 1, "没客户名只留域名查询");
-	assert(byDomain[0]!.includes("acme-gloves.com"), "域名查询");
-	const byName = buildSearchQueries({ customerName: "Acme", website: "" });
-	assertEqual(byName.length, 2, "没有官网仍给两条公司名查询");
+	assertEqual(byDomain.length, 1, "没客户名就只留 site: 查询");
+	assertEqual(byDomain[0], "site:acme-gloves.com contact email", "只有 site 查询");
 	assertEqual(buildSearchQueries({ customerName: "", website: "" }), [], "都没有就是空数组");
+});
+
+test("buildSearchEndpoint：同源的 /v1/tools/search", () => {
+	assertEqual(
+		buildSearchEndpoint("https://api.deepseek.com"),
+		"https://api.deepseek.com/v1/tools/search",
+		"补 /v1/tools/search",
+	);
+	assertEqual(
+		buildSearchEndpoint("https://api.deepseek.com/v1/"),
+		"https://api.deepseek.com/v1/tools/search",
+		"已经有 /v1 就不重复",
+	);
+	assertEqual(
+		buildSearchEndpoint("https://api.deepseek.com/v1/chat/completions"),
+		"https://api.deepseek.com/v1/tools/search",
+		"填了 chat 端点也能推出来",
+	);
+	assertEqual(buildSearchEndpoint("  "), "", "没地址返回空串");
+});
+
+test("buildSearchApiBody：text + count + need_content", () => {
+	const body = buildSearchApiBody("  site:acme.com contact  ", { count: 5 });
+	assertEqual(body.type, "text", "默认文本搜索");
+	assertEqual(body.query, "site:acme.com contact", "query 去首尾空白");
+	assertEqual(body.count, 5, "透传 count");
+	assertEqual(body.need_content, true, "默认要页面正文（拿来抽联系方式行）");
+	assertEqual(buildSearchApiBody("x", { count: 999 }).count, 50, "count 夹到 50");
+	assertEqual(buildSearchApiBody("x", { count: 0 }).count, 1, "count 最小 1");
+});
+
+test("extractContactLines：只挑邮箱 / 电话 / 渠道行，去重且有上限", () => {
+	const lines = extractContactLines(
+		[
+			"Welcome to Acme Gloves",
+			"Sales: sales@acme-gloves.com",
+			"Tel: +1 555 010 0199",
+			"https://www.linkedin.com/in/janedoe",
+			"sales@acme-gloves.com",
+			"x".repeat(400) + " a@b.com",
+		].join("\n"),
+	);
+	assert(lines.some((line) => line.includes("sales@acme-gloves.com")), "保留邮箱行");
+	assert(lines.some((line) => line.includes("+1 555 010 0199")), "保留电话行");
+	assert(lines.some((line) => line.includes("linkedin.com")), "保留渠道链接行");
+	assert(!lines.some((line) => line.includes("Welcome")), "普通正文不要");
+	assertEqual(
+		lines.filter((line) => line === "sales@acme-gloves.com").length,
+		1,
+		"重复行只留一条",
+	);
+	assert(!lines.some((line) => line.length > 300), "过长行丢弃");
+});
+
+test("parseSearchResults：读 results，summary 优先 + 正文里的联系方式行，丢非法/重复 URL", () => {
+	const parsed = parseSearchResults({
+		type: "text",
+		results: [
+			{
+				url: "https://acme-gloves.com/contact",
+				title: "Contact us",
+				snippet: "短摘要",
+				summary: "Acme Gloves 联系页，销售邮箱在下方。",
+				content: "About us\nSales: sales@acme-gloves.com\nTel: +1 555 010 0199",
+			},
+			{ url: "javascript:alert(1)", title: "bad", summary: "x" },
+			{
+				url: "https://acme-gloves.com/contact",
+				title: "重复",
+				summary: "dup",
+			},
+			{
+				url: "https://www.linkedin.com/in/janedoe",
+				title: "Jane Doe",
+				summary: "Purchasing Manager at Acme Gloves",
+			},
+		],
+	});
+	assertEqual(parsed.hits.length, 2, "非法 URL 与重复 URL 都丢掉");
+	const first = parsed.hits[0]!;
+	assert(first.snippet.includes("Acme Gloves 联系页"), "优先用 summary");
+	assert(first.snippet.includes("sales@acme-gloves.com"), "带上正文里的邮箱行");
+	assert(parsed.warnings.length >= 1, "非法 URL 要有 warning");
+	const missing = parseSearchResults({ foo: 1 });
+	assertEqual(missing.hits.length, 0, "缺 results 返回空");
+	assert(missing.warnings[0]!.includes("results"), "提示缺 results");
+});
+
+test("searchErrorMessage / isRetryableSearchStatus：按官方错误表处理", () => {
+	assert(
+		searchErrorMessage(401, '{"error":{"message":"bad key"}}').includes("bad key"),
+		"取官方 error.message",
+	);
+	assert(
+		searchErrorMessage(402, "").includes("余额"),
+		"402 提示余额不足",
+	);
+	assert(
+		searchErrorMessage(429, "").includes("QPS"),
+		"429 提示 QPS",
+	);
+	assertEqual(isRetryableSearchStatus(408), true, "408 可重试");
+	assertEqual(isRetryableSearchStatus(429), true, "429 可重试");
+	assertEqual(isRetryableSearchStatus(504), true, "5xx 可重试");
+	assertEqual(isRetryableSearchStatus(400), false, "400 不重试");
+	assertEqual(isRetryableSearchStatus(402), false, "402 不重试");
 });
 
 test("websiteDomain / findWebsiteInFrontmatter", () => {
@@ -112,8 +228,8 @@ test("normalizeSearchUrl / mergeSearchHits：去重并截断", () => {
 
 test("formatSearchMaterial：超长截断并标记", () => {
 	const hits = [
-		{ title: "A", url: "https://acme.com/a", snippet: "x".repeat(200) },
-		{ title: "B", url: "https://acme.com/b", snippet: "y".repeat(200) },
+		{ title: "A", url: "https://acme.com/a", snippet: "x".repeat(400) },
+		{ title: "B", url: "https://acme.com/b", snippet: "y".repeat(400) },
 	];
 	const full = formatSearchMaterial(hits, 10000);
 	assertEqual(full.included, 2, "足够长时应全部包含");
@@ -122,24 +238,6 @@ test("formatSearchMaterial：超长截断并标记", () => {
 	const cut = formatSearchMaterial(hits, 120);
 	assertEqual(cut.included, 0, "第一条就超长时一条都不放");
 	assertEqual(cut.truncated, true, "标记截断");
-});
-
-test("parseSearchSources：丢弃非法 URL、去重", () => {
-	const parsed = parseSearchSources(
-		JSON.stringify({
-			sources: [
-				{ title: "A", url: "https://acme.com/a", snippet: "s1" },
-				{ title: "B", url: "javascript:alert(1)", snippet: "s2" },
-				{ title: "C", url: "https://acme.com/a", snippet: "dup" },
-			],
-		}),
-	);
-	assertEqual(parsed.hits.length, 1, "只剩合法且不重复的一条");
-	assertEqual(parsed.hits[0]!.url, "https://acme.com/a", "保留合法 URL");
-	assert(parsed.warnings.length >= 1, "非法 URL 要有 warning");
-	const missing = parseSearchSources('{"foo": 1}');
-	assertEqual(missing.hits.length, 0, "缺 sources 返回空");
-	assert(missing.warnings[0]!.includes("sources"), "提示缺 sources");
 });
 
 suite("contact-search");

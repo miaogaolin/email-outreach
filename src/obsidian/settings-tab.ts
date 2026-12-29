@@ -283,7 +283,7 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 		new Setting(containerEl)
 			.setName("测试联网搜索")
 			.setDesc(
-				"发一条测试查询给 DeepSeek 官方联网，确认联网搜索可用；失败时会原样显示服务端报错。",
+				"用当前 API 地址与 Key 调一次 DeepSeek 官方 Search API（/v1/tools/search，会按次计费），确认联网搜索可用；失败时原样显示服务端报错。",
 			)
 			.addButton((button) =>
 				button.setButtonText("测试").onClick(async () => {

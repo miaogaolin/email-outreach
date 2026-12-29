@@ -47,14 +47,6 @@ export interface CancelToken {
 	canceled: boolean;
 }
 
-/** 个别调用方需要的附加请求字段（例如联网工具）。 */
-export interface AIRequestOptions {
-	/** 例如 `[{ type: "web_search" }]`；空数组等于不传。 */
-	tools?: unknown[];
-	/** 其它附加到请求体的字段（例如 `enable_search: true`）。 */
-	extraBody?: Record<string, unknown>;
-}
-
 function sleep(milliseconds: number): Promise<void> {
 	return new Promise((resolve) => window.setTimeout(resolve, milliseconds));
 }
@@ -113,7 +105,6 @@ export class AIClient {
 		user: string,
 		token?: CancelToken,
 		meta?: AIRequestMeta,
-		options?: AIRequestOptions,
 	): Promise<string> {
 		const maxAttempts = 4;
 		let lastError: unknown = null;
@@ -127,7 +118,6 @@ export class AIClient {
 					meta,
 					attempt + 1,
 					maxAttempts,
-					options,
 				);
 			} catch (error) {
 				lastError = error;
@@ -254,7 +244,6 @@ export class AIClient {
 		meta: AIRequestMeta | undefined,
 		attempt: number,
 		maxAttempts: number,
-		options?: AIRequestOptions,
 	): Promise<string> {
 		const settings = this.getSettings();
 		const startedAt = Date.now();
@@ -329,10 +318,6 @@ export class AIClient {
 				temperature: settings.temperature,
 				response_format: { type: "json_object" },
 				stream: false,
-				...(options?.tools && options.tools.length > 0
-					? { tools: options.tools }
-					: {}),
-				...(options?.extraBody ?? {}),
 			};
 
 			const response = await withTimeout(

@@ -21,8 +21,7 @@ export type AILogKind =
 	| "greeting"
 	| "greeting-repair"
 	| "regenerate"
-	| "contact-search"
-	| "contact-search-web";
+	| "contact-search";
 
 export type AILogStatus = "ok" | "error" | "canceled";
 
@@ -254,8 +253,7 @@ function isKind(value: unknown): value is AILogKind {
 		value === "greeting" ||
 		value === "greeting-repair" ||
 		value === "regenerate" ||
-		value === "contact-search" ||
-		value === "contact-search-web"
+		value === "contact-search"
 	);
 }
 
@@ -382,8 +380,6 @@ export function aiLogKindLabel(kind: AILogKind): string {
 			return "重新生成邮件";
 		case "contact-search":
 			return "联网查找联系人（抽取）";
-		case "contact-search-web":
-			return "联网查找联系人（联网搜索）";
 	}
 }
 
