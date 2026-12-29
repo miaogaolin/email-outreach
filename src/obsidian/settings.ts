@@ -48,6 +48,11 @@ export interface Settings {
 
 	// Vault locations
 	instructionFile: string;
+	/**
+	 * 联网查找联系人的可编辑指导文件（只控制找谁 / 保留谁 / 排序 / 数量，
+	 * 不包含返回数据结构）。留空或读不到时用 `DEFAULT_CONTACT_SEARCH_GUIDE`。
+	 */
+	contactSearchInstructionFile: string;
 	customerDir: string;
 	outputDir: string;
 
@@ -132,6 +137,7 @@ export const DEFAULT_SETTINGS: Settings = {
 	concurrency: 2,
 
 	instructionFile: "",
+	contactSearchInstructionFile: "",
 	customerDir: "",
 	outputDir: "",
 

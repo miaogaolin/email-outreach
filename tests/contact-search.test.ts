@@ -35,6 +35,13 @@ import {
 	websiteDomain,
 } from "../src/core/web-search";
 import { findWebsiteInFrontmatter } from "../src/core/website";
+import {
+	CONTACT_SEARCH_SYSTEM_PROMPT,
+	DEFAULT_CONTACT_SEARCH_GUIDE,
+	MAX_CONTACT_SEARCH_GUIDE_CHARS,
+	buildContactSearchUserPrompt,
+	resolveContactSearchGuide,
+} from "../src/core/prompt";
 import { suite, test, assert, assertEqual } from "./harness";
 
 const NOTE = `---
@@ -1259,5 +1266,93 @@ test("小工具：normalizePhone / phoneTagsForChannel / linkKey", () => {
 		renderContactBlock(contactDraftFromContact(contactsOf()[0]!))[0],
 		"- Jane Doe(采购经理) 主要联系人",
 		"原有联系人渲染不被破坏",
+	);
+});
+
+const SEARCH_CUSTOMER = {
+	name: "Acme Gloves",
+	path: "3. Project/客户/Acme Gloves.md",
+	frontmatterText: "地区: US",
+	contactSection: "",
+	bodyExcerpt: "",
+	bodyTruncated: false,
+};
+
+function searchPrompt(guide: string): string {
+	return buildContactSearchUserPrompt({
+		knowledge: null,
+		customer: SEARCH_CUSTOMER,
+		contacts: [],
+		userText: "",
+		searchMaterial: "",
+		guide,
+	});
+}
+
+suite("联网查找：人物筛选与排序指导");
+
+test("空指导回退内置默认，不产生告警", () => {
+	const resolved = resolveContactSearchGuide("");
+	assertEqual(resolved.text, DEFAULT_CONTACT_SEARCH_GUIDE, "空字符串回退默认");
+	assertEqual(resolved.warnings, [], "没有告警");
+	assertEqual(
+		resolveContactSearchGuide(null).text,
+		DEFAULT_CONTACT_SEARCH_GUIDE,
+		"null 也回退默认",
+	);
+	assert(
+		searchPrompt("  ").includes(DEFAULT_CONTACT_SEARCH_GUIDE),
+		"提示词里用默认指导",
+	);
+});
+
+test("自定义指导渲染成独立区块", () => {
+	const custom = "最多保留 3 位，老板优先，其次采购。";
+	const prompt = searchPrompt(custom);
+	const title = prompt.indexOf("## 人物筛选与排序指导");
+	assert(title >= 0, "有区块标题");
+	assert(prompt.includes(custom), "包含自定义指导原文");
+	assert(title < prompt.indexOf("## 客户资料"), "指导在客户资料之前");
+	assert(title > prompt.indexOf("## 本次任务"), "指导在本次任务之后");
+});
+
+test("指导超长时截断并告警", () => {
+	const long = "字".repeat(MAX_CONTACT_SEARCH_GUIDE_CHARS + 50);
+	const resolved = resolveContactSearchGuide(long);
+	assertEqual(
+		resolved.text.length,
+		MAX_CONTACT_SEARCH_GUIDE_CHARS,
+		"按上限截断",
+	);
+	assert(resolved.warnings.length === 1, "带一条告警");
+});
+
+test("默认指导不涉及返回数据结构，固定提示词不写筛选规则", () => {
+	for (const field of [
+		"contacts",
+		"updates",
+		"contact_id",
+		"emails",
+		"phones",
+		"links",
+		"sources",
+		"evidence",
+	]) {
+		assert(
+			!DEFAULT_CONTACT_SEARCH_GUIDE.includes(field),
+			`默认指导不含字段名 ${field}`,
+		);
+	}
+	assert(
+		CONTACT_SEARCH_SYSTEM_PROMPT.includes('"contacts"'),
+		"JSON 骨架仍在固定系统提示词里",
+	);
+	assert(
+		!CONTACT_SEARCH_SYSTEM_PROMPT.includes("优先找采购"),
+		"固定提示词不再写找谁优先",
+	);
+	assert(
+		!CONTACT_SEARCH_SYSTEM_PROMPT.includes("完整优先"),
+		"固定提示词不再写完整度偏好",
 	);
 });

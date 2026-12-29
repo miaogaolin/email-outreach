@@ -98,6 +98,7 @@ npm run build          # 生成 main.js
 | API Key | 优先存 Obsidian `secretStorage`；不可用时存插件 `data.json`（明文，已 git 忽略） |
 | 模型名称 | 默认 `deepseek-flash`；可点右侧「获取模型列表」从当前 API 地址读取实际可用的模型，再从下拉框选择（DeepSeek 现提供 `deepseek-flash` 与 `deepseek-v4-pro`，旧名 `deepseek-chat` 已于 2026-07-24 下线） |
 | AI 主指令文件 | 例如 `2. Permanent/AI 邮件开发/Email Instructions.md`（可省略 `.md`，也接受 `[[双链]]`；可参考 `docs/Email Instructions 模板.md`） |
+| 联网查找联系人指导文件 | 可选。指向一个 Markdown 文件，只写找谁 / 保留谁 / 谁排前面 / 保留多少位（不涉及返回的数据结构，字段格式由程序固定）；只读这个文件本身、不展开双链，填了每次联网查找都会自动读。留空或读不到用内置默认（设置项下方直接列出默认文案，可照抄到文件里改）。程序硬上限仍是 20 位新联系人 + 20 条补充 |
 | 客户目录 | 例如 `3. Project/客户` |
 | 输出目录 | 例如 `4. AI Output/邮件开发`；每个客户在此生成一个 AI 开发信息文件 |
 | 默认排除标签 | 默认 `公海, 共享` |
@@ -214,6 +215,8 @@ npm run build          # 生成 main.js
 6. 勾好后点「写入选中的 N 项」：写入前重新读一次客户笔记，更新项按 line+raw、邮箱、姓名重新定位并重新合并（不覆盖并发手改，定位不到就跳过），新增项再查一次重复，然后**一次** `writeCustomerContent` 落盘，并记住新岗位到岗位历史。
 
 边界：只写入你勾中的联系人块，不改 frontmatter、不动 `AI开发信息`、不写也不改 `#联系状态/…` 标签、不推进 `进度`；不做批量联网查找、不抓取搜索结果页面（只用 Search API 返回的 `summary` 与正文里的联系方式行）；这一版只有 DeepSeek 官方 Search API（文本搜索，不用图像搜索），其它来源要在 `src/obsidian/web-search.ts` 里加一个 `SearchProvider` 实现。设置页 AI 分组里的「测试联网搜索」会真发一条查询（会计费），返回来源数或原样显示服务端报错。
+
+**人物筛选与排序可编辑**：找谁优先、保留谁、谁排前面、保留多少位由设置里的「联网查找联系人指导文件」决定（Markdown 文件，留空/读不到用内置默认 `DEFAULT_CONTACT_SEARCH_GUIDE`，超过 8000 字截断并告警）；返回的数据结构（JSON 契约、各字段格式与放置、`无姓名` / `官网公共` 保留名、失效与离职排除）仍写死在 `CONTACT_SEARCH_SYSTEM_PROMPT` 里，改文件改不坏解析；程序硬上限仍是 20 位新联系人 + 20 条补充，所以提示词里的排序就是截断顺序。
 
 ## 开发
 

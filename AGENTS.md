@@ -6,7 +6,7 @@
 
 - 插件做：筛选客户、解析联系人、调用 AI 生成开发邮件、审核、把邮件写回 Markdown，并按提醒时间通过**用户自备的 SMTP 账号**把已验收邮件发出去（AI 选择附件、正文可内嵌图、发送时附加签名）。
 - 只读收件箱（IMAP INBOX）里的退信（NDR）来判断邮箱是否还有效：不展示邮件、不解析回复与退订、不改邮件状态（一律 `BODY.PEEK[]`，不发 `UID STORE`）、不删信不移动、只读 INBOX 且默认只回溯最近 7 天；不抓客户网站、不走第三方邮件服务商中转；不支持抄送/密送。
-- 联网查找联系人只在用户手动触发时走 DeepSeek 官方 Search API（`POST {base}/v1/tools/search`，Bearer 鉴权，复用 AI 的地址与 Key，不走 chat 工具；`src/obsidian/web-search.ts` 的 `SearchProvider` 目前只有 DeepSeek 一项）：把搜索结果的 `summary` / 正文里的联系方式行 + 用户粘贴的内容交给 AI 按固定 JSON 契约（`CONTACT_SEARCH_SYSTEM_PROMPT`）抽出候选，**必须经复选框确认**才写盘；新增默认全选、已有联系人的补充默认不选；写入仍只经 `src/core/contact-editor.ts`（`appendContactToContent` / `replaceContactInContent`），更新只做增补（不删已有联系方式、不改 `#联系状态/…`、不覆盖真人姓名与已有备注），只动联系人区段，来源链接与证据不落盘。
+- 联网查找联系人只在用户手动触发时走 DeepSeek 官方 Search API（`POST {base}/v1/tools/search`，Bearer 鉴权，复用 AI 的地址与 Key，不走 chat 工具；`src/obsidian/web-search.ts` 的 `SearchProvider` 目前只有 DeepSeek 一项）：把搜索结果的 `summary` / 正文里的联系方式行 + 用户粘贴的内容交给 AI 按固定 JSON 契约（`CONTACT_SEARCH_SYSTEM_PROMPT`）抽出候选；找谁优先、保留谁、谁排前面、保留多少位由设置 `contactSearchInstructionFile` 指向的 Markdown 文件决定（`src/core/prompt.ts` 的 `DEFAULT_CONTACT_SEARCH_GUIDE` 是内置默认，留空/读不到就用它；只读主文件、不展开双链；超过 `MAX_CONTACT_SEARCH_GUIDE_CHARS` 截断并告警；默认文案直接列在设置项下方，插件不会自动往 vault 写这个文件），指导块只能改变取舍与顺序、不得改变输出契约，候选上限仍写死在 `MAX_SEARCH_CONTACTS` / `MAX_SEARCH_UPDATES`（= 20，按模型返回顺序截断）；**必须经复选框确认**才写盘；新增默认全选、已有联系人的补充默认不选；写入仍只经 `src/core/contact-editor.ts`（`appendContactToContent` / `replaceContactInContent`），更新只做增补（不删已有联系方式、不改 `#联系状态/…`、不覆盖真人姓名与已有备注），只动联系人区段，来源链接与证据不落盘。
 - 一个客户可以针对多位适合的联系人各生成一封邮件（不限制每客户封数）；本地没有带邮箱联系人不调用 AI，AI 判断没有合适联系人时只标记提醒。
 - 客户原始笔记只允许写：`AI开发信息`、用户勾选发送提醒 / 邮件发送成功后更新的 `最近联系时间`，同一时机把未开发的 `进度` 提升为 `2.初步开发`，以及联系状态标记——只在 `## Contact` / `## 联系人` 区段里包含该联系方式的那一行值后面增删一个 `#联系状态/<状态>` 标签。
   - `AI开发信息` 只在验收通过时写入一个双链。
@@ -19,7 +19,7 @@
 - 例外（用户主动操作）：ribbon「管理当前客户联系人」会改该客户笔记的 `## Contact` / `## 联系人` 区段（新增 / 编辑 / 删除，逻辑在 `src/core/contact-editor.ts`，按行操作、只动目标联系人块），其它区段与 frontmatter 不碰；不动 AI 文件里的邮件块与 `## 发送提醒`。表单里岗位可选历史项（`settings.contactRoleHistory`，最多 50 条）也可自填；渠道标签作为电话/链接行尾的选项：电话行用复选框多选（一个号码可同时是 WhatsApp / WeChat 等，可不选，显示 `channelDisplayLabel` 的可读名称，按可读名称去重），链接行自动识别平台用复选框/下拉单选，写进文件仍是 `#Contact/...`（同一行可多个标签，内容去掉全部标签），认不出行的旧渠道原样保留（`extraChannels`），不再有单独的「其它渠道」输入框；备注写在首行 `- 姓名(岗位) 备注`，岗位未知写空小括号 `- 姓名() 备注`（`splitNameAndRole` 把空括号当姓名/备注的分隔符，`raw` 会去掉这组空括号；括号紧贴姓名或括号里只有号码/符号时也当岗位分隔符，落单括号会被丢掉；备注里的号码不再被当成电话（`extractTokens(text, true)`），避免 `(222) 3333` 这种备注把姓名和括号切断）。
 - 姓名保留字：不知道对方姓名时姓名写 `官网公共`（公司公共邮箱）或 `无姓名`，两者都作为常用选项固定排在表单姓名下拉最前面（`src/core/contact-name.ts` 的 `contactNameKind` / `CONTACT_NAME_OPTIONS`）；读取端还认 `官网公共邮箱` / `公共邮箱` / `公司公共邮箱` / `未具名` / `未命名联系人`，以及旧数据里「用邮箱当名字」的情况，都算非真人（写入端只写规范写法）。文件里仍写 `- 官网公共() 备注`、`- 无姓名(采购) 备注`，不加字段不加标签；编辑回填时统一成规范写法（`canonicalContactName`）。提示词里非真人联系人的 `name` 给空串并带 `name_kind`（`generic` / `missing`），称呼规则（只在用户提示词，不进系统提示词）要求这类联系人一律用对方公司/团队名称称呼，不得把保留字或邮箱当人名；邮件块 `contact` 与发送提醒标题仍写文件里的名字文本。
 - AI 输出结构由插件定义（`src/core/schema.ts`），指令文件只能提供业务知识，不能改变字段。
-- 系统提示词固定在代码里（`src/core/prompt.ts` 的 `EMAIL_SYSTEM_PROMPT` 等），**不提供设置项**。里面只写代码会校验/补全的硬约束（JSON 契约、`contact_id`、附件与内嵌图、不写签名、不输出发送时间）和两条安全底线；写作风格、角色、市场策略一律写在 AI 指令文件里。同一规则只在系统提示词或用户提示词里出现一次。
+- 系统提示词固定在代码里（`src/core/prompt.ts` 的 `EMAIL_SYSTEM_PROMPT` 等），**不提供设置项**。里面只写代码会校验/补全的硬约束（JSON 契约、`contact_id`、附件与内嵌图、不写签名、不输出发送时间）和两条安全底线；写作风格、角色、市场策略一律写在 AI 指令文件里。同一规则只在系统提示词或用户提示词里出现一次。唯一例外是联网查找联系人的**人物筛选与排序指导**（找谁 / 保留谁 / 排序 / 数量，不含数据结构）：放在 `settings.contactSearchInstructionFile` 指向的 Markdown 文件里，作为用户提示词里的独立区块注入（`buildContactSearchUserPrompt` 的 `guide` 入参，空则用 `DEFAULT_CONTACT_SEARCH_GUIDE`）。
 
 ## 目录结构
 

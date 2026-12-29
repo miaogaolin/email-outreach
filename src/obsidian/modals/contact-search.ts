@@ -42,6 +42,11 @@ export interface ContactSearchHost {
 	rememberRole(role: string | null): void;
 	/** AI 指令文件（业务知识）；没配置或读不到返回 null。 */
 	loadKnowledge(): Promise<KnowledgeBundle | null>;
+	/**
+	 * 人物筛选与排序指导（可编辑文件）；
+	 * 未配置 / 读不到时会回退内置默认并带回 warnings。
+	 */
+	loadContactSearchGuide(): Promise<{ text: string; warnings: string[] }>;
 	/** 客户资料（frontmatter 摘要 / 联系人区段 / 正文摘录）。 */
 	loadCustomerPayload(
 		record: CustomerRecord,
@@ -217,6 +222,8 @@ export class ContactSearchModal extends Modal {
 			const contacts = parseContacts(content).contacts;
 			const payload = await this.host.loadCustomerPayload(this.record);
 			const knowledge = await this.host.loadKnowledge();
+			const guide = await this.host.loadContactSearchGuide();
+			this.warnings.push(...guide.warnings);
 
 			const queries = buildSearchQueries({
 				customerName: this.record.name,
@@ -270,6 +277,7 @@ export class ContactSearchModal extends Modal {
 				contacts,
 				userText,
 				searchMaterial,
+				guide: guide.text,
 			});
 
 			let validation = await this.extract(user, token, combinedMaterial, contacts);

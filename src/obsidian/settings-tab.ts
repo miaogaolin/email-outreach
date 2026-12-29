@@ -19,6 +19,7 @@ import {
 	type WorkbenchMode,
 } from "./settings";
 import { signaturePreviewHtml } from "../core/signature";
+import { DEFAULT_CONTACT_SEARCH_GUIDE } from "../core/prompt";
 import { moveChannelConfig } from "../core/channel-config";
 import type { OutreachPluginApi } from "./plugin-api";
 import { confirm } from "./modals/confirm";
@@ -325,6 +326,32 @@ export class EmailOutreachSettingTab extends PluginSettingTab {
 					onPick: (value) => void saveInstructionFile(value),
 				});
 			});
+
+		const saveSearchGuideFile = async (value: string): Promise<void> => {
+			this.host.settings.contactSearchInstructionFile = value.trim();
+			await this.host.saveSettings();
+		};
+		new Setting(containerEl)
+			.setName("联网查找联系人指导文件")
+			.setDesc(
+				"指向一个 Markdown 文件，只写找谁、保留谁、谁排前面、保留多少位（不涉及返回的数据结构，字段格式由程序固定）。可省略 .md 扩展名，也接受 [[双链]] 写法；只读这个文件本身，填了每次联网查找都会自动读。留空、解析不到或读不到时用下面的内置默认。程序硬上限仍是 20 位新联系人 + 20 条补充，写更多也不会超过。",
+			)
+			.addText((text) => {
+				text
+					.setPlaceholder("2. Permanent/AI 邮件开发/联网查找联系人.md")
+					.setValue(this.host.settings.contactSearchInstructionFile)
+					.onChange((value) => saveSearchGuideFile(value));
+				this.attachPathSuggest(text.inputEl, {
+					mode: "file",
+					extensions: ["md"],
+					onPick: (value) => void saveSearchGuideFile(value),
+				});
+			});
+		const defaultGuideEl = containerEl.createDiv({ cls: "eo-muted" });
+		defaultGuideEl.style.whiteSpace = "pre-line";
+		defaultGuideEl.setText(
+			`内置默认（可照抄到文件里再改）：\n${DEFAULT_CONTACT_SEARCH_GUIDE}`,
+		);
 
 		const saveCustomerDir = async (value: string): Promise<void> => {
 			this.host.settings.customerDir = value.trim();

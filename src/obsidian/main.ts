@@ -78,7 +78,9 @@ import {
 } from "../core/channel-greeting";
 import {
 	CONTACT_SEARCH_SYSTEM_PROMPT,
+	DEFAULT_CONTACT_SEARCH_GUIDE,
 	EMAIL_SYSTEM_PROMPT,
+	resolveContactSearchGuide,
 	buildEmailRevisionPrompt,
 	buildEmailUserPrompt,
 	type KnowledgeBundle,
@@ -1060,6 +1062,7 @@ export default class EmailOutreachPlugin
 					return null;
 				}
 			},
+			loadContactSearchGuide: () => this.loadContactSearchGuide(),
 			loadCustomerPayload: async (target) => {
 				const payload = await this.repo.load(
 					target,
@@ -1102,6 +1105,46 @@ export default class EmailOutreachPlugin
 			throw new Error(detail);
 		}
 		return `联网搜索可用：取到 ${result.hits.length} 条来源（${result.hits[0]!.url}）`;
+	}
+
+	/**
+	 * 联网查找联系人的可编辑指导（找谁 / 保留谁 / 排序 / 数量）。
+	 * 只读主文件本身，不展开其中的双链文章；未配置、解析不到或读失败时
+	 * 回退内置默认（读失败带 warning，不阻断查找）。
+	 */
+	private async loadContactSearchGuide(): Promise<{
+		text: string;
+		warnings: string[];
+	}> {
+		const rawPath = this.settings.contactSearchInstructionFile.trim();
+		if (!rawPath) return resolveContactSearchGuide(null);
+		const resolution = this.knowledgeLoader.resolveMainFile(rawPath);
+		if (!resolution.file) {
+			const detail =
+				resolution.duplicates.length > 0
+					? `同名文件有多个：${resolution.duplicates.join("、")}`
+					: "找不到文件";
+			return {
+				text: DEFAULT_CONTACT_SEARCH_GUIDE,
+				warnings: [
+					`联网查找指导文件（${rawPath}）读取失败：${detail}；本次改用内置默认指导`,
+				],
+			};
+		}
+		try {
+			const content = await this.app.vault.cachedRead(resolution.file);
+			return resolveContactSearchGuide(content);
+		} catch (error) {
+			console.warn("[email-outreach] 联网查找：读取指导文件失败", error);
+			return {
+				text: DEFAULT_CONTACT_SEARCH_GUIDE,
+				warnings: [
+					`联网查找指导文件读取失败：${
+						error instanceof Error ? error.message : String(error)
+					}；本次改用内置默认指导`,
+				],
+			};
+		}
 	}
 
 	async openContacts(record: CustomerRecord): Promise<void> {
