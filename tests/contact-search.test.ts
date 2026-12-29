@@ -825,6 +825,117 @@ test("validateContactSearchResult：update 的备注里带了邮箱也能挤回 
 	);
 });
 
+test("validateContactSearchResult：数组项带标签 / mailto / 尖括号，或整个字段给成字符串时也能抽回邮箱", () => {
+	const contacts = contactsOf();
+	const result = validateContactSearchResult(
+		{
+			contacts: [
+				{
+					name: "Jane Doe",
+					role: "采购经理 邮箱 jane.doe@acme-gloves.com",
+					note: "主要联系人",
+					emails: [
+						"邮箱：jane@acme-gloves.com",
+						"mailto:jane.doe@acme-gloves.com",
+						"<info@acme-gloves.com>",
+					],
+					phones: "tel: +1 555 0100",
+					links: "LinkedIn: https://www.linkedin.com/in/janedoe",
+				},
+			],
+			updates: [],
+		},
+		{
+			contacts,
+			material: `${MATERIAL}\n邮箱：jane@acme-gloves.com`,
+		},
+	);
+	assert(result.ok, `校验应通过：${result.errors.join("；")}`);
+	const candidate = result.contacts[0]!;
+	assertEqual(
+		candidate.emails,
+		[
+			"jane@acme-gloves.com",
+			"jane.doe@acme-gloves.com",
+			"info@acme-gloves.com",
+		],
+		"带标签 / mailto / 尖括号的邮箱都要能抽回",
+	);
+	assertEqual(candidate.phones.length, 1, "字符串形式的 phones 也能读");
+	assertEqual(candidate.phones[0]!.value, "+1 555 0100", "tel: 前缀被剥掉");
+	assertEqual(
+		candidate.links,
+		["https://www.linkedin.com/in/janedoe"],
+		"带标签的链接也能读",
+	);
+	assert(
+		!candidate.role || !candidate.role.includes("@"),
+		`岗位里不能再带邮箱：${candidate.role}`,
+	);
+});
+
+test("validateContactSearchResult：备注里邮箱带空格（sales @ host . com）也能抽回", () => {
+	const contacts = contactsOf();
+	const result = validateContactSearchResult(
+		{
+			contacts: [
+				{
+					name: "Spaced Email",
+					role: "",
+					note: "采购 buyer @ acme-gloves . com",
+					emails: [],
+					phones: [],
+					links: [],
+				},
+			],
+			updates: [],
+		},
+		{ contacts, material: `${MATERIAL}\n采购 buyer @ acme-gloves . com` },
+	);
+	assert(result.ok, `校验应通过：${result.errors.join("；")}`);
+	assertEqual(
+		result.contacts[0]!.emails,
+		["buyer@acme-gloves.com"],
+		"空格混淆的邮箱也要能抽回",
+	);
+	assertEqual(result.contacts[0]!.note, "采购", "备注里只剩说明");
+});
+
+test("mergeContactCandidate：已有备注里混着邮箱时拆回 emails，写入后首行不再带邮箱", () => {
+	const note = `## Contact\n- Jane Doe(采购经理) 主要联系人 jane [at] acme-gloves [dot] com\n\t- jane@acme-gloves.com\n`;
+	const jane = parseContacts(note).contacts[0]!;
+	const merged = mergeContactCandidate(jane, {
+		name: null,
+		role: null,
+		note: "",
+		emails: [],
+		phones: [{ value: "+1 555 0199", channel: "WhatsApp" }],
+		links: [],
+	})!;
+	assert(
+		merged.changes.some(
+			(line) => line.includes("备注：移除") && line.includes("jane@acme-gloves.com"),
+		),
+		`差异里要能看到备注被清理：${JSON.stringify(merged.changes)}`,
+	);
+	assertEqual(merged.draft.note, "主要联系人", "备注只剩说明");
+	assertEqual(
+		merged.draft.emails.map((row) => row.value),
+		["jane@acme-gloves.com"],
+		"邮箱不重复，但留在 emails 里",
+	);
+	const result = replaceContactInContent(
+		note,
+		{ line: jane.line, raw: jane.raw },
+		merged.draft,
+	);
+	assert(result.ok, `替换成功：${result.error ?? ""}`);
+	const after = parseContacts(result.content).contacts[0]!;
+	assert(!after.raw.includes("@"), `首行不应再带邮箱：${after.raw}`);
+	assert(after.emails.includes("jane@acme-gloves.com"), "邮箱仍是独立一行");
+	assert(after.phones.includes("+1 555 0199"), "新电话已写入");
+});
+
 test("小工具：normalizePhone / phoneTagsForChannel / linkKey", () => {
 	assertEqual(normalizePhone("+1 (555) 010-0199"), "+1 (555) 010-0199", "保留可读分隔符");
 	assertEqual(normalizePhone("abc"), null, "非号码返回 null");

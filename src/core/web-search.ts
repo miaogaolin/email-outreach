@@ -166,12 +166,21 @@ export function decodeHtmlEntities(text: string): string {
 
 /**
  * 把常见邮箱混淆写法归一回来：`sales [at] acme [dot] com`、`sales(at)acme.com`、
- * `&#64;` 都变回 `sales@acme.com`。用来做匹配与校验，不改变原文展示。
+ * `sales @ acme . com`、`&#64;` 都变回 `sales@acme.com`；`mailto:` 前缀也拆掉。
+ * 用来做匹配与校验，不改变原文展示。
  */
 export function normalizeContactText(text: string): string {
-	return decodeHtmlEntities(text ?? "")
+	let out = decodeHtmlEntities(text ?? "")
 		.replace(/\s*[\[\(\{]\s*at\s*[\]\)\}]\s*/gi, "@")
-		.replace(/\s*[\[\(\{]\s*dot\s*[\]\)\}]\s*/gi, ".");
+		.replace(/\s*[\[\(\{]\s*dot\s*[\]\)\}]\s*/gi, ".")
+		.replace(/mailto:/gi, "");
+	// `sales @ acme . com`：只在 本地部分@域名.后缀 的形状下收紧空格
+	out = out.replace(
+		/([A-Za-z0-9._%+'-]+)\s*@\s*([A-Za-z0-9-]+(?:\s*\.\s*[A-Za-z0-9-]+)+)/g,
+		(_match, user: string, host: string) =>
+			`${user}@${host.replace(/\s*\.\s*/g, ".")}`,
+	);
+	return out;
 }
 
 /** 邮箱形状的字符串是不是文件（`icon@2x.png`）而不是邮箱。 */
