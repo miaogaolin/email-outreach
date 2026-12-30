@@ -2258,8 +2258,20 @@ a.eo-dev-cell:focus-visible {
 }
 
 /* 插入收件箱邮件弹窗 */
+.modal:has(.eo-inbox-pick) {
+	width: min(660px, 92vw);
+}
+
 .eo-inbox-pick {
-	min-width: min(560px, 90vw);
+	display: flex;
+	flex-direction: column;
+	width: 100%;
+	max-height: min(72vh, 660px);
+	overflow: hidden;
+}
+
+.eo-inbox-pick h2 {
+	flex: 0 0 auto;
 }
 
 .eo-inbox-pick-toolbar {
@@ -2268,11 +2280,12 @@ a.eo-dev-cell:focus-visible {
 	gap: 12px;
 	flex-wrap: wrap;
 	margin: 4px 0 10px;
+	flex: 0 0 auto;
 }
 
 .eo-inbox-pick-toolbar select.eo-inbox-pick-select {
-	flex: 1 1 260px;
-	min-width: 200px;
+	flex: 1 1 220px;
+	min-width: 160px;
 	height: var(--input-height);
 	font-size: var(--font-ui-small);
 }
@@ -2291,34 +2304,31 @@ a.eo-dev-cell:focus-visible {
 	margin: 0;
 }
 
-.eo-inbox-pick-hint {
-	font-size: var(--font-ui-smaller);
-	color: var(--text-muted);
-	margin: 8px 0;
-	line-height: 1.6;
-}
-
 .eo-inbox-pick-status {
+	flex: 0 0 auto;
 	font-size: var(--font-ui-smaller);
 	color: var(--text-muted);
-	margin: 8px 0;
+	margin: 4px 0 8px;
 }
 
 .eo-inbox-pick-error {
+	flex: 0 0 auto;
 	font-size: var(--font-ui-smaller);
 	color: var(--text-error);
-	margin: 8px 0;
+	margin: 4px 0 8px;
 	overflow-wrap: anywhere;
 }
 
 .eo-inbox-pick-warning {
+	flex: 0 0 auto;
 	font-size: var(--font-ui-smaller);
 	color: var(--text-warning);
-	margin: 4px 0;
+	margin: 2px 0;
 	overflow-wrap: anywhere;
 }
 
 .eo-inbox-pick-empty {
+	flex: 0 0 auto;
 	font-size: var(--font-ui-small);
 	color: var(--text-muted);
 	margin: 12px 0;
@@ -2333,49 +2343,48 @@ a.eo-dev-cell:focus-visible {
 }
 
 .eo-inbox-pick-list {
+	flex: 1 1 auto;
+	min-height: 0;
 	display: flex;
 	flex-direction: column;
 	gap: 8px;
-	max-height: 48vh;
 	overflow-y: auto;
-	padding: 2px;
+	padding: 2px 6px 2px 2px;
 }
 
 .eo-inbox-pick-mail {
 	display: flex;
-	flex-direction: column;
-	align-items: stretch;
-	gap: 4px;
-	width: 100%;
-	height: auto;
-	text-align: left;
+	align-items: center;
+	gap: 12px;
+	flex: 0 0 auto;
 	padding: 10px 12px;
-	line-height: 1.45;
-	white-space: normal;
-	overflow-wrap: anywhere;
 	background: var(--background-secondary);
 	border: 1px solid var(--background-modifier-border);
 	border-radius: 8px;
-	box-shadow: none;
-	color: var(--text-normal);
-	cursor: pointer;
 }
 
-.eo-inbox-pick-mail:hover:not(:disabled),
-.eo-inbox-pick-mail:focus-visible {
-	background: var(--background-modifier-hover);
+.eo-inbox-pick-mail:hover {
 	border-color: var(--interactive-accent);
 }
 
-.eo-inbox-pick-mail:disabled {
-	opacity: 0.6;
-	cursor: default;
+.eo-inbox-pick-mail-info {
+	flex: 1 1 auto;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
 }
 
 .eo-inbox-pick-mail-subject {
 	font-size: var(--font-ui-small);
 	font-weight: 600;
 	color: var(--text-normal);
+	line-height: 1.45;
+	overflow-wrap: anywhere;
+	display: -webkit-box;
+	-webkit-line-clamp: 2;
+	-webkit-box-orient: vertical;
+	overflow: hidden;
 }
 
 .eo-inbox-pick-mail-meta {
@@ -2385,6 +2394,7 @@ a.eo-dev-cell:focus-visible {
 	gap: 6px;
 	font-size: var(--font-ui-smaller);
 	color: var(--text-muted);
+	overflow-wrap: anywhere;
 }
 
 .eo-inbox-pick-chip {
@@ -2396,25 +2406,15 @@ a.eo-dev-cell:focus-visible {
 	line-height: 1.6;
 }
 
-.eo-inbox-pick-meta {
+.eo-inbox-pick-insert {
+	flex: 0 0 auto;
+	height: auto;
+	padding: 4px 14px;
 	font-size: var(--font-ui-small);
-	line-height: 1.7;
-	margin-bottom: 8px;
-	overflow-wrap: anywhere;
+	cursor: pointer;
 }
 
-.eo-inbox-pick-body {
-	width: 100%;
-	font-family: var(--font-monospace);
-	font-size: var(--font-ui-smaller);
-	line-height: 1.6;
-}
-
-.eo-inbox-pick-attachment {
-	display: flex;
-	align-items: center;
-	gap: 6px;
-	font-size: var(--font-ui-small);
-	padding: 2px 0;
-	overflow-wrap: anywhere;
+.eo-inbox-pick .eo-modal-buttons {
+	flex: 0 0 auto;
+	margin-top: 12px;
 }

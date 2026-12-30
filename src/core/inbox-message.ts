@@ -339,6 +339,63 @@ const SIGNATURE_LINE_RES: RegExp[] = [
 	/^Sent from (?:Outlook|Mail for Windows)/i,
 ];
 
+/** 联系方式行（签名里几乎一定有）：邮箱 / 电话 / 网址 / 地址等开头，或 Outlook 的 mailto/tel 写法。 */
+const CONTACT_LINE_RE =
+	/^(?:e-?mail|correo(?:\s+electr[oó]nico)?|mail|tel[eé]?f?o?no?|tel\.?|t\.?f\.?n?\.?|phone|mobile|cell|cel|m[oó]vil|whatsapp|web|website|sitio|www|http|fax|direcci[oó]n|address|邮箱|电子邮件|电话|手机|网址)\s*[:：.\-]?\s*\S/i;
+const BARE_URL_RE = /^(?:https?:\/\/|www\.)\S+$/i;
+const BARE_EMAIL_RE = /^[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
+
+function looksLikeContactLine(line: string): boolean {
+	const text = (line ?? "").trim();
+	if (!text) return false;
+	if (CONTACT_LINE_RE.test(text)) return true;
+	if (/\b(?:mailto|tel):/i.test(text)) return true;
+	if (BARE_URL_RE.test(text) || BARE_EMAIL_RE.test(text)) return true;
+	return false;
+}
+
+/** 签名里的姓名 / 公司 / 职位行：短、无句末标点、不是链接。 */
+function looksLikeSignatureText(line: string): boolean {
+	const text = (line ?? "").trim();
+	if (!text) return false;
+	if (/^[\uFFFC\u200b\s\-–—]+$/.test(text)) return true;
+	if (text.length > 80) return false;
+	if (/[.!?。！？,，;；]$/.test(text)) return false;
+	if (/[<>@]/.test(text)) return false;
+	return true;
+}
+
+/**
+ * 结尾那一坨签名块（姓名 / 公司 / Email / Tel / Web）的起始行；没有返回 -1。
+ * 只在「最后 8 行里出现联系方式行」时才动手，并且从联系方式行往上收短行，
+ * 碰到像正文的行（长句、句末标点）就停，不会把正文吃掉。
+ */
+function trailingSignatureBlockStart(lines: string[]): number {
+	let end = lines.length - 1;
+	while (end >= 0 && (lines[end] ?? "").trim() === "") end--;
+	if (end < 0) return -1;
+	let contactIndex = -1;
+	const floor = Math.max(0, end - 7);
+	for (let i = end; i >= floor; i--) {
+		if (looksLikeContactLine(lines[i] ?? "")) {
+			contactIndex = i;
+			break;
+		}
+	}
+	if (contactIndex < 0) return -1;
+	let start = contactIndex;
+	let steps = 0;
+	for (let i = contactIndex - 1; i >= 0 && steps < 8; i--) {
+		const line = (lines[i] ?? "").trim();
+		if (line === "") break;
+		// 联系方式行（Tel / Web / 地址……）和短文本行（姓名 / 公司 / 职位）都算签名块。
+		if (!looksLikeContactLine(line) && !looksLikeSignatureText(line)) break;
+		start = i;
+		steps += 1;
+	}
+	return start;
+}
+
 export interface StripSignatureOptions {
 	/** 我方签名纯文本（`emailSignatureHtml` 经 `htmlToPlainText`）；空则不做兜底。 */
 	ownSignatureText?: string;
@@ -413,6 +470,10 @@ export function stripSignatureAndQuotes(
 			break;
 		}
 	}
+	const blockStart = trailingSignatureBlockStart(kept);
+	if (blockStart >= 0 && (sigCut < 0 || blockStart < sigCut)) {
+		sigCut = blockStart;
+	}
 	let removedSignature = false;
 	if (sigCut >= 0) {
 		kept = kept.slice(0, sigCut);
@@ -437,6 +498,13 @@ export function stripSignatureAndQuotes(
 		}
 	}
 
+	// 签名块里常见的占位图（U+FFFC）、零宽字符留在结尾也没意义，顺手清掉。
+	while (
+		kept.length > 0 &&
+		/^[\uFFFC\u200b\u200c\u200d\s]*$/.test(kept[kept.length - 1] ?? "")
+	) {
+		kept.pop();
+	}
 	const text = kept
 		.join("\n")
 		.replace(/[ \t]+$/gm, "")
@@ -641,7 +709,10 @@ export interface InboxInsertBlockInput {
 	attachmentPaths?: string[];
 }
 
-/** 生成插入到光标处的 Markdown 块（`- 附件：` 行没有附件时不写）。 */
+/**
+ * 生成插入到光标处的 Markdown 块：只有元数据行 + 正文，**不写标题**；
+ * `- 附件：` 行没有附件时不写。
+ */
 export function renderInboxInsertBlock(input: InboxInsertBlockInput): string {
 	const subject =
 		(input.subject ?? "").replace(/\s+/g, " ").trim() || "（无主题）";
@@ -652,7 +723,7 @@ export function renderInboxInsertBlock(input: InboxInsertBlockInput): string {
 		fromName && fromEmail
 			? `${fromName} <${fromEmail}>`
 			: fromEmail || fromName;
-	const lines = [`### 邮件 ${timeText} · ${subject}`.trim()];
+	const lines: string[] = [];
 	if (fromText) lines.push(`- 发件人：${fromText}`);
 	lines.push(`- 时间：${timeText}`.trim());
 	lines.push(`- 主题：${subject}`);

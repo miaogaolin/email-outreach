@@ -11663,6 +11663,73 @@ const SIGNATURE_LINE_RES = [
     /^Get Outlook for (?:iOS|Android)$/i,
     /^Sent from (?:Outlook|Mail for Windows)/i,
 ];
+/** 联系方式行（签名里几乎一定有）：邮箱 / 电话 / 网址 / 地址等开头，或 Outlook 的 mailto/tel 写法。 */
+const CONTACT_LINE_RE = /^(?:e-?mail|correo(?:\s+electr[oó]nico)?|mail|tel[eé]?f?o?no?|tel\.?|t\.?f\.?n?\.?|phone|mobile|cell|cel|m[oó]vil|whatsapp|web|website|sitio|www|http|fax|direcci[oó]n|address|邮箱|电子邮件|电话|手机|网址)\s*[:：.\-]?\s*\S/i;
+const BARE_URL_RE = /^(?:https?:\/\/|www\.)\S+$/i;
+const BARE_EMAIL_RE = /^[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
+function looksLikeContactLine(line) {
+    const text = (line !== null && line !== void 0 ? line : "").trim();
+    if (!text)
+        return false;
+    if (CONTACT_LINE_RE.test(text))
+        return true;
+    if (/\b(?:mailto|tel):/i.test(text))
+        return true;
+    if (BARE_URL_RE.test(text) || BARE_EMAIL_RE.test(text))
+        return true;
+    return false;
+}
+/** 签名里的姓名 / 公司 / 职位行：短、无句末标点、不是链接。 */
+function looksLikeSignatureText(line) {
+    const text = (line !== null && line !== void 0 ? line : "").trim();
+    if (!text)
+        return false;
+    if (/^[\uFFFC\u200b\s\-–—]+$/.test(text))
+        return true;
+    if (text.length > 80)
+        return false;
+    if (/[.!?。！？,，;；]$/.test(text))
+        return false;
+    if (/[<>@]/.test(text))
+        return false;
+    return true;
+}
+/**
+ * 结尾那一坨签名块（姓名 / 公司 / Email / Tel / Web）的起始行；没有返回 -1。
+ * 只在「最后 8 行里出现联系方式行」时才动手，并且从联系方式行往上收短行，
+ * 碰到像正文的行（长句、句末标点）就停，不会把正文吃掉。
+ */
+function trailingSignatureBlockStart(lines) {
+    var _a, _b, _c;
+    let end = lines.length - 1;
+    while (end >= 0 && ((_a = lines[end]) !== null && _a !== void 0 ? _a : "").trim() === "")
+        end--;
+    if (end < 0)
+        return -1;
+    let contactIndex = -1;
+    const floor = Math.max(0, end - 7);
+    for (let i = end; i >= floor; i--) {
+        if (looksLikeContactLine((_b = lines[i]) !== null && _b !== void 0 ? _b : "")) {
+            contactIndex = i;
+            break;
+        }
+    }
+    if (contactIndex < 0)
+        return -1;
+    let start = contactIndex;
+    let steps = 0;
+    for (let i = contactIndex - 1; i >= 0 && steps < 8; i--) {
+        const line = ((_c = lines[i]) !== null && _c !== void 0 ? _c : "").trim();
+        if (line === "")
+            break;
+        // 联系方式行（Tel / Web / 地址……）和短文本行（姓名 / 公司 / 职位）都算签名块。
+        if (!looksLikeContactLine(line) && !looksLikeSignatureText(line))
+            break;
+        start = i;
+        steps += 1;
+    }
+    return start;
+}
 /** 结尾整段 `>` 引用块的第一行下标；没有返回 -1。 */
 function trailingQuoteStart(lines) {
     var _a, _b, _c;
@@ -11694,7 +11761,7 @@ function trailingQuoteStart(lines) {
  * 顺序：引用 → 签名 → 我方签名兜底；裁完为空就退回原文，绝不把正文裁没。
  */
 function stripSignatureAndQuotes(input, options = {}) {
-    var _a, _b, _c;
+    var _a, _b, _c, _d;
     const original = (input !== null && input !== void 0 ? input : "").replace(/\r\n?/g, "\n");
     const trimmedOriginal = original.trim();
     if (!trimmedOriginal) {
@@ -11726,6 +11793,10 @@ function stripSignatureAndQuotes(input, options = {}) {
             break;
         }
     }
+    const blockStart = trailingSignatureBlockStart(kept);
+    if (blockStart >= 0 && (sigCut < 0 || blockStart < sigCut)) {
+        sigCut = blockStart;
+    }
     let removedSignature = false;
     if (sigCut >= 0) {
         kept = kept.slice(0, sigCut);
@@ -11745,6 +11816,11 @@ function stripSignatureAndQuotes(input, options = {}) {
                 removedSignature = true;
             }
         }
+    }
+    // 签名块里常见的占位图（U+FFFC）、零宽字符留在结尾也没意义，顺手清掉。
+    while (kept.length > 0 &&
+        /^[\uFFFC\u200b\u200c\u200d\s]*$/.test((_d = kept[kept.length - 1]) !== null && _d !== void 0 ? _d : "")) {
+        kept.pop();
     }
     const text = kept
         .join("\n")
@@ -11907,7 +11983,10 @@ function formatInboxTime(dateMs, timezone) {
     const pad = (value) => String(value).padStart(2, "0");
     return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
-/** 生成插入到光标处的 Markdown 块（`- 附件：` 行没有附件时不写）。 */
+/**
+ * 生成插入到光标处的 Markdown 块：只有元数据行 + 正文，**不写标题**；
+ * `- 附件：` 行没有附件时不写。
+ */
 function renderInboxInsertBlock(input) {
     var _a, _b, _c, _d, _e, _f;
     const subject = ((_a = input.subject) !== null && _a !== void 0 ? _a : "").replace(/\s+/g, " ").trim() || "（无主题）";
@@ -11917,7 +11996,7 @@ function renderInboxInsertBlock(input) {
     const fromText = fromName && fromEmail
         ? `${fromName} <${fromEmail}>`
         : fromEmail || fromName;
-    const lines = [`### 邮件 ${timeText} · ${subject}`.trim()];
+    const lines = [];
     if (fromText)
         lines.push(`- 发件人：${fromText}`);
     lines.push(`- 时间：${timeText}`.trim());
@@ -25108,11 +25187,10 @@ exports.FilterModal = FilterModal;
 __modules["src/obsidian/modals/inbox-pick.ts"] = function(module, exports, require) {
 "use strict";
 /**
- * 「插入收件箱邮件」弹窗：顶部选联系人邮箱 + 「也包含我发给他的邮件」→ 邮件列表 → 预览（可改正文）→ 插入到光标。
+ * 「插入收件箱邮件」弹窗：顶部选联系人邮箱 + 「也包含我发给他的邮件」→ 邮件列表。
  *
- * 选邮箱不换页：一个下拉框固定在顶上，换邮箱直接刷新下面的列表。
- * 收件箱只读（IMAP 查询在宿主里做，见 `main.ts`）。附件与 `cid:` 内嵌图只在点「插入到光标」时
- * 落盘，并且只写最终文本里引用了的那几个文件。
+ * 没有预览/编辑页：列表每一行右边有「插入」按钮，点了就取整封、去签名与引用历史、
+ * 落盘附件与 `cid:` 内嵌图并直接插入到光标处。收件箱只读（IMAP 查询在宿主里做，见 `main.ts`）。
  */
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.InboxPickModal = void 0;
@@ -25138,18 +25216,13 @@ class InboxPickModal extends obsidian_1.Modal {
         super(app);
         this.host = host;
         this.onInsert = onInsert;
-        this.step = "list";
         this.selectedEmail = "";
         this.includeRecipients = false;
         this.messages = [];
         this.listWarnings = [];
         this.listAttempts = [];
         this.mailboxCount = null;
-        this.parsed = null;
-        this.previewWarnings = [];
-        this.bodyText = "";
-        this.checkedAttachments = new Map();
-        this.messageTimeText = "";
+        this.insertingUid = null;
         this.status = "";
         this.error = "";
         this.busy = false;
@@ -25157,8 +25230,7 @@ class InboxPickModal extends obsidian_1.Modal {
     }
     onOpen() {
         var _a, _b, _c, _d, _e;
-        const { contentEl } = this;
-        contentEl.addClass("eo-modal", "eo-inbox-pick");
+        this.contentEl.addClass("eo-modal", "eo-inbox-pick");
         const options = this.host.contactEmails;
         const last = (_b = (_a = this.host.lastEmail) === null || _a === void 0 ? void 0 : _a.trim().toLowerCase()) !== null && _b !== void 0 ? _b : "";
         const hasLast = last !== "" && this.hasEmail(last);
@@ -25200,10 +25272,7 @@ class InboxPickModal extends obsidian_1.Modal {
             return;
         }
         this.renderToolbar();
-        if (this.step === "list")
-            this.renderListBody();
-        else
-            this.renderPreviewBody();
+        this.renderListBody();
     }
     /** 顶部固定的工具条：邮箱下拉 + 「也包含我发给他的邮件」。 */
     renderToolbar() {
@@ -25227,7 +25296,6 @@ class InboxPickModal extends obsidian_1.Modal {
                 return;
             this.selectedEmail = next;
             this.host.rememberEmail(next);
-            this.step = "list";
             void this.loadList();
         });
         const toggle = toolbar.createEl("label", { cls: "eo-inbox-pick-toggle" });
@@ -25236,25 +25304,18 @@ class InboxPickModal extends obsidian_1.Modal {
         checkbox.disabled = this.busy;
         checkbox.addEventListener("change", () => {
             this.includeRecipients = checkbox.checked;
-            this.step = "list";
             void this.loadList();
         });
         toggle.createSpan({ text: "也包含我发给他的邮件" });
     }
-    renderStatus(parent) {
-        if (this.status) {
-            parent.createDiv({ cls: "eo-inbox-pick-status", text: this.status });
-        }
-    }
-    renderError(parent) {
-        if (this.error) {
-            parent.createDiv({ cls: "eo-inbox-pick-error", text: this.error });
-        }
-    }
     renderListBody() {
         const { contentEl } = this;
-        this.renderStatus(contentEl);
-        this.renderError(contentEl);
+        if (this.status) {
+            contentEl.createDiv({ cls: "eo-inbox-pick-status", text: this.status });
+        }
+        if (this.error) {
+            contentEl.createDiv({ cls: "eo-inbox-pick-error", text: this.error });
+        }
         for (const warning of this.listWarnings) {
             contentEl.createDiv({ cls: "eo-inbox-pick-warning", text: warning });
         }
@@ -25282,13 +25343,13 @@ class InboxPickModal extends obsidian_1.Modal {
         if (this.messages.length > 0) {
             const listEl = contentEl.createDiv({ cls: "eo-inbox-pick-list" });
             for (const message of this.messages) {
-                const row = listEl.createEl("button", { cls: "eo-inbox-pick-mail" });
-                row.disabled = this.busy;
-                row.createDiv({
+                const row = listEl.createDiv({ cls: "eo-inbox-pick-mail" });
+                const info = row.createDiv({ cls: "eo-inbox-pick-mail-info" });
+                info.createDiv({
                     cls: "eo-inbox-pick-mail-subject",
                     text: message.summary.subject || "（无主题）",
                 });
-                const meta = row.createDiv({ cls: "eo-inbox-pick-mail-meta" });
+                const meta = info.createDiv({ cls: "eo-inbox-pick-mail-meta" });
                 meta.createSpan({ text: this.timeTextOf(message.summary.dateMs) });
                 const who = message.summary.fromName || message.summary.fromEmail;
                 if (who)
@@ -25299,7 +25360,13 @@ class InboxPickModal extends obsidian_1.Modal {
                         text: message.mailboxLabel,
                     });
                 }
-                row.addEventListener("click", () => void this.loadPreview(message.mailbox, message.uid));
+                const inserting = this.insertingUid === message.uid;
+                const button = row.createEl("button", {
+                    cls: "eo-inbox-pick-insert mod-cta",
+                    text: inserting ? "插入中…" : "插入",
+                });
+                button.disabled = this.busy;
+                button.addEventListener("click", () => void this.insertMessage(message.mailbox, message.uid));
             }
         }
         const actions = contentEl.createDiv({ cls: "eo-modal-buttons" });
@@ -25313,87 +25380,9 @@ class InboxPickModal extends obsidian_1.Modal {
             .createEl("button", { text: "关闭" })
             .addEventListener("click", () => this.close());
     }
-    renderPreviewBody() {
-        var _a;
-        const { contentEl } = this;
-        const parsed = this.parsed;
-        if (!parsed)
-            return;
-        const meta = contentEl.createDiv({ cls: "eo-inbox-pick-meta" });
-        meta.createDiv({ text: `主题：${parsed.subject || "（无主题）"}` });
-        meta.createDiv({
-            text: `发件人：${parsed.fromName
-                ? `${parsed.fromName} <${parsed.fromEmail}>`
-                : parsed.fromEmail || "（未知）"}`,
-        });
-        meta.createDiv({ text: `时间：${this.messageTimeText}` });
-        const notes = [];
-        if (parsed.removedSignature)
-            notes.push("已去掉签名");
-        if (parsed.removedQuote)
-            notes.push("已去掉引用历史");
-        if (parsed.embeddedPaths.length > 0) {
-            notes.push(`正文里 ${parsed.embeddedPaths.length} 张内嵌图已写成双链（会随正文一起落盘）`);
-        }
-        if (notes.length > 0) {
-            contentEl.createDiv({
-                cls: "eo-inbox-pick-hint",
-                text: `${notes.join("；")}。正文可以继续手动改。`,
-            });
-        }
-        const bodyWrap = contentEl.createDiv({ cls: "eo-form-field" });
-        bodyWrap.createEl("label", { text: "正文" });
-        const textarea = bodyWrap.createEl("textarea", {
-            cls: "eo-inbox-pick-body",
-        });
-        textarea.rows = 12;
-        textarea.value = this.bodyText;
-        textarea.addEventListener("input", () => {
-            this.bodyText = textarea.value;
-        });
-        if (parsed.attachmentPaths.length > 0) {
-            const filesWrap = contentEl.createDiv({ cls: "eo-form-field" });
-            filesWrap.createEl("label", {
-                text: "附件（勾选的会写入 attachments/ 并在上面写成双链）",
-            });
-            for (const path of parsed.attachmentPaths) {
-                const row = filesWrap.createDiv({ cls: "eo-inbox-pick-attachment" });
-                const box = row.createEl("input", { type: "checkbox" });
-                box.checked = this.checkedAttachments.get(path) !== false;
-                box.addEventListener("change", () => {
-                    this.checkedAttachments.set(path, box.checked);
-                });
-                row.createSpan({ text: ` ${(_a = path.split("/").pop()) !== null && _a !== void 0 ? _a : path}` });
-            }
-        }
-        for (const warning of this.previewWarnings) {
-            contentEl.createDiv({ cls: "eo-inbox-pick-warning", text: warning });
-        }
-        this.renderStatus(contentEl);
-        this.renderError(contentEl);
-        const actions = contentEl.createDiv({ cls: "eo-modal-buttons" });
-        const insert = actions.createEl("button", {
-            cls: "mod-cta",
-            text: "插入到光标",
-        });
-        insert.disabled = this.busy;
-        insert.addEventListener("click", () => void this.insert());
-        const back = actions.createEl("button", { text: "返回列表" });
-        back.disabled = this.busy;
-        back.addEventListener("click", () => {
-            this.step = "list";
-            this.error = "";
-            this.status = "";
-            this.render();
-        });
-        const close = actions.createEl("button", { text: "取消" });
-        close.disabled = this.busy;
-        close.addEventListener("click", () => this.close());
-    }
     // ------------------------------------------------------------------ 动作
     async loadList() {
         const token = this.token;
-        this.step = "list";
         this.busy = true;
         this.status = `正在读取 ${this.selectedEmail} 的邮件…`;
         this.error = "";
@@ -25424,55 +25413,32 @@ class InboxPickModal extends obsidian_1.Modal {
             }
         }
     }
-    async loadPreview(mailbox, uid) {
+    /** 取整封 → 去签名/引用 → 落盘附件与内嵌图 → 直接插到光标，没有预览页。 */
+    async insertMessage(mailbox, uid) {
+        if (this.busy)
+            return;
         const token = this.token;
         this.busy = true;
+        this.insertingUid = uid;
         this.error = "";
-        this.status = "正在读取整封邮件…";
+        this.status = "正在读取整封邮件并插入…";
         this.render();
         try {
             const parsed = await this.host.loadMessage(mailbox, uid, token);
             if (token.canceled)
                 return;
-            this.parsed = parsed;
-            this.bodyText = parsed.body;
-            this.previewWarnings = [...this.listWarnings, ...parsed.warnings];
-            this.messageTimeText = this.timeTextOf(parsed.dateMs);
-            this.checkedAttachments = new Map(parsed.attachmentPaths.map((path) => [path, true]));
-            this.step = "preview";
-        }
-        catch (error) {
-            if (token.canceled)
-                return;
-            this.error = error instanceof Error ? error.message : String(error);
-        }
-        finally {
-            if (!token.canceled) {
-                this.busy = false;
-                this.status = "";
-                this.render();
-            }
-        }
-    }
-    async insert() {
-        const parsed = this.parsed;
-        if (!parsed || this.busy)
-            return;
-        this.busy = true;
-        this.error = "";
-        this.status = "正在写入附件…";
-        this.render();
-        try {
-            const attachmentPaths = parsed.attachmentPaths.filter((path) => this.checkedAttachments.get(path) !== false);
+            const timeText = parsed.dateMs > 0
+                ? (0, inbox_message_1.formatInboxTime)(parsed.dateMs, this.host.timezone)
+                : "（时间未知）";
             let text = (0, inbox_message_1.renderInboxInsertBlock)({
                 subject: parsed.subject,
                 fromName: parsed.fromName,
                 fromEmail: parsed.fromEmail,
-                timeText: this.messageTimeText,
-                body: this.bodyText,
-                attachmentPaths,
+                timeText,
+                body: parsed.body,
+                attachmentPaths: parsed.attachmentPaths,
             });
-            // 只落盘最终文本里真的引用到的文件（正文里嵌出的内嵌图 + 勾选的附件）。
+            // 只落盘最终文本里真的引用到的文件（正文里嵌出的内嵌图 + 附件行）。
             const referenced = wikiPathsInText(text);
             const filesByPath = new Map(parsed.files.map((file) => [file.path, file]));
             for (const path of referenced) {
@@ -25485,11 +25451,17 @@ class InboxPickModal extends obsidian_1.Modal {
             }
             this.onInsert(text);
             new obsidian_1.Notice(`已把邮件「${parsed.subject || "（无主题）"}」插入到光标`);
+            if (parsed.warnings.length > 0) {
+                new obsidian_1.Notice(`这封邮件有 ${parsed.warnings.length} 条提示，见 .state/inbox-pick-log.jsonl`, 6000);
+            }
             this.close();
         }
         catch (error) {
+            if (token.canceled)
+                return;
             this.error = `插入失败：${error instanceof Error ? error.message : String(error)}`;
             this.busy = false;
+            this.insertingUid = null;
             this.status = "";
             this.render();
             new obsidian_1.Notice(this.error, 9000);

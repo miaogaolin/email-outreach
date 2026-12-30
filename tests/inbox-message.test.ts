@@ -204,6 +204,49 @@ test("我方签名兜底与手机尾巴", () => {
 	assertEqual(mobile.removedSignature, true, "标记去掉了签名");
 });
 
+test("结尾的联系方式签名块（姓名 / 公司 / Email / Tel / Web）整块剪掉，不动正文里的称呼", () => {
+	const input = [
+		"Buen dia.",
+		"",
+		"Revisamos el producto y nos llama demasiado la atención, queremos ser proveedores de ustedes.",
+		"",
+		"Saludos.",
+		"",
+		"\uFFFC",
+		"",
+		"Cotizaciones",
+		"CSI Honduras",
+		"Consultores y Soluciones Integrales",
+		"Email: cotizaciones@csihonduras.com <mailto:cotizaciones@csihonduras.com>",
+		"Tel.: +504 8792-1620 <tel:+50487921620>",
+		"Web: csihonduras.com <https://csihonduras.com/>",
+	].join("\n");
+	const stripped = stripSignatureAndQuotes(input);
+	assertEqual(stripped.removedSignature, true, "标记去掉了签名");
+	assert(stripped.text.endsWith("Saludos."), `正文结尾保留称呼：${JSON.stringify(stripped.text)}`);
+	assert(!stripped.text.includes("CSI Honduras"), "公司名一起剪掉");
+	assert(!stripped.text.includes("mailto:"), "Email 行剪掉");
+	assert(stripped.text.includes("Revisamos el producto"), "正文没被动");
+});
+
+test("正文里的邮箱 / 电话行不会被当成签名（后面还有正文）", () => {
+	const input = [
+		"请发到这个邮箱：",
+		"Email: buyer@example.com",
+		"",
+		"另外报价单里请写 FOB 价格，我们下周就要下单。",
+	].join("\n");
+	const stripped = stripSignatureAndQuotes(input);
+	assert(
+		stripped.text.includes("Email: buyer@example.com"),
+		`签名块后面还有正文时不动：${JSON.stringify(stripped.text)}`,
+	);
+	assert(
+		stripped.text.includes("FOB"),
+		"后面的正文保留",
+	);
+});
+
 test("插入块：主题 / 发件人 / 时间 / 附件 / 正文", () => {
 	const block = renderInboxInsertBlock({
 		subject: "回复：报价单",
@@ -216,7 +259,6 @@ test("插入块：主题 / 发件人 / 时间 / 附件 / 正文", () => {
 	assertEqual(
 		block,
 		[
-			"### 邮件 2026-02-10 10:00 · 回复：报价单",
 			"- 发件人：张三 <zhang@example.com>",
 			"- 时间：2026-02-10 10:00",
 			"- 主题：回复：报价单",
@@ -224,7 +266,7 @@ test("插入块：主题 / 发件人 / 时间 / 附件 / 正文", () => {
 			"",
 			"正文内容",
 		].join("\n"),
-		"完整块",
+		"完整块（不写标题）",
 	);
 
 	const noAttachments = renderInboxInsertBlock({

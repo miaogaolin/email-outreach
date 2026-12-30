@@ -1,9 +1,8 @@
 /**
- * 「插入收件箱邮件」弹窗：顶部选联系人邮箱 + 「也包含我发给他的邮件」→ 邮件列表 → 预览（可改正文）→ 插入到光标。
+ * 「插入收件箱邮件」弹窗：顶部选联系人邮箱 + 「也包含我发给他的邮件」→ 邮件列表。
  *
- * 选邮箱不换页：一个下拉框固定在顶上，换邮箱直接刷新下面的列表。
- * 收件箱只读（IMAP 查询在宿主里做，见 `main.ts`）。附件与 `cid:` 内嵌图只在点「插入到光标」时
- * 落盘，并且只写最终文本里引用了的那几个文件。
+ * 没有预览/编辑页：列表每一行右边有「插入」按钮，点了就取整封、去签名与引用历史、
+ * 落盘附件与 `cid:` 内嵌图并直接插入到光标处。收件箱只读（IMAP 查询在宿主里做，见 `main.ts`）。
  */
 
 import { App, Modal, Notice } from "obsidian";
@@ -97,18 +96,13 @@ function replacePathInText(text: string, from: string, to: string): string {
 }
 
 export class InboxPickModal extends Modal {
-	private step: "list" | "preview" = "list";
 	private selectedEmail = "";
 	private includeRecipients = false;
 	private messages: InboxPickMessage[] = [];
 	private listWarnings: string[] = [];
 	private listAttempts: InboxPickAttempt[] = [];
 	private mailboxCount: number | null = null;
-	private parsed: ParsedInboxMessage | null = null;
-	private previewWarnings: string[] = [];
-	private bodyText = "";
-	private checkedAttachments = new Map<string, boolean>();
-	private messageTimeText = "";
+	private insertingUid: number | null = null;
 	private status = "";
 	private error = "";
 	private busy = false;
@@ -123,8 +117,7 @@ export class InboxPickModal extends Modal {
 	}
 
 	onOpen(): void {
-		const { contentEl } = this;
-		contentEl.addClass("eo-modal", "eo-inbox-pick");
+		this.contentEl.addClass("eo-modal", "eo-inbox-pick");
 		const options = this.host.contactEmails;
 		const last = this.host.lastEmail?.trim().toLowerCase() ?? "";
 		const hasLast = last !== "" && this.hasEmail(last);
@@ -173,8 +166,7 @@ export class InboxPickModal extends Modal {
 			return;
 		}
 		this.renderToolbar();
-		if (this.step === "list") this.renderListBody();
-		else this.renderPreviewBody();
+		this.renderListBody();
 	}
 
 	/** 顶部固定的工具条：邮箱下拉 + 「也包含我发给他的邮件」。 */
@@ -198,7 +190,6 @@ export class InboxPickModal extends Modal {
 			if (next === this.selectedEmail) return;
 			this.selectedEmail = next;
 			this.host.rememberEmail(next);
-			this.step = "list";
 			void this.loadList();
 		});
 
@@ -208,28 +199,19 @@ export class InboxPickModal extends Modal {
 		checkbox.disabled = this.busy;
 		checkbox.addEventListener("change", () => {
 			this.includeRecipients = checkbox.checked;
-			this.step = "list";
 			void this.loadList();
 		});
 		toggle.createSpan({ text: "也包含我发给他的邮件" });
 	}
 
-	private renderStatus(parent: HTMLElement): void {
-		if (this.status) {
-			parent.createDiv({ cls: "eo-inbox-pick-status", text: this.status });
-		}
-	}
-
-	private renderError(parent: HTMLElement): void {
-		if (this.error) {
-			parent.createDiv({ cls: "eo-inbox-pick-error", text: this.error });
-		}
-	}
-
 	private renderListBody(): void {
 		const { contentEl } = this;
-		this.renderStatus(contentEl);
-		this.renderError(contentEl);
+		if (this.status) {
+			contentEl.createDiv({ cls: "eo-inbox-pick-status", text: this.status });
+		}
+		if (this.error) {
+			contentEl.createDiv({ cls: "eo-inbox-pick-error", text: this.error });
+		}
 		for (const warning of this.listWarnings) {
 			contentEl.createDiv({ cls: "eo-inbox-pick-warning", text: warning });
 		}
@@ -263,13 +245,13 @@ export class InboxPickModal extends Modal {
 		if (this.messages.length > 0) {
 			const listEl = contentEl.createDiv({ cls: "eo-inbox-pick-list" });
 			for (const message of this.messages) {
-				const row = listEl.createEl("button", { cls: "eo-inbox-pick-mail" });
-				row.disabled = this.busy;
-				row.createDiv({
+				const row = listEl.createDiv({ cls: "eo-inbox-pick-mail" });
+				const info = row.createDiv({ cls: "eo-inbox-pick-mail-info" });
+				info.createDiv({
 					cls: "eo-inbox-pick-mail-subject",
 					text: message.summary.subject || "（无主题）",
 				});
-				const meta = row.createDiv({ cls: "eo-inbox-pick-mail-meta" });
+				const meta = info.createDiv({ cls: "eo-inbox-pick-mail-meta" });
 				meta.createSpan({ text: this.timeTextOf(message.summary.dateMs) });
 				const who = message.summary.fromName || message.summary.fromEmail;
 				if (who) meta.createSpan({ text: `· ${who}` });
@@ -279,8 +261,15 @@ export class InboxPickModal extends Modal {
 						text: message.mailboxLabel,
 					});
 				}
-				row.addEventListener("click", () =>
-					void this.loadPreview(message.mailbox, message.uid),
+
+				const inserting = this.insertingUid === message.uid;
+				const button = row.createEl("button", {
+					cls: "eo-inbox-pick-insert mod-cta",
+					text: inserting ? "插入中…" : "插入",
+				});
+				button.disabled = this.busy;
+				button.addEventListener("click", () =>
+					void this.insertMessage(message.mailbox, message.uid),
 				);
 			}
 		}
@@ -298,94 +287,10 @@ export class InboxPickModal extends Modal {
 			.addEventListener("click", () => this.close());
 	}
 
-	private renderPreviewBody(): void {
-		const { contentEl } = this;
-		const parsed = this.parsed;
-		if (!parsed) return;
-		const meta = contentEl.createDiv({ cls: "eo-inbox-pick-meta" });
-		meta.createDiv({ text: `主题：${parsed.subject || "（无主题）"}` });
-		meta.createDiv({
-			text: `发件人：${
-				parsed.fromName
-					? `${parsed.fromName} <${parsed.fromEmail}>`
-					: parsed.fromEmail || "（未知）"
-			}`,
-		});
-		meta.createDiv({ text: `时间：${this.messageTimeText}` });
-
-		const notes: string[] = [];
-		if (parsed.removedSignature) notes.push("已去掉签名");
-		if (parsed.removedQuote) notes.push("已去掉引用历史");
-		if (parsed.embeddedPaths.length > 0) {
-			notes.push(
-				`正文里 ${parsed.embeddedPaths.length} 张内嵌图已写成双链（会随正文一起落盘）`,
-			);
-		}
-		if (notes.length > 0) {
-			contentEl.createDiv({
-				cls: "eo-inbox-pick-hint",
-				text: `${notes.join("；")}。正文可以继续手动改。`,
-			});
-		}
-
-		const bodyWrap = contentEl.createDiv({ cls: "eo-form-field" });
-		bodyWrap.createEl("label", { text: "正文" });
-		const textarea = bodyWrap.createEl("textarea", {
-			cls: "eo-inbox-pick-body",
-		});
-		textarea.rows = 12;
-		textarea.value = this.bodyText;
-		textarea.addEventListener("input", () => {
-			this.bodyText = textarea.value;
-		});
-
-		if (parsed.attachmentPaths.length > 0) {
-			const filesWrap = contentEl.createDiv({ cls: "eo-form-field" });
-			filesWrap.createEl("label", {
-				text: "附件（勾选的会写入 attachments/ 并在上面写成双链）",
-			});
-			for (const path of parsed.attachmentPaths) {
-				const row = filesWrap.createDiv({ cls: "eo-inbox-pick-attachment" });
-				const box = row.createEl("input", { type: "checkbox" });
-				box.checked = this.checkedAttachments.get(path) !== false;
-				box.addEventListener("change", () => {
-					this.checkedAttachments.set(path, box.checked);
-				});
-				row.createSpan({ text: ` ${path.split("/").pop() ?? path}` });
-			}
-		}
-
-		for (const warning of this.previewWarnings) {
-			contentEl.createDiv({ cls: "eo-inbox-pick-warning", text: warning });
-		}
-		this.renderStatus(contentEl);
-		this.renderError(contentEl);
-
-		const actions = contentEl.createDiv({ cls: "eo-modal-buttons" });
-		const insert = actions.createEl("button", {
-			cls: "mod-cta",
-			text: "插入到光标",
-		});
-		insert.disabled = this.busy;
-		insert.addEventListener("click", () => void this.insert());
-		const back = actions.createEl("button", { text: "返回列表" });
-		back.disabled = this.busy;
-		back.addEventListener("click", () => {
-			this.step = "list";
-			this.error = "";
-			this.status = "";
-			this.render();
-		});
-		const close = actions.createEl("button", { text: "取消" });
-		close.disabled = this.busy;
-		close.addEventListener("click", () => this.close());
-	}
-
 	// ------------------------------------------------------------------ 动作
 
 	private async loadList(): Promise<void> {
 		const token = this.token;
-		this.step = "list";
 		this.busy = true;
 		this.status = `正在读取 ${this.selectedEmail} 的邮件…`;
 		this.error = "";
@@ -419,55 +324,31 @@ export class InboxPickModal extends Modal {
 		}
 	}
 
-	private async loadPreview(mailbox: string, uid: number): Promise<void> {
+	/** 取整封 → 去签名/引用 → 落盘附件与内嵌图 → 直接插到光标，没有预览页。 */
+	private async insertMessage(mailbox: string, uid: number): Promise<void> {
+		if (this.busy) return;
 		const token = this.token;
 		this.busy = true;
+		this.insertingUid = uid;
 		this.error = "";
-		this.status = "正在读取整封邮件…";
+		this.status = "正在读取整封邮件并插入…";
 		this.render();
 		try {
 			const parsed = await this.host.loadMessage(mailbox, uid, token);
 			if (token.canceled) return;
-			this.parsed = parsed;
-			this.bodyText = parsed.body;
-			this.previewWarnings = [...this.listWarnings, ...parsed.warnings];
-			this.messageTimeText = this.timeTextOf(parsed.dateMs);
-			this.checkedAttachments = new Map(
-				parsed.attachmentPaths.map((path) => [path, true]),
-			);
-			this.step = "preview";
-		} catch (error) {
-			if (token.canceled) return;
-			this.error = error instanceof Error ? error.message : String(error);
-		} finally {
-			if (!token.canceled) {
-				this.busy = false;
-				this.status = "";
-				this.render();
-			}
-		}
-	}
-
-	private async insert(): Promise<void> {
-		const parsed = this.parsed;
-		if (!parsed || this.busy) return;
-		this.busy = true;
-		this.error = "";
-		this.status = "正在写入附件…";
-		this.render();
-		try {
-			const attachmentPaths = parsed.attachmentPaths.filter(
-				(path) => this.checkedAttachments.get(path) !== false,
-			);
+			const timeText =
+				parsed.dateMs > 0
+					? formatInboxTime(parsed.dateMs, this.host.timezone)
+					: "（时间未知）";
 			let text = renderInboxInsertBlock({
 				subject: parsed.subject,
 				fromName: parsed.fromName,
 				fromEmail: parsed.fromEmail,
-				timeText: this.messageTimeText,
-				body: this.bodyText,
-				attachmentPaths,
+				timeText,
+				body: parsed.body,
+				attachmentPaths: parsed.attachmentPaths,
 			});
-			// 只落盘最终文本里真的引用到的文件（正文里嵌出的内嵌图 + 勾选的附件）。
+			// 只落盘最终文本里真的引用到的文件（正文里嵌出的内嵌图 + 附件行）。
 			const referenced = wikiPathsInText(text);
 			const filesByPath = new Map(
 				parsed.files.map((file) => [file.path, file] as const),
@@ -480,10 +361,18 @@ export class InboxPickModal extends Modal {
 			}
 			this.onInsert(text);
 			new Notice(`已把邮件「${parsed.subject || "（无主题）"}」插入到光标`);
+			if (parsed.warnings.length > 0) {
+				new Notice(
+					`这封邮件有 ${parsed.warnings.length} 条提示，见 .state/inbox-pick-log.jsonl`,
+					6000,
+				);
+			}
 			this.close();
 		} catch (error) {
+			if (token.canceled) return;
 			this.error = `插入失败：${error instanceof Error ? error.message : String(error)}`;
 			this.busy = false;
+			this.insertingUid = null;
 			this.status = "";
 			this.render();
 			new Notice(this.error, 9000);
