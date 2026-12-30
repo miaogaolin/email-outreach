@@ -48,6 +48,9 @@ import "./contact-status.test";
 import "./bounce-rules.test";
 import "./bounce-report.test";
 import "./imap.test";
+import "./html-to-markdown.test";
+import "./inbox-message.test";
+import "./inbox-pick-state.test";
 import { runAll } from "./harness";
 
 void runAll();

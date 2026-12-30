@@ -2,6 +2,8 @@ import {
 	Notice,
 	Plugin,
 	TFile,
+	MarkdownView,
+	type Editor,
 	type WorkspaceLeaf,
 } from "obsidian";
 import {
@@ -152,10 +154,25 @@ import {
 import { parseBounceReport } from "../core/bounce-report";
 import {
 	describeImapFailure,
+	fetchInboxMessage,
 	fetchInboxMessages,
 	imapTestConnection,
+	searchInboxByAddress,
+	INBOX_LIST_LIMIT,
 	type ImapConfig,
 } from "../core/imap";
+import {
+	padInsertBlock,
+	parseHeaderSummary,
+	parseInboxMessage,
+	type InboxFile,
+} from "../core/inbox-message";
+import {
+	lastPickedEmail,
+	rememberInboxPick,
+} from "../core/inbox-pick-state";
+import { htmlToPlainText } from "../core/signature";
+import { resolveTimezone } from "../core/send-time";
 import { AIClient, CanceledError } from "./ai-client";
 import { AILogStore } from "./ai-log-store";
 import { MailSender, type SendOutcome } from "./mail-sender";
@@ -205,6 +222,11 @@ import {
 } from "./modals/email-detail";
 import { LanguageModal } from "./modals/language";
 import { SelfCheckModal } from "./modals/self-check";
+import {
+	InboxPickModal,
+	type InboxPickEmailOption,
+	type InboxPickHost,
+} from "./modals/inbox-pick";
 
 const WORKBENCH_VIEW_TYPE = "email-outreach-workbench";
 const EMAIL_LIST_VIEW_TYPE = "email-outreach-emails";
@@ -327,6 +349,11 @@ export default class EmailOutreachPlugin
 			id: "check-bounces",
 			name: "立即检查退信（IMAP 收件箱）",
 			callback: () => void this.checkBounces({ manual: true }),
+		});
+		this.addCommand({
+			id: "insert-inbox-email",
+			name: "插入收件箱邮件到当前笔记",
+			callback: () => void this.insertInboxEmail(),
 		});
 		this.addCommand({
 			id: "test-smtp",
@@ -1032,6 +1059,166 @@ export default class EmailOutreachPlugin
 		const record = await this.activeCustomerRecord();
 		if (!record) return;
 		this.openContactSearch(record);
+	}
+
+	// ------------------------------------------------------- 插入收件箱邮件
+
+	private inboxPickSave: Promise<void> = Promise.resolve();
+
+	/**
+	 * 命令入口：把收件箱里某位联系人的一封邮件（主题 / 发件人 / 时间 / 正文 / 附件 / 内嵌图）
+	 * 插到当前笔记的光标处。需编辑模式；客户笔记与 AI 开发信息文件都能触发。
+	 */
+	async insertInboxEmail(): Promise<void> {
+		const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+		if (!view || view.getMode() !== "source" || !view.file) {
+			new Notice("请以编辑模式打开客户笔记，把光标放到要插入的位置");
+			return;
+		}
+		const editor: Editor = view.editor;
+		const record = await this.activeCustomerRecord();
+		if (!record) return;
+		const config = this.imapConfig();
+		if (!config) {
+			const problems = getImapProblems(this.settings);
+			new Notice(
+				`IMAP 收件尚未配置完整：${problems.map((item) => item.label).join("、") || "配置不完整"}`,
+				9000,
+			);
+			return;
+		}
+		const emails = await this.inboxEmailOptions(record);
+		if (emails.length === 0) {
+			new Notice("这个客户笔记里没有解析到联系人邮箱");
+			return;
+		}
+		const state = await this.state.loadInboxPickState();
+		const timezone = resolveTimezone(record.fm["地区"]).timezone;
+		const ownSignatureText = htmlToPlainText(this.settings.emailSignatureHtml);
+		const host: InboxPickHost = {
+			customerName: record.name,
+			customerPath: record.path,
+			timezone,
+			contactEmails: emails,
+			lastEmail: lastPickedEmail(state, record.path),
+			rememberEmail: (email) => {
+				this.inboxPickSave = this.inboxPickSave.then(() =>
+					this.rememberInboxEmail(record.path, email),
+				);
+			},
+			listMessages: async (address, includeRecipients, token) => {
+				try {
+					const transport = await createImapTransport(config);
+					const result = await searchInboxByAddress(transport, config, {
+						address,
+						includeRecipients,
+						limit: INBOX_LIST_LIMIT,
+					});
+					if (token.canceled) return { messages: [], warnings: [] };
+					const warnings: string[] = [];
+					if (result.uids.length >= INBOX_LIST_LIMIT) {
+						warnings.push(`只显示最新的 ${INBOX_LIST_LIMIT} 封`);
+					}
+					return {
+						messages: result.headers.map((item) => ({
+							uid: item.uid,
+							summary: parseHeaderSummary(item.headerRaw),
+						})),
+						warnings,
+					};
+				} catch (error) {
+					throw new Error(describeImapFailure(error).message);
+				}
+			},
+			loadMessage: async (uid, token) => {
+				try {
+					const transport = await createImapTransport(config);
+					const raw = await fetchInboxMessage(transport, config, uid);
+					if (token.canceled) throw new Error("已取消");
+					return parseInboxMessage(raw, { ownSignatureText });
+				} catch (error) {
+					if (error instanceof Error && error.message === "已取消") {
+						throw error;
+					}
+					throw new Error(describeImapFailure(error).message);
+				}
+			},
+			saveFile: (file) => this.saveInboxAttachment(file),
+		};
+		new InboxPickModal(this.app, host, (text) => {
+			const cursor = editor.getCursor();
+			const lineText = editor.getLine(cursor.line) ?? "";
+			editor.replaceSelection(padInsertBlock(text, lineText));
+		}).open();
+	}
+
+	/** 当前客户笔记里的全部邮箱（失效的排后面、带状态说明）。 */
+	private async inboxEmailOptions(
+		record: CustomerRecord,
+	): Promise<InboxPickEmailOption[]> {
+		let content = "";
+		try {
+			content = await this.readCustomerContent(record.path);
+		} catch {
+			return [];
+		}
+		const parsed = parseContacts(content);
+		const seen = new Set<string>();
+		const usable: InboxPickEmailOption[] = [];
+		const invalid: InboxPickEmailOption[] = [];
+		for (const contact of parsed.contacts) {
+			for (const email of contact.emails) {
+				const key = email.trim().toLowerCase();
+				if (!key || seen.has(key)) continue;
+				seen.add(key);
+				const status = invalidStatusOf(contact, key);
+				const option: InboxPickEmailOption = {
+					name: contact.name,
+					email: key,
+					statusLabel: status ?? "",
+				};
+				if (status) invalid.push(option);
+				else usable.push(option);
+			}
+		}
+		return [...usable, ...invalid];
+	}
+
+	/** 记住这次选中的邮箱（下次同一客户直接进它的邮件列表）。 */
+	private async rememberInboxEmail(
+		customerPath: string,
+		email: string,
+	): Promise<void> {
+		try {
+			const state = await this.state.loadInboxPickState();
+			await this.state.saveInboxPickState(
+				rememberInboxPick(state, customerPath, email),
+			);
+		} catch (error) {
+			console.error("[email-outreach] 保存插入邮件上次选择失败", error);
+		}
+	}
+
+	/** 把一个附件 / 内嵌图写到 vault（重名自动加序号），返回最终路径。 */
+	private async saveInboxAttachment(file: InboxFile): Promise<string> {
+		const path = this.uniqueAttachmentPath(file.path);
+		await this.adapter.writeBinary(path, file.bytes);
+		return path;
+	}
+
+	private uniqueAttachmentPath(preferred: string): string {
+		if (!this.adapter.exists(preferred)) return preferred;
+		const slash = preferred.lastIndexOf("/");
+		const dir = slash >= 0 ? preferred.slice(0, slash + 1) : "";
+		const base = slash >= 0 ? preferred.slice(slash + 1) : preferred;
+		const dot = base.lastIndexOf(".");
+		const stem = dot > 0 ? base.slice(0, dot) : base;
+		const ext = dot > 0 ? base.slice(dot) : "";
+		for (let n = 2; n < 1000; n++) {
+			const candidate = `${dir}${stem}-${n}${ext}`;
+			if (!this.adapter.exists(candidate)) return candidate;
+		}
+		return `${dir}${stem}-${Date.now()}${ext}`;
 	}
 
 	/** 联网查找联系人弹窗（命令与联系人管理弹窗共用）。 */

@@ -42,6 +42,10 @@ const wikilinks_1 = require("src/core/wikilinks.ts");
 const bounce_state_1 = require("src/core/bounce-state.ts");
 const bounce_report_1 = require("src/core/bounce-report.ts");
 const imap_1 = require("src/core/imap.ts");
+const inbox_message_1 = require("src/core/inbox-message.ts");
+const inbox_pick_state_1 = require("src/core/inbox-pick-state.ts");
+const signature_1 = require("src/core/signature.ts");
+const send_time_2 = require("src/core/send-time.ts");
 const ai_client_1 = require("src/obsidian/ai-client.ts");
 const ai_log_store_1 = require("src/obsidian/ai-log-store.ts");
 const mail_sender_1 = require("src/obsidian/mail-sender.ts");
@@ -71,6 +75,7 @@ const web_search_1 = require("src/obsidian/web-search.ts");
 const email_detail_1 = require("src/obsidian/modals/email-detail.ts");
 const language_2 = require("src/obsidian/modals/language.ts");
 const self_check_1 = require("src/obsidian/modals/self-check.ts");
+const inbox_pick_1 = require("src/obsidian/modals/inbox-pick.ts");
 const WORKBENCH_VIEW_TYPE = "email-outreach-workbench";
 const EMAIL_LIST_VIEW_TYPE = "email-outreach-emails";
 const SECRET_KEY = "email-outreach-api-key";
@@ -90,6 +95,8 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         this.reminderCheckTimers = new Map();
         this.reminderCheckInFlight = new Set();
         this.invalidIndexDir = "";
+        // ------------------------------------------------------- 插入收件箱邮件
+        this.inboxPickSave = Promise.resolve();
         // ------------------------------------------------------- 收件（IMAP）查退信
         this.bounceCheckInFlight = null;
     }
@@ -166,6 +173,11 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             id: "check-bounces",
             name: "立即检查退信（IMAP 收件箱）",
             callback: () => void this.checkBounces({ manual: true }),
+        });
+        this.addCommand({
+            id: "insert-inbox-email",
+            name: "插入收件箱邮件到当前笔记",
+            callback: () => void this.insertInboxEmail(),
         });
         this.addCommand({
             id: "test-smtp",
@@ -803,6 +815,158 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         if (!record)
             return;
         this.openContactSearch(record);
+    }
+    /**
+     * 命令入口：把收件箱里某位联系人的一封邮件（主题 / 发件人 / 时间 / 正文 / 附件 / 内嵌图）
+     * 插到当前笔记的光标处。需编辑模式；客户笔记与 AI 开发信息文件都能触发。
+     */
+    async insertInboxEmail() {
+        const view = this.app.workspace.getActiveViewOfType(obsidian_1.MarkdownView);
+        if (!view || view.getMode() !== "source" || !view.file) {
+            new obsidian_1.Notice("请以编辑模式打开客户笔记，把光标放到要插入的位置");
+            return;
+        }
+        const editor = view.editor;
+        const record = await this.activeCustomerRecord();
+        if (!record)
+            return;
+        const config = this.imapConfig();
+        if (!config) {
+            const problems = (0, settings_1.getImapProblems)(this.settings);
+            new obsidian_1.Notice(`IMAP 收件尚未配置完整：${problems.map((item) => item.label).join("、") || "配置不完整"}`, 9000);
+            return;
+        }
+        const emails = await this.inboxEmailOptions(record);
+        if (emails.length === 0) {
+            new obsidian_1.Notice("这个客户笔记里没有解析到联系人邮箱");
+            return;
+        }
+        const state = await this.state.loadInboxPickState();
+        const timezone = (0, send_time_2.resolveTimezone)(record.fm["地区"]).timezone;
+        const ownSignatureText = (0, signature_1.htmlToPlainText)(this.settings.emailSignatureHtml);
+        const host = {
+            customerName: record.name,
+            customerPath: record.path,
+            timezone,
+            contactEmails: emails,
+            lastEmail: (0, inbox_pick_state_1.lastPickedEmail)(state, record.path),
+            rememberEmail: (email) => {
+                this.inboxPickSave = this.inboxPickSave.then(() => this.rememberInboxEmail(record.path, email));
+            },
+            listMessages: async (address, includeRecipients, token) => {
+                try {
+                    const transport = await (0, imap_transport_1.createImapTransport)(config);
+                    const result = await (0, imap_1.searchInboxByAddress)(transport, config, {
+                        address,
+                        includeRecipients,
+                        limit: imap_1.INBOX_LIST_LIMIT,
+                    });
+                    if (token.canceled)
+                        return { messages: [], warnings: [] };
+                    const warnings = [];
+                    if (result.uids.length >= imap_1.INBOX_LIST_LIMIT) {
+                        warnings.push(`只显示最新的 ${imap_1.INBOX_LIST_LIMIT} 封`);
+                    }
+                    return {
+                        messages: result.headers.map((item) => ({
+                            uid: item.uid,
+                            summary: (0, inbox_message_1.parseHeaderSummary)(item.headerRaw),
+                        })),
+                        warnings,
+                    };
+                }
+                catch (error) {
+                    throw new Error((0, imap_1.describeImapFailure)(error).message);
+                }
+            },
+            loadMessage: async (uid, token) => {
+                try {
+                    const transport = await (0, imap_transport_1.createImapTransport)(config);
+                    const raw = await (0, imap_1.fetchInboxMessage)(transport, config, uid);
+                    if (token.canceled)
+                        throw new Error("已取消");
+                    return (0, inbox_message_1.parseInboxMessage)(raw, { ownSignatureText });
+                }
+                catch (error) {
+                    if (error instanceof Error && error.message === "已取消") {
+                        throw error;
+                    }
+                    throw new Error((0, imap_1.describeImapFailure)(error).message);
+                }
+            },
+            saveFile: (file) => this.saveInboxAttachment(file),
+        };
+        new inbox_pick_1.InboxPickModal(this.app, host, (text) => {
+            var _a;
+            const cursor = editor.getCursor();
+            const lineText = (_a = editor.getLine(cursor.line)) !== null && _a !== void 0 ? _a : "";
+            editor.replaceSelection((0, inbox_message_1.padInsertBlock)(text, lineText));
+        }).open();
+    }
+    /** 当前客户笔记里的全部邮箱（失效的排后面、带状态说明）。 */
+    async inboxEmailOptions(record) {
+        let content = "";
+        try {
+            content = await this.readCustomerContent(record.path);
+        }
+        catch (_a) {
+            return [];
+        }
+        const parsed = (0, contact_parser_1.parseContacts)(content);
+        const seen = new Set();
+        const usable = [];
+        const invalid = [];
+        for (const contact of parsed.contacts) {
+            for (const email of contact.emails) {
+                const key = email.trim().toLowerCase();
+                if (!key || seen.has(key))
+                    continue;
+                seen.add(key);
+                const status = (0, contact_parser_1.invalidStatusOf)(contact, key);
+                const option = {
+                    name: contact.name,
+                    email: key,
+                    statusLabel: status !== null && status !== void 0 ? status : "",
+                };
+                if (status)
+                    invalid.push(option);
+                else
+                    usable.push(option);
+            }
+        }
+        return [...usable, ...invalid];
+    }
+    /** 记住这次选中的邮箱（下次同一客户直接进它的邮件列表）。 */
+    async rememberInboxEmail(customerPath, email) {
+        try {
+            const state = await this.state.loadInboxPickState();
+            await this.state.saveInboxPickState((0, inbox_pick_state_1.rememberInboxPick)(state, customerPath, email));
+        }
+        catch (error) {
+            console.error("[email-outreach] 保存插入邮件上次选择失败", error);
+        }
+    }
+    /** 把一个附件 / 内嵌图写到 vault（重名自动加序号），返回最终路径。 */
+    async saveInboxAttachment(file) {
+        const path = this.uniqueAttachmentPath(file.path);
+        await this.adapter.writeBinary(path, file.bytes);
+        return path;
+    }
+    uniqueAttachmentPath(preferred) {
+        if (!this.adapter.exists(preferred))
+            return preferred;
+        const slash = preferred.lastIndexOf("/");
+        const dir = slash >= 0 ? preferred.slice(0, slash + 1) : "";
+        const base = slash >= 0 ? preferred.slice(slash + 1) : preferred;
+        const dot = base.lastIndexOf(".");
+        const stem = dot > 0 ? base.slice(0, dot) : base;
+        const ext = dot > 0 ? base.slice(dot) : "";
+        for (let n = 2; n < 1000; n++) {
+            const candidate = `${dir}${stem}-${n}${ext}`;
+            if (!this.adapter.exists(candidate))
+                return candidate;
+        }
+        return `${dir}${stem}-${Date.now()}${ext}`;
     }
     /** 联网查找联系人弹窗（命令与联系人管理弹窗共用）。 */
     openContactSearch(record, onWritten) {
@@ -10478,6 +10642,154 @@ function customerGenerationInput(record, linkPropertyName) {
 }
 
 };
+__modules["src/core/html-to-markdown.ts"] = function(module, exports, require) {
+"use strict";
+/**
+ * 极简 HTML → Markdown（只服务于「把收件箱里的邮件正文插进笔记」）。
+ *
+ * 纯 TS，不碰 DOM：邮件正文常是整封 HTML（Outlook / Gmail / 手机邮件），
+ * 这里只保留在笔记里还看得懂的部分：段落、换行、链接、列表、引用、粗斜体、
+ * 图片（`cid:` 内嵌图经 `resolveCid` 换成 `![[attachments/…]]`，http(s) 图片保留链接）。
+ * 样式、脚本、类名等一律丢掉。
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.htmlToMarkdown = htmlToMarkdown;
+const BLOCK_TAGS = "p|div|section|article|header|footer|main|aside|table|thead|tbody|tfoot|ul|ol|h[1-6]|pre|center|blockquote";
+function decodeEntities(text) {
+    return (text !== null && text !== void 0 ? text : "")
+        .replace(/&nbsp;/gi, " ")
+        .replace(/&lt;/gi, "<")
+        .replace(/&gt;/gi, ">")
+        .replace(/&quot;/gi, '"')
+        .replace(/&#0*39;|&apos;/gi, "'")
+        .replace(/&#(\d+);/g, (match, code) => {
+        const value = Number.parseInt(code, 10);
+        return Number.isFinite(value) && value > 0 && value <= 0x10ffff
+            ? String.fromCodePoint(value)
+            : match;
+    })
+        .replace(/&#x([0-9a-f]+);/gi, (match, code) => {
+        const value = Number.parseInt(code, 16);
+        return Number.isFinite(value) && value > 0 && value <= 0x10ffff
+            ? String.fromCodePoint(value)
+            : match;
+    })
+        .replace(/&amp;/gi, "&");
+}
+function attrOf(tag, name) {
+    var _a, _b, _c;
+    const match = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i").exec(tag !== null && tag !== void 0 ? tag : "");
+    if (!match)
+        return "";
+    return decodeEntities((_c = (_b = (_a = match[1]) !== null && _a !== void 0 ? _a : match[2]) !== null && _b !== void 0 ? _b : match[3]) !== null && _c !== void 0 ? _c : "").trim();
+}
+function isHttpUrl(url) {
+    return /^(https?:)?\/\//i.test(url !== null && url !== void 0 ? url : "");
+}
+/** 图片标签 → Markdown（内嵌图走 `![[…]]`，远端图保留 `![]()`）。 */
+function imageMarkdown(tag, options) {
+    var _a, _b, _c, _d;
+    const src = attrOf(tag, "src");
+    const alt = attrOf(tag, "alt").replace(/[[\]]/g, " ").trim();
+    if (!src)
+        return "";
+    if (/^cid:/i.test(src)) {
+        const rawCid = src.slice(4);
+        let cid = rawCid;
+        try {
+            cid = decodeURIComponent(rawCid);
+        }
+        catch (_e) {
+            cid = rawCid;
+        }
+        const resolved = (_b = (_a = options.resolveCid) === null || _a === void 0 ? void 0 : _a.call(options, cid.trim())) !== null && _b !== void 0 ? _b : null;
+        if (resolved)
+            return `![[${resolved}]]`;
+        (_c = options.onWarning) === null || _c === void 0 ? void 0 : _c.call(options, `内嵌图片找不到，已跳过：${src}`);
+        return "";
+    }
+    if (isHttpUrl(src)) {
+        return alt ? `![${alt}](${src})` : `![](${src})`;
+    }
+    (_d = options.onWarning) === null || _d === void 0 ? void 0 : _d.call(options, `不认识的图片地址，已跳过：${src.slice(0, 60)}`);
+    return "";
+}
+function blockquoteLines(markdown) {
+    return markdown
+        .split("\n")
+        .map((line) => (line.trim() ? `> ${line}` : ">"))
+        .join("\n");
+}
+/**
+ * HTML → Markdown。图片与引用先抽成占位符，处理完其它标签再还原，
+ * 最后统一压缩空白，避免整封邮件被排成一大段或一堆空行。
+ */
+function htmlToMarkdown(html, options = {}) {
+    let text = (html !== null && html !== void 0 ? html : "").replace(/\r\n?/g, "\n");
+    if (!text.trim())
+        return "";
+    // 1. 去掉整块不需要的内容。
+    text = text
+        .replace(/<!--[\s\S]*?-->/g, "")
+        .replace(/<!\[if[^\]]*\][\s\S]*?<!\[endif\]>/gi, "")
+        .replace(/<head\b[^>]*>[\s\S]*?<\/head>/gi, "")
+        .replace(/<(script|style|title|xml)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
+        .replace(/<!DOCTYPE[^>]*>/gi, "");
+    // 2. 引用块（递归转换，避免里面的标签被外层规则吃掉）。
+    const quotes = [];
+    text = text.replace(/<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi, (_m, inner) => {
+        const converted = htmlToMarkdown(inner, options);
+        quotes.push(blockquoteLines(converted));
+        return `\u0000BQ${quotes.length - 1}\u0000`;
+    });
+    // 3. 图片。
+    text = text.replace(/<img\b[^>]*>/gi, (tag) => imageMarkdown(tag, options));
+    // 4. 链接。
+    text = text.replace(/<a\b[^>]*>([\s\S]*?)<\/a>/gi, (match, inner) => {
+        const href = attrOf(match.slice(0, match.indexOf(">") + 1), "href");
+        const label = inner.trim();
+        if (!href || /^javascript:/i.test(href))
+            return inner;
+        if (!label)
+            return href;
+        if (label === href)
+            return href;
+        return `[${inner}](${href})`;
+    });
+    // 5. 块级 / 行级结构。
+    text = text
+        .replace(/<br\b[^>]*\/?>/gi, "\n")
+        .replace(/<hr\b[^>]*\/?>/gi, "\n\n---\n\n")
+        .replace(/<li\b[^>]*>/gi, "\n- ")
+        .replace(/<\/li\s*>/gi, "\n")
+        .replace(/<\/t[dh]\s*>/gi, " ")
+        .replace(/<\/tr\s*>/gi, "\n")
+        .replace(new RegExp(`</?(?:${BLOCK_TAGS})\\b[^>]*>`, "gi"), "\n\n")
+        .replace(/<\/?(?:b|strong)\b[^>]*>/gi, "**")
+        .replace(/<\/?(?:i|em)\b[^>]*>/gi, "*");
+    // 6. 剩下的标签全部去掉。
+    text = text.replace(/<[^>]+>/g, "");
+    // 7. 解实体，还原引用块。
+    text = decodeEntities(text);
+    text = text.replace(/\u0000BQ(\d+)\u0000/g, (_m, index) => {
+        const quote = quotes[Number.parseInt(index, 10)];
+        return quote ? `\n\n${quote}\n\n` : "";
+    });
+    // 8. 空白归一：行内多空格压成一个，行尾去空白，空行最多留一个。
+    text = text
+        .split("\n")
+        .map((line) => line
+        .replace(/[ \t\u00a0]+/g, " ")
+        .replace(/\s+$/, "")
+        .trimStart())
+        .join("\n");
+    text = text.replace(/\n{3,}/g, "\n\n").trim();
+    // 强调标记里侧的空白（`** 粗体 **`）在笔记里渲染不出来，顺手收掉。
+    text = text.replace(/\*\*\s*([^*\n]+?)\s*\*\*/g, "**$1**");
+    return text;
+}
+
+};
 __modules["src/core/imap.ts"] = function(module, exports, require) {
 "use strict";
 /**
@@ -10496,7 +10808,7 @@ __modules["src/core/imap.ts"] = function(module, exports, require) {
  *   失败不拦（其它服务器不认也没关系）。
  */
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.ImapError = void 0;
+exports.INBOX_LIST_LIMIT = exports.ImapError = void 0;
 exports.imapStageLabel = imapStageLabel;
 exports.describeImapFailure = describeImapFailure;
 exports.quoteImapString = quoteImapString;
@@ -10505,6 +10817,8 @@ exports.parseCapabilities = parseCapabilities;
 exports.parseUidSearch = parseUidSearch;
 exports.imapTestConnection = imapTestConnection;
 exports.fetchInboxMessages = fetchInboxMessages;
+exports.searchInboxByAddress = searchInboxByAddress;
+exports.fetchInboxMessage = fetchInboxMessage;
 class ImapError extends Error {
     constructor(stage, response) {
         super(`IMAP ${imapStageLabel(stage)}失败：${response}`);
@@ -10741,6 +11055,700 @@ async function fetchInboxMessages(transport, config, options) {
         messages,
         lastUid: uids.length > 0 ? ((_b = uids[uids.length - 1]) !== null && _b !== void 0 ? _b : null) : null,
     };
+}
+/** 单个联系人邮箱的往来邮件列表上限。 */
+exports.INBOX_LIST_LIMIT = 50;
+const HEADER_FIELDS = "FROM TO SUBJECT DATE";
+/**
+ * 收件箱里「某个地址的邮件」列表（只读）：
+ * `SELECT INBOX → UID SEARCH FROM "addr" → UID FETCH <uid> (BODY.PEEK[HEADER.FIELDS (...)])`。
+ * 只取信头（不下载正文），也不改任何邮件状态。
+ */
+async function searchInboxByAddress(transport, config, options) {
+    var _a, _b, _c;
+    const session = new ImapSession(transport);
+    const headers = [];
+    let uids = [];
+    const address = quoteImapString(((_a = options.address) !== null && _a !== void 0 ? _a : "").trim());
+    const limit = Math.max(1, (_b = options.limit) !== null && _b !== void 0 ? _b : exports.INBOX_LIST_LIMIT);
+    try {
+        await openSession(session, transport, config);
+        await session.command("SELECT INBOX", "select");
+        const query = options.includeRecipients
+            ? `UID SEARCH OR FROM ${address} TO ${address}`
+            : `UID SEARCH FROM ${address}`;
+        const searchResult = await session.command(query, "search");
+        uids = parseUidSearch(searchResult.raw);
+        if (uids.length > limit) {
+            // 列表取最新的那一批，别让老邮件把最新往来挤掉。
+            uids = uids.slice(uids.length - limit);
+        }
+        for (const uid of uids) {
+            const fetched = await session.command(`UID FETCH ${uid} (BODY.PEEK[HEADER.FIELDS (${HEADER_FIELDS})])`, "fetch");
+            headers.push({ uid, headerRaw: (_c = fetched.literals[0]) !== null && _c !== void 0 ? _c : "" });
+        }
+        await session.tryCommand("LOGOUT", "logout");
+    }
+    finally {
+        await transport.close();
+    }
+    return { uids, headers: headers.reverse() };
+}
+/** 按 UID 取一整封原始邮件（只读 `BODY.PEEK[]`，不会标已读）。 */
+async function fetchInboxMessage(transport, config, uid) {
+    var _a;
+    const session = new ImapSession(transport);
+    let raw = "";
+    try {
+        await openSession(session, transport, config);
+        await session.command("SELECT INBOX", "select");
+        const fetched = await session.command(`UID FETCH ${Math.max(1, Math.trunc(uid))} (BODY.PEEK[])`, "fetch");
+        raw = (_a = fetched.literals[0]) !== null && _a !== void 0 ? _a : "";
+        await session.tryCommand("LOGOUT", "logout");
+    }
+    finally {
+        await transport.close();
+    }
+    return raw;
+}
+
+};
+__modules["src/core/inbox-message.ts"] = function(module, exports, require) {
+"use strict";
+/**
+ * 收件箱邮件 → 笔记里可以插入的块。
+ *
+ * 纯 TS（不 import "obsidian"，不用 Node 的 Buffer）：
+ * - `parseHeaderSummary`：只解信头（列表用，不下载正文）；
+ * - `parseInboxMessage`：把整封邮件解成「主题 / 发件人 / 正文 / 附件 / 内嵌图」，
+ *   正文去掉签名与引用历史，HTML 正文转 Markdown，`cid:` 内嵌图换成 `![[attachments/…]]`；
+ * - `stripSignatureAndQuotes`：签名与引用历史的裁剪规则（可单测）；
+ * - `renderInboxInsertBlock`：最终插入到光标处的 Markdown 文本。
+ *
+ * 附件与内嵌图都只在这里产出「路径 + 字节」，落盘由 `src/obsidian` 层做。
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.DEFAULT_INBOX_ATTACHMENTS_DIR = exports.MAX_INBOX_ATTACHMENT_MB = exports.MAX_INBOX_ATTACHMENTS = void 0;
+exports.parseAddress = parseAddress;
+exports.parseHeaderSummary = parseHeaderSummary;
+exports.stripSignatureAndQuotes = stripSignatureAndQuotes;
+exports.parseInboxMessage = parseInboxMessage;
+exports.formatInboxTime = formatInboxTime;
+exports.renderInboxInsertBlock = renderInboxInsertBlock;
+exports.padInsertBlock = padInsertBlock;
+const filenames_1 = require("src/core/filenames.ts");
+const html_to_markdown_1 = require("src/core/html-to-markdown.ts");
+const mime_text_1 = require("src/core/mime-text.ts");
+/** 单封邮件最多带走多少个文件（附件 + 内嵌图一起算）。 */
+exports.MAX_INBOX_ATTACHMENTS = 10;
+/** 单个文件原始字节上限（MB）。 */
+exports.MAX_INBOX_ATTACHMENT_MB = 20;
+/** 默认落盘目录（vault 约定）。 */
+exports.DEFAULT_INBOX_ATTACHMENTS_DIR = "attachments";
+// --------------------------------------------------------------- 信头解码
+function headerValue(headers, key) {
+    var _a;
+    const raw = (_a = headers.get(key)) !== null && _a !== void 0 ? _a : "";
+    if (!raw)
+        return "";
+    // 有些中文邮件直接把 GBK 字节写进信头（不用 RFC2047），先按字节解一次。
+    const bytesDecoded = /[\u0080-\u00ff]/.test(raw)
+        ? (0, mime_text_1.decodeBytesWithCharset)((0, mime_text_1.latin1Bytes)(raw))
+        : raw;
+    return (0, mime_text_1.decodeEncodedWords)(bytesDecoded).replace(/\s+/g, " ").trim();
+}
+/** `张三 <a@b.com>` / `=?utf-8?B?…?= <a@b.com>` / 裸地址 → 名字 + 邮箱。 */
+function parseAddress(value) {
+    var _a, _b;
+    const text = (value !== null && value !== void 0 ? value : "").trim();
+    if (!text)
+        return { name: "", email: "" };
+    const angle = /^(.*)<([^<>]+)>\s*$/.exec(text);
+    if (angle) {
+        const name = ((_a = angle[1]) !== null && _a !== void 0 ? _a : "")
+            .trim()
+            .replace(/^["']|["']$/g, "")
+            .trim();
+        return { name, email: ((_b = angle[2]) !== null && _b !== void 0 ? _b : "").trim().toLowerCase() };
+    }
+    const emailMatch = /[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.exec(text);
+    if (emailMatch)
+        return { name: "", email: emailMatch[0].toLowerCase() };
+    return { name: text, email: "" };
+}
+function parseMailDate(value) {
+    const text = (value !== null && value !== void 0 ? value : "").replace(/\s+/g, " ").trim();
+    if (!text)
+        return 0;
+    const parsed = Date.parse(text);
+    return Number.isFinite(parsed) ? parsed : 0;
+}
+/** 列邮件用的信头摘要。 */
+function parseHeaderSummary(rawHeader) {
+    var _a;
+    const { headerBlock } = (0, mime_text_1.splitHeaderBody)(rawHeader !== null && rawHeader !== void 0 ? rawHeader : "");
+    const headers = (0, mime_text_1.parseHeaders)(headerBlock);
+    const from = parseAddress(headerValue(headers, "from"));
+    return {
+        subject: headerValue(headers, "subject"),
+        fromName: from.name,
+        fromEmail: from.email,
+        to: headerValue(headers, "to"),
+        dateMs: parseMailDate((_a = headers.get("date")) !== null && _a !== void 0 ? _a : ""),
+    };
+}
+/** `text/plain; charset=utf-8` / `attachment; filename="a b.pdf"` → 主值 + 参数表。 */
+function parseHeaderValue(value) {
+    var _a, _b, _c;
+    const raw = value !== null && value !== void 0 ? value : "";
+    const semi = raw.indexOf(";");
+    const main = (semi >= 0 ? raw.slice(0, semi) : raw).trim().toLowerCase();
+    const params = new Map();
+    const rest = semi >= 0 ? raw.slice(semi + 1) : "";
+    let i = 0;
+    while (i < rest.length) {
+        while (i < rest.length && /[\s;]/.test((_a = rest[i]) !== null && _a !== void 0 ? _a : ""))
+            i++;
+        const eq = rest.indexOf("=", i);
+        if (eq < 0)
+            break;
+        const key = rest.slice(i, eq).trim().toLowerCase();
+        i = eq + 1;
+        while (i < rest.length && /\s/.test((_b = rest[i]) !== null && _b !== void 0 ? _b : ""))
+            i++;
+        let paramValue = "";
+        if (rest[i] === '"') {
+            let j = i + 1;
+            while (j < rest.length && rest[j] !== '"') {
+                if (rest[j] === "\\" && j + 1 < rest.length)
+                    j++;
+                paramValue += (_c = rest[j]) !== null && _c !== void 0 ? _c : "";
+                j++;
+            }
+            i = j + 1;
+        }
+        else {
+            let j = i;
+            while (j < rest.length && rest[j] !== ";")
+                j++;
+            paramValue = rest.slice(i, j).trim();
+            i = j;
+        }
+        if (key)
+            params.set(key, paramValue);
+    }
+    return { value: main, params };
+}
+/** RFC 2231（`UTF-8''%E4%B8%AD.pdf`）或 RFC 2047（`=?utf-8?B?…?=`）文件名。 */
+function decodeParam(value) {
+    var _a, _b, _c, _d;
+    const raw = (value !== null && value !== void 0 ? value : "").trim();
+    if (!raw)
+        return "";
+    const rfc2231 = /^([^']*)'([^']*)'(.*)$/.exec(raw);
+    if (rfc2231) {
+        const encoded = (_a = rfc2231[3]) !== null && _a !== void 0 ? _a : "";
+        const bytes = [];
+        for (let i = 0; i < encoded.length; i++) {
+            const char = (_b = encoded[i]) !== null && _b !== void 0 ? _b : "";
+            if (char === "%" && i + 2 < encoded.length) {
+                const hex = encoded.slice(i + 1, i + 3);
+                if (/^[0-9A-Fa-f]{2}$/.test(hex)) {
+                    bytes.push(Number.parseInt(hex, 16));
+                    i += 2;
+                    continue;
+                }
+            }
+            bytes.push(char.charCodeAt(0) & 0xff);
+        }
+        const charset = ((_d = ((_c = rfc2231[1]) !== null && _c !== void 0 ? _c : "").split("*")[0]) === null || _d === void 0 ? void 0 : _d.trim()) || undefined;
+        return (0, mime_text_1.decodeBytesWithCharset)(new Uint8Array(bytes), charset).trim();
+    }
+    const decoded = /[\u0080-\u00ff]/.test(raw)
+        ? (0, mime_text_1.decodeBytesWithCharset)((0, mime_text_1.latin1Bytes)(raw))
+        : raw;
+    return (0, mime_text_1.decodeEncodedWords)(decoded).trim();
+}
+/** 按 boundary 切 multipart，保留每段原始内容（去掉边界行自带的换行）。 */
+function splitMultipartRaw(body, boundary) {
+    const marker = `--${boundary}`;
+    const out = [];
+    const text = body !== null && body !== void 0 ? body : "";
+    const len = text.length;
+    let start = -1;
+    let pos = 0;
+    for (;;) {
+        const nl = text.indexOf("\n", pos);
+        const lineEnd = nl === -1 ? len : nl;
+        const line = text.slice(pos, lineEnd).replace(/\r$/, "").replace(/[ \t]+$/, "");
+        const closing = line === `${marker}--`;
+        if (line === marker || closing) {
+            if (start >= 0)
+                out.push(text.slice(start, pos).replace(/\r?\n$/, ""));
+            if (closing) {
+                // 结束边界：最后一段已经收下，不能再把剩余内容当第四段。
+                start = -1;
+                break;
+            }
+            start = nl === -1 ? len : nl + 1;
+        }
+        if (nl === -1)
+            break;
+        pos = nl + 1;
+    }
+    if (start >= 0 && start < len)
+        out.push(text.slice(start));
+    return out;
+}
+function collectLeafParts(raw, out, depth) {
+    var _a, _b, _c, _d, _e, _f, _g, _h, _j;
+    if (depth > 6)
+        return;
+    const { headerBlock, body } = (0, mime_text_1.splitHeaderBody)(raw !== null && raw !== void 0 ? raw : "");
+    const headers = (0, mime_text_1.parseHeaders)(headerBlock);
+    const contentType = parseHeaderValue((_a = headers.get("content-type")) !== null && _a !== void 0 ? _a : "");
+    const type = contentType.value || "text/plain";
+    const boundary = (_b = contentType.params.get("boundary")) !== null && _b !== void 0 ? _b : "";
+    if (type.startsWith("multipart/") && boundary) {
+        for (const chunk of splitMultipartRaw(body, boundary)) {
+            collectLeafParts(chunk, out, depth + 1);
+        }
+        return;
+    }
+    const disposition = parseHeaderValue((_c = headers.get("content-disposition")) !== null && _c !== void 0 ? _c : "");
+    const fileNameRaw = (_g = (_f = (_e = (_d = disposition.params.get("filename*")) !== null && _d !== void 0 ? _d : disposition.params.get("filename")) !== null && _e !== void 0 ? _e : contentType.params.get("name*")) !== null && _f !== void 0 ? _f : contentType.params.get("name")) !== null && _g !== void 0 ? _g : "";
+    const contentId = ((_h = headers.get("content-id")) !== null && _h !== void 0 ? _h : "")
+        .trim()
+        .replace(/^<|>$/g, "")
+        .trim()
+        .toLowerCase();
+    out.push({
+        contentType: type,
+        charset: contentType.params.get("charset"),
+        disposition: disposition.value,
+        fileName: decodeParam(fileNameRaw),
+        contentId,
+        encoding: ((_j = headers.get("content-transfer-encoding")) !== null && _j !== void 0 ? _j : "").trim(),
+        body,
+    });
+}
+// --------------------------------------------------------------- 附件命名
+const EXT_BY_TYPE = {
+    "application/pdf": "pdf",
+    "application/zip": "zip",
+    "application/x-rar-compressed": "rar",
+    "application/vnd.rar": "rar",
+    "application/msword": "doc",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+    "application/vnd.ms-excel": "xls",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+    "application/vnd.ms-powerpoint": "ppt",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/gif": "gif",
+    "image/webp": "webp",
+    "image/bmp": "bmp",
+    "image/svg+xml": "svg",
+    "image/heic": "heic",
+    "image/tiff": "tiff",
+    "text/plain": "txt",
+    "text/csv": "csv",
+    "message/rfc822": "eml",
+};
+function extensionForType(contentType) {
+    var _a;
+    return (_a = EXT_BY_TYPE[(contentType !== null && contentType !== void 0 ? contentType : "").toLowerCase()]) !== null && _a !== void 0 ? _a : "bin";
+}
+function hasExtension(name) {
+    return /\.[A-Za-z0-9]{1,8}$/.test(name);
+}
+function uniqueFileName(name, used) {
+    const key = name.toLowerCase();
+    if (!used.has(key)) {
+        used.add(key);
+        return name;
+    }
+    const dot = name.lastIndexOf(".");
+    const base = dot > 0 ? name.slice(0, dot) : name;
+    const ext = dot > 0 ? name.slice(dot) : "";
+    for (let n = 2; n < 1000; n++) {
+        const candidate = `${base}-${n}${ext}`;
+        if (!used.has(candidate.toLowerCase())) {
+            used.add(candidate.toLowerCase());
+            return candidate;
+        }
+    }
+    const fallback = `${base}-${Date.now()}${ext}`;
+    used.add(fallback.toLowerCase());
+    return fallback;
+}
+// --------------------------------------------------------------- 去签名 / 去引用
+/** 引用历史的开头（中英文常见写法）。 */
+const QUOTE_LINE_RES = [
+    /^-{2,}\s*(?:原始邮件|原邮件|Original Message|Original message|Forwarded message|转发的邮件|转发邮件)\s*-*$/,
+    /^在[\s\S]{1,300}(?:写道|寫道|写於)[:：]\s*$/,
+    /^On\s.{1,300}\swrote:\s*$/i,
+    /^_{5,}\s*$/,
+];
+/** 签名尾巴的开头（RFC 3676 分隔符 + 常见手机/客户端尾注）。 */
+const SIGNATURE_LINE_RES = [
+    /^--\s*$/,
+    /^(?:发自我的|来自我的|发自)\s*(?:iPhone|iPad|iPod|Android|华为|荣耀|小米|红米|Galaxy|三星|OPPO|vivo|手机|智能手机)/i,
+    /^Sent from my .{1,40}$/i,
+    /^Get Outlook for (?:iOS|Android)$/i,
+    /^Sent from (?:Outlook|Mail for Windows)/i,
+];
+/** 结尾整段 `>` 引用块的第一行下标；没有返回 -1。 */
+function trailingQuoteStart(lines) {
+    var _a, _b, _c;
+    let i = lines.length - 1;
+    while (i >= 0 && ((_a = lines[i]) !== null && _a !== void 0 ? _a : "").trim() === "")
+        i--;
+    if (i < 0)
+        return -1;
+    if (!((_b = lines[i]) !== null && _b !== void 0 ? _b : "").trim().startsWith(">"))
+        return -1;
+    let start = i;
+    while (i >= 0) {
+        const line = ((_c = lines[i]) !== null && _c !== void 0 ? _c : "").trim();
+        if (line.startsWith(">")) {
+            start = i;
+            i--;
+            continue;
+        }
+        if (line === "") {
+            i--;
+            continue;
+        }
+        break;
+    }
+    return start;
+}
+/**
+ * 去掉引用历史（我方上一封带签名原文也在里面）与发件人签名尾巴。
+ * 顺序：引用 → 签名 → 我方签名兜底；裁完为空就退回原文，绝不把正文裁没。
+ */
+function stripSignatureAndQuotes(input, options = {}) {
+    var _a, _b, _c;
+    const original = (input !== null && input !== void 0 ? input : "").replace(/\r\n?/g, "\n");
+    const trimmedOriginal = original.trim();
+    if (!trimmedOriginal) {
+        return { text: "", removedSignature: false, removedQuote: false };
+    }
+    const lines = original.split("\n");
+    let quoteCut = -1;
+    for (let i = 0; i < lines.length; i++) {
+        const line = ((_a = lines[i]) !== null && _a !== void 0 ? _a : "").trim();
+        if (!line)
+            continue;
+        if (QUOTE_LINE_RES.some((re) => re.test(line))) {
+            quoteCut = i;
+            break;
+        }
+    }
+    const gtStart = trailingQuoteStart(lines);
+    if (gtStart >= 0 && (quoteCut < 0 || gtStart < quoteCut))
+        quoteCut = gtStart;
+    let kept = quoteCut >= 0 ? lines.slice(0, quoteCut) : lines.slice();
+    const removedQuote = quoteCut >= 0;
+    let sigCut = -1;
+    for (let i = 0; i < kept.length; i++) {
+        const line = ((_b = kept[i]) !== null && _b !== void 0 ? _b : "").trim();
+        if (!line)
+            continue;
+        if (SIGNATURE_LINE_RES.some((re) => re.test(line))) {
+            sigCut = i;
+            break;
+        }
+    }
+    let removedSignature = false;
+    if (sigCut >= 0) {
+        kept = kept.slice(0, sigCut);
+        removedSignature = true;
+    }
+    const ownLines = ((_c = options.ownSignatureText) !== null && _c !== void 0 ? _c : "")
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean);
+    if (ownLines.length > 0) {
+        const tail = kept.map((line) => line.trim()).filter(Boolean);
+        if (tail.length >= ownLines.length) {
+            const start = tail.length - ownLines.length;
+            const matches = ownLines.every((line, index) => tail[start + index] === line);
+            if (matches) {
+                kept = tail.slice(0, start);
+                removedSignature = true;
+            }
+        }
+    }
+    const text = kept
+        .join("\n")
+        .replace(/[ \t]+$/gm, "")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+    if (!text) {
+        return {
+            text: trimmedOriginal,
+            removedSignature: false,
+            removedQuote: false,
+            warning: "去掉签名与引用后正文为空，已保留原文",
+        };
+    }
+    return { text, removedSignature, removedQuote };
+}
+/**
+ * 整封原始邮件 → 可插入内容。
+ * 正文优先 `text/plain`（空/缺失才用 HTML 转 Markdown）；
+ * 附件与 `cid:` 内嵌图都解成字节，文件名清洗去重后给 `attachments/<文件名>` 路径。
+ */
+function parseInboxMessage(raw, options = {}) {
+    var _a;
+    const warnings = [];
+    const summary = parseHeaderSummary(raw);
+    const dir = ((_a = options.attachmentsDir) !== null && _a !== void 0 ? _a : exports.DEFAULT_INBOX_ATTACHMENTS_DIR)
+        .trim()
+        .replace(/^\/+|\/+$/g, "") || exports.DEFAULT_INBOX_ATTACHMENTS_DIR;
+    const maxBytes = exports.MAX_INBOX_ATTACHMENT_MB * 1024 * 1024;
+    const leaves = [];
+    collectLeafParts(raw !== null && raw !== void 0 ? raw : "", leaves, 0);
+    const textParts = [];
+    const files = [];
+    const byCid = new Map();
+    const usedNames = new Set();
+    let fileSeq = 0;
+    for (const leaf of leaves) {
+        const isImage = leaf.contentType.startsWith("image/");
+        const hasFileName = leaf.fileName !== "";
+        const isAttachment = hasFileName ||
+            leaf.disposition === "attachment" ||
+            leaf.contentType === "message/rfc822";
+        const isInlineImage = isImage && (leaf.contentId !== "" || leaf.disposition === "inline");
+        if (!isAttachment && !isInlineImage) {
+            if (leaf.contentType === "text/plain" ||
+                leaf.contentType === "text/html") {
+                const bytes = (0, mime_text_1.decodeTransferEncoding)(leaf.body, leaf.encoding);
+                textParts.push({
+                    kind: leaf.contentType === "text/html" ? "html" : "plain",
+                    text: (0, mime_text_1.decodeBytesWithCharset)(bytes, leaf.charset),
+                });
+            }
+            continue;
+        }
+        if (files.length >= exports.MAX_INBOX_ATTACHMENTS) {
+            warnings.push(`附件与内嵌图超过 ${exports.MAX_INBOX_ATTACHMENTS} 个，多余的已跳过`);
+            break;
+        }
+        const bytes = (0, mime_text_1.decodeTransferEncoding)(leaf.body, leaf.encoding);
+        const label = leaf.fileName || (isInlineImage ? "图片" : "附件");
+        if (bytes.length > maxBytes) {
+            warnings.push(`「${label}」超过 ${exports.MAX_INBOX_ATTACHMENT_MB}MB，已跳过`);
+            continue;
+        }
+        const fallbackBase = isInlineImage
+            ? `图片-${fileSeq + 1}`
+            : `附件-${fileSeq + 1}`;
+        fileSeq += 1;
+        let fileName = (0, filenames_1.sanitizeFileName)(leaf.fileName || fallbackBase);
+        if (!hasExtension(fileName)) {
+            fileName = `${fileName}.${extensionForType(leaf.contentType)}`;
+        }
+        fileName = uniqueFileName(fileName, usedNames);
+        const file = {
+            path: `${dir}/${fileName}`,
+            fileName,
+            contentType: leaf.contentType,
+            bytes,
+            inline: isInlineImage,
+        };
+        files.push(file);
+        if (leaf.contentId)
+            byCid.set(leaf.contentId, file);
+    }
+    const embedded = new Set();
+    const plain = textParts.find((part) => part.kind === "plain" && part.text.trim() !== "");
+    const htmlPart = textParts.find((part) => part.kind === "html" && part.text.trim() !== "");
+    let body = "";
+    let bodySource = "plain";
+    if (plain) {
+        body = plain.text.replace(/\r\n?/g, "\n");
+    }
+    else if (htmlPart) {
+        bodySource = "html";
+        body = (0, html_to_markdown_1.htmlToMarkdown)(htmlPart.text, {
+            resolveCid: (cid) => {
+                const file = byCid.get(cid.trim().toLowerCase());
+                if (!file)
+                    return null;
+                embedded.add(file.path);
+                return file.path;
+            },
+            onWarning: (message) => warnings.push(message),
+        });
+    }
+    const stripped = stripSignatureAndQuotes(body, {
+        ownSignatureText: options.ownSignatureText,
+    });
+    if (stripped.warning)
+        warnings.push(stripped.warning);
+    const embeddedPaths = files
+        .filter((file) => embedded.has(file.path))
+        .map((file) => file.path);
+    const attachmentPaths = files
+        .filter((file) => !embedded.has(file.path))
+        .map((file) => file.path);
+    return {
+        ...summary,
+        body: stripped.text,
+        bodySource,
+        embeddedPaths,
+        attachmentPaths,
+        files,
+        warnings,
+        removedSignature: stripped.removedSignature,
+        removedQuote: stripped.removedQuote,
+    };
+}
+// --------------------------------------------------------------- 插入文本
+/** 邮件时间 → 客户当地 `YYYY-MM-DD HH:mm`；拿不到时区就按北京时间。 */
+function formatInboxTime(dateMs, timezone) {
+    const date = new Date(dateMs > 0 ? dateMs : Date.now());
+    const zones = [(timezone !== null && timezone !== void 0 ? timezone : "").trim(), "Asia/Shanghai"].filter((zone) => zone !== "");
+    for (const zone of zones) {
+        try {
+            const parts = new Intl.DateTimeFormat("en-CA", {
+                timeZone: zone,
+                year: "numeric",
+                month: "2-digit",
+                day: "2-digit",
+                hour: "2-digit",
+                minute: "2-digit",
+                hourCycle: "h23",
+            }).formatToParts(date);
+            const pick = (type) => { var _a, _b; return (_b = (_a = parts.find((part) => part.type === type)) === null || _a === void 0 ? void 0 : _a.value) !== null && _b !== void 0 ? _b : ""; };
+            const year = pick("year");
+            const month = pick("month");
+            const day = pick("day");
+            const hour = pick("hour");
+            const minute = pick("minute");
+            if (!year || !month || !day)
+                continue;
+            const hh = hour === "24" ? "00" : hour;
+            return `${year}-${month}-${day} ${hh}:${minute}`;
+        }
+        catch (_a) {
+            // 时区名非法：换下一个。
+        }
+    }
+    const pad = (value) => String(value).padStart(2, "0");
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+/** 生成插入到光标处的 Markdown 块（`- 附件：` 行没有附件时不写）。 */
+function renderInboxInsertBlock(input) {
+    var _a, _b, _c, _d, _e, _f;
+    const subject = ((_a = input.subject) !== null && _a !== void 0 ? _a : "").replace(/\s+/g, " ").trim() || "（无主题）";
+    const timeText = ((_b = input.timeText) !== null && _b !== void 0 ? _b : "").trim();
+    const fromName = ((_c = input.fromName) !== null && _c !== void 0 ? _c : "").replace(/\s+/g, " ").trim();
+    const fromEmail = ((_d = input.fromEmail) !== null && _d !== void 0 ? _d : "").trim();
+    const fromText = fromName && fromEmail
+        ? `${fromName} <${fromEmail}>`
+        : fromEmail || fromName;
+    const lines = [`### 邮件 ${timeText} · ${subject}`.trim()];
+    if (fromText)
+        lines.push(`- 发件人：${fromText}`);
+    lines.push(`- 时间：${timeText}`.trim());
+    lines.push(`- 主题：${subject}`);
+    const paths = ((_e = input.attachmentPaths) !== null && _e !== void 0 ? _e : [])
+        .map((path) => path.trim())
+        .filter((path) => path !== "");
+    if (paths.length > 0) {
+        lines.push(`- 附件：${paths.map((path) => `[[${path}]]`).join(", ")}`);
+    }
+    const bodyText = ((_f = input.body) !== null && _f !== void 0 ? _f : "")
+        .replace(/\r\n?/g, "\n")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+    const head = lines.join("\n");
+    return bodyText ? `${head}\n\n${bodyText}` : head;
+}
+/** 光标处插入时的前后空行：行中间插入就前后各留一个空行，空行/文首直接接上。 */
+function padInsertBlock(block, cursorLineText) {
+    const text = `${block.trim()}\n`;
+    if ((cursorLineText !== null && cursorLineText !== void 0 ? cursorLineText : "").trim() !== "")
+        return `\n\n${text}\n`;
+    return `\n${text}`;
+}
+
+};
+__modules["src/core/inbox-pick-state.ts"] = function(module, exports, require) {
+"use strict";
+/**
+ * 「插入收件箱邮件」弹窗的上次选择（`.state/inbox-pick.json`）。
+ *
+ * 记「客户笔记路径 → 上次选的邮箱地址」，下次打开同一客户的弹窗时默认选中它。
+ * 只留最近 `MAX_INBOX_PICK_ENTRIES` 条；解析不了的脏数据一律当空状态。
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.MAX_INBOX_PICK_ENTRIES = exports.INBOX_PICK_FILE_NAME = void 0;
+exports.emptyInboxPickState = emptyInboxPickState;
+exports.parseInboxPickState = parseInboxPickState;
+exports.serializeInboxPickState = serializeInboxPickState;
+exports.lastPickedEmail = lastPickedEmail;
+exports.rememberInboxPick = rememberInboxPick;
+exports.INBOX_PICK_FILE_NAME = "inbox-pick.json";
+exports.MAX_INBOX_PICK_ENTRIES = 200;
+function emptyInboxPickState() {
+    return { byCustomer: {} };
+}
+function normalizeEmail(value) {
+    return typeof value === "string" ? value.trim().toLowerCase() : "";
+}
+/** 解析 `.state/inbox-pick.json`；失败或格式不对返回空状态。 */
+function parseInboxPickState(raw) {
+    var _a;
+    if (!raw)
+        return emptyInboxPickState();
+    try {
+        const data = JSON.parse(raw);
+        const source = ((_a = data === null || data === void 0 ? void 0 : data["byCustomer"]) !== null && _a !== void 0 ? _a : {});
+        const byCustomer = {};
+        for (const [key, value] of Object.entries(source)) {
+            const path = key.trim();
+            const email = normalizeEmail(value);
+            if (!path || !email)
+                continue;
+            byCustomer[path] = email;
+        }
+        return { byCustomer };
+    }
+    catch (_b) {
+        return emptyInboxPickState();
+    }
+}
+function serializeInboxPickState(state) {
+    return `${JSON.stringify({ version: 1, byCustomer: state.byCustomer }, null, 2)}\n`;
+}
+/** 上次给这个客户选的邮箱；没有返回 null。 */
+function lastPickedEmail(state, customerPath) {
+    var _a;
+    const key = (customerPath !== null && customerPath !== void 0 ? customerPath : "").trim();
+    if (!key)
+        return null;
+    return (_a = state.byCustomer[key]) !== null && _a !== void 0 ? _a : null;
+}
+/** 记住这次选的邮箱；放回末尾（最近使用），超过上限丢最旧的。 */
+function rememberInboxPick(state, customerPath, email) {
+    const key = (customerPath !== null && customerPath !== void 0 ? customerPath : "").trim();
+    const value = normalizeEmail(email);
+    if (!key || !value)
+        return state;
+    const byCustomer = { ...state.byCustomer };
+    delete byCustomer[key];
+    byCustomer[key] = value;
+    const entries = Object.entries(byCustomer);
+    const trimmed = entries.slice(Math.max(0, entries.length - exports.MAX_INBOX_PICK_ENTRIES));
+    return { byCustomer: Object.fromEntries(trimmed) };
 }
 
 };
@@ -11493,10 +12501,14 @@ __modules["src/core/mime-text.ts"] = function(module, exports, require) {
  * 纯 TS，不 import "obsidian"，也不依赖 Node 的 Buffer。
  */
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.latin1Bytes = latin1Bytes;
 exports.decodeBytesWithCharset = decodeBytesWithCharset;
 exports.decodeQuotedPrintableToBytes = decodeQuotedPrintableToBytes;
 exports.decodeEncodedWords = decodeEncodedWords;
 exports.stripHtmlTags = stripHtmlTags;
+exports.splitHeaderBody = splitHeaderBody;
+exports.parseHeaders = parseHeaders;
+exports.decodeTransferEncoding = decodeTransferEncoding;
 exports.extractMimeText = extractMimeText;
 exports.decodedHeaderText = decodedHeaderText;
 const base64_1 = require("src/core/base64.ts");
@@ -23830,6 +24842,394 @@ class FilterModal extends obsidian_1.Modal {
 exports.FilterModal = FilterModal;
 
 };
+__modules["src/obsidian/modals/inbox-pick.ts"] = function(module, exports, require) {
+"use strict";
+/**
+ * 「插入收件箱邮件」弹窗：选联系人邮箱 → 选这封邮件 → 预览（可改正文）→ 插入到光标。
+ *
+ * 三步都在同一个弹窗里换内容；收件箱只读（IMAP 查询在宿主里做，见 `main.ts`）。
+ * 附件与 `cid:` 内嵌图只在点「插入到光标」时落盘，并且只写最终文本里引用了的那几个文件。
+ */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.InboxPickModal = void 0;
+const obsidian_1 = require("obsidian");
+const inbox_message_1 = require("src/core/inbox-message.ts");
+function wikiPathsInText(text) {
+    var _a;
+    const out = new Set();
+    for (const match of (text !== null && text !== void 0 ? text : "").matchAll(/!?\[\[([^\]|]+)(?:\|[^\]]*)?\]\]/g)) {
+        const target = ((_a = match[1]) !== null && _a !== void 0 ? _a : "").trim();
+        if (target)
+            out.add(target);
+    }
+    return out;
+}
+function replacePathInText(text, from, to) {
+    const escape = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const pattern = new RegExp(`(!?\\[\\[)${escape(from)}(\\|[^\\]]*)?(\\]\\])`, "g");
+    return text.replace(pattern, `$1${to}$2$3`);
+}
+class InboxPickModal extends obsidian_1.Modal {
+    constructor(app, host, onInsert) {
+        super(app);
+        this.host = host;
+        this.onInsert = onInsert;
+        this.step = "email";
+        this.selectedEmail = "";
+        this.includeRecipients = false;
+        this.messages = [];
+        this.listWarnings = [];
+        this.parsed = null;
+        this.previewWarnings = [];
+        this.bodyText = "";
+        this.checkedAttachments = new Map();
+        this.messageTimeText = "";
+        this.status = "";
+        this.error = "";
+        this.busy = false;
+        this.token = { canceled: false };
+    }
+    onOpen() {
+        var _a, _b;
+        const { contentEl } = this;
+        contentEl.addClass("eo-modal", "eo-inbox-pick");
+        const last = (_b = (_a = this.host.lastEmail) === null || _a === void 0 ? void 0 : _a.trim().toLowerCase()) !== null && _b !== void 0 ? _b : "";
+        const hasLast = last !== "" && this.findEmail(last) !== null;
+        if (hasLast) {
+            this.selectedEmail = last;
+        }
+        this.render();
+        if (hasLast)
+            void this.loadList();
+    }
+    onClose() {
+        this.token.canceled = true;
+        this.contentEl.empty();
+    }
+    findEmail(email) {
+        var _a;
+        const target = email.trim().toLowerCase();
+        return ((_a = this.host.contactEmails.find((item) => item.email.toLowerCase() === target)) !== null && _a !== void 0 ? _a : null);
+    }
+    timeTextOf(dateMs) {
+        return dateMs > 0 ? (0, inbox_message_1.formatInboxTime)(dateMs, this.host.timezone) : "（时间未知）";
+    }
+    // ------------------------------------------------------------------ 渲染
+    render() {
+        const { contentEl } = this;
+        contentEl.empty();
+        contentEl.createEl("h2", {
+            text: `${this.host.customerName} · 插入收件箱邮件`,
+        });
+        if (this.step === "email")
+            this.renderEmailStep();
+        else if (this.step === "list")
+            this.renderListStep();
+        else
+            this.renderPreviewStep();
+    }
+    renderStatus(parent) {
+        if (this.status) {
+            parent.createDiv({ cls: "eo-inbox-pick-status", text: this.status });
+        }
+        if (this.error) {
+            parent.createDiv({ cls: "eo-inbox-pick-error", text: this.error });
+        }
+    }
+    renderEmailStep() {
+        var _a;
+        const { contentEl } = this;
+        if (this.host.contactEmails.length === 0) {
+            contentEl.createDiv({
+                cls: "eo-inbox-pick-empty",
+                text: "这个客户笔记里没有解析到联系人邮箱",
+            });
+        }
+        else {
+            contentEl.createDiv({
+                cls: "eo-inbox-pick-hint",
+                text: "选择要查看哪一位联系人的邮件：",
+            });
+            const listEl = contentEl.createDiv({ cls: "eo-inbox-pick-list" });
+            for (const option of this.host.contactEmails) {
+                const row = listEl.createEl("button", {
+                    cls: "eo-inbox-pick-row",
+                    text: `${option.name || "（无姓名）"} · ${option.email}`,
+                });
+                if (option.statusLabel) {
+                    row.createSpan({
+                        cls: "eo-inbox-pick-badge",
+                        text: option.statusLabel,
+                    });
+                }
+                if (this.selectedEmail === option.email.toLowerCase() ||
+                    ((_a = this.host.lastEmail) === null || _a === void 0 ? void 0 : _a.toLowerCase()) === option.email.toLowerCase()) {
+                    row.addClass("is-selected");
+                }
+                row.addEventListener("click", () => {
+                    this.selectedEmail = option.email.toLowerCase();
+                    this.host.rememberEmail(this.selectedEmail);
+                    void this.loadList();
+                });
+            }
+        }
+        const actions = contentEl.createDiv({ cls: "eo-modal-buttons" });
+        if (this.host.lastEmail && this.findEmail(this.host.lastEmail)) {
+            actions
+                .createEl("button", { text: "回到上次选的邮箱" })
+                .addEventListener("click", () => {
+                this.selectedEmail = this.host.lastEmail.toLowerCase();
+                void this.loadList();
+            });
+        }
+        actions
+            .createEl("button", { text: "关闭" })
+            .addEventListener("click", () => this.close());
+    }
+    renderListStep() {
+        const { contentEl } = this;
+        const header = contentEl.createDiv({ cls: "eo-inbox-pick-header" });
+        header.createSpan({
+            cls: "eo-inbox-pick-current",
+            text: `当前邮箱：${this.selectedEmail}`,
+        });
+        header
+            .createEl("button", { text: "换邮箱" })
+            .addEventListener("click", () => {
+            this.token.canceled = true;
+            this.token = { canceled: false };
+            this.step = "email";
+            this.error = "";
+            this.status = "";
+            this.render();
+        });
+        const filterWrap = contentEl.createDiv({ cls: "eo-form-field" });
+        const checkbox = filterWrap.createEl("input", { type: "checkbox" });
+        checkbox.checked = this.includeRecipients;
+        checkbox.disabled = this.busy;
+        checkbox.addEventListener("change", () => {
+            this.includeRecipients = checkbox.checked;
+            void this.loadList();
+        });
+        filterWrap.createSpan({ text: " 也包含我发给他的邮件" });
+        this.renderStatus(contentEl);
+        for (const warning of this.listWarnings) {
+            contentEl.createDiv({ cls: "eo-inbox-pick-warning", text: warning });
+        }
+        if (!this.busy && !this.error && this.messages.length === 0) {
+            contentEl.createDiv({
+                cls: "eo-inbox-pick-empty",
+                text: "这个地址在收件箱里没有邮件",
+            });
+        }
+        const listEl = contentEl.createDiv({ cls: "eo-inbox-pick-list" });
+        for (const message of this.messages) {
+            const time = this.timeTextOf(message.summary.dateMs);
+            const subject = message.summary.subject || "（无主题）";
+            const from = message.summary.fromEmail || message.summary.fromName;
+            const row = listEl.createEl("button", {
+                cls: "eo-inbox-pick-row",
+                text: `${time} · ${subject}`,
+            });
+            if (from) {
+                row.createSpan({ cls: "eo-inbox-pick-badge", text: from });
+            }
+            row.disabled = this.busy;
+            row.addEventListener("click", () => void this.loadPreview(message.uid));
+        }
+        const actions = contentEl.createDiv({ cls: "eo-modal-buttons" });
+        const close = actions.createEl("button", { text: "关闭" });
+        close.addEventListener("click", () => this.close());
+    }
+    renderPreviewStep() {
+        var _a;
+        const { contentEl } = this;
+        const parsed = this.parsed;
+        if (!parsed)
+            return;
+        const meta = contentEl.createDiv({ cls: "eo-inbox-pick-meta" });
+        meta.createDiv({ text: `主题：${parsed.subject || "（无主题）"}` });
+        meta.createDiv({
+            text: `发件人：${parsed.fromName
+                ? `${parsed.fromName} <${parsed.fromEmail}>`
+                : parsed.fromEmail || "（未知）"}`,
+        });
+        meta.createDiv({ text: `时间：${this.messageTimeText}` });
+        const notes = [];
+        if (parsed.removedSignature)
+            notes.push("已去掉签名");
+        if (parsed.removedQuote)
+            notes.push("已去掉引用历史");
+        if (parsed.embeddedPaths.length > 0) {
+            notes.push(`正文里 ${parsed.embeddedPaths.length} 张内嵌图已写成双链（会随正文一起落盘）`);
+        }
+        if (notes.length > 0) {
+            contentEl.createDiv({
+                cls: "eo-inbox-pick-hint",
+                text: `${notes.join("；")}。正文可以继续手动改。`,
+            });
+        }
+        const bodyWrap = contentEl.createDiv({ cls: "eo-form-field" });
+        bodyWrap.createEl("label", { text: "正文" });
+        const textarea = bodyWrap.createEl("textarea", {
+            cls: "eo-inbox-pick-body",
+        });
+        textarea.rows = 12;
+        textarea.value = this.bodyText;
+        textarea.addEventListener("input", () => {
+            this.bodyText = textarea.value;
+        });
+        if (parsed.attachmentPaths.length > 0) {
+            const filesWrap = contentEl.createDiv({ cls: "eo-form-field" });
+            filesWrap.createEl("label", {
+                text: "附件（勾选的会写入 attachments/ 并在上面写成双链）",
+            });
+            for (const path of parsed.attachmentPaths) {
+                const row = filesWrap.createDiv({ cls: "eo-inbox-pick-attachment" });
+                const box = row.createEl("input", { type: "checkbox" });
+                box.checked = this.checkedAttachments.get(path) !== false;
+                box.addEventListener("change", () => {
+                    this.checkedAttachments.set(path, box.checked);
+                });
+                row.createSpan({ text: ` ${(_a = path.split("/").pop()) !== null && _a !== void 0 ? _a : path}` });
+            }
+        }
+        for (const warning of this.previewWarnings) {
+            contentEl.createDiv({ cls: "eo-inbox-pick-warning", text: warning });
+        }
+        if (this.status) {
+            contentEl.createDiv({
+                cls: "eo-inbox-pick-status",
+                text: this.status,
+            });
+        }
+        if (this.error) {
+            contentEl.createDiv({ cls: "eo-inbox-pick-error", text: this.error });
+        }
+        const actions = contentEl.createDiv({ cls: "eo-modal-buttons" });
+        const insert = actions.createEl("button", {
+            cls: "mod-cta",
+            text: "插入到光标",
+        });
+        insert.disabled = this.busy;
+        insert.addEventListener("click", () => void this.insert());
+        const back = actions.createEl("button", { text: "返回列表" });
+        back.disabled = this.busy;
+        back.addEventListener("click", () => {
+            this.step = "list";
+            this.error = "";
+            this.status = "";
+            this.render();
+        });
+        const close = actions.createEl("button", { text: "取消" });
+        close.disabled = this.busy;
+        close.addEventListener("click", () => this.close());
+    }
+    // ------------------------------------------------------------------ 动作
+    async loadList() {
+        const token = this.token;
+        this.step = "list";
+        this.busy = true;
+        this.status = `正在读取 ${this.selectedEmail} 的邮件…`;
+        this.error = "";
+        this.messages = [];
+        this.listWarnings = [];
+        this.render();
+        try {
+            const result = await this.host.listMessages(this.selectedEmail, this.includeRecipients, token);
+            if (token.canceled)
+                return;
+            this.messages = result.messages;
+            this.listWarnings = result.warnings;
+        }
+        catch (error) {
+            if (token.canceled)
+                return;
+            this.error = error instanceof Error ? error.message : String(error);
+        }
+        finally {
+            if (!token.canceled) {
+                this.busy = false;
+                this.status = "";
+                this.render();
+            }
+        }
+    }
+    async loadPreview(uid) {
+        const token = this.token;
+        this.busy = true;
+        this.error = "";
+        this.status = "正在读取整封邮件…";
+        this.render();
+        try {
+            const parsed = await this.host.loadMessage(uid, token);
+            if (token.canceled)
+                return;
+            this.parsed = parsed;
+            this.bodyText = parsed.body;
+            this.previewWarnings = [...this.listWarnings, ...parsed.warnings];
+            this.messageTimeText = this.timeTextOf(parsed.dateMs);
+            this.checkedAttachments = new Map(parsed.attachmentPaths.map((path) => [path, true]));
+            this.step = "preview";
+        }
+        catch (error) {
+            if (token.canceled)
+                return;
+            this.error = error instanceof Error ? error.message : String(error);
+        }
+        finally {
+            if (!token.canceled) {
+                this.busy = false;
+                this.status = "";
+                this.render();
+            }
+        }
+    }
+    async insert() {
+        const parsed = this.parsed;
+        if (!parsed || this.busy)
+            return;
+        this.busy = true;
+        this.error = "";
+        this.status = "正在写入附件…";
+        this.render();
+        try {
+            const attachmentPaths = parsed.attachmentPaths.filter((path) => this.checkedAttachments.get(path) !== false);
+            let text = (0, inbox_message_1.renderInboxInsertBlock)({
+                subject: parsed.subject,
+                fromName: parsed.fromName,
+                fromEmail: parsed.fromEmail,
+                timeText: this.messageTimeText,
+                body: this.bodyText,
+                attachmentPaths,
+            });
+            // 只落盘最终文本里真的引用到的文件（正文里嵌出的内嵌图 + 勾选的附件）。
+            const referenced = wikiPathsInText(text);
+            const filesByPath = new Map(parsed.files.map((file) => [file.path, file]));
+            for (const path of referenced) {
+                const file = filesByPath.get(path);
+                if (!file)
+                    continue;
+                const actual = await this.host.saveFile(file);
+                if (actual !== path)
+                    text = replacePathInText(text, path, actual);
+            }
+            this.onInsert(text);
+            new obsidian_1.Notice(`已把邮件「${parsed.subject || "（无主题）"}」插入到光标`);
+            this.close();
+        }
+        catch (error) {
+            this.error = `插入失败：${error instanceof Error ? error.message : String(error)}`;
+            this.busy = false;
+            this.status = "";
+            this.render();
+            new obsidian_1.Notice(this.error, 9000);
+        }
+    }
+}
+exports.InboxPickModal = InboxPickModal;
+
+};
 __modules["src/obsidian/modals/language.ts"] = function(module, exports, require) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -26793,6 +28193,7 @@ exports.StateStore = void 0;
 const filenames_1 = require("src/core/filenames.ts");
 const bounce_state_1 = require("src/core/bounce-state.ts");
 const run_status_1 = require("src/core/run-status.ts");
+const inbox_pick_state_1 = require("src/core/inbox-pick-state.ts");
 class StateStore {
     constructor(adapter, getOutputDir) {
         this.adapter = adapter;
@@ -26895,6 +28296,29 @@ class StateStore {
         }
         catch (error) {
             console.error("[email-outreach] 保存退信检查进度失败", error);
+        }
+    }
+    /** 「插入收件箱邮件」上次选的邮箱（`.state/inbox-pick.json`）；读不到返回空状态。 */
+    async loadInboxPickState() {
+        if (!this.getOutputDir().trim())
+            return (0, inbox_pick_state_1.emptyInboxPickState)();
+        try {
+            const raw = await this.adapter.readStateFile((0, filenames_1.joinPath)(this.dir(), ".state", inbox_pick_state_1.INBOX_PICK_FILE_NAME));
+            return (0, inbox_pick_state_1.parseInboxPickState)(raw);
+        }
+        catch (error) {
+            console.error("[email-outreach] 读取插入邮件上次选择失败", error);
+            return (0, inbox_pick_state_1.emptyInboxPickState)();
+        }
+    }
+    async saveInboxPickState(state) {
+        if (!this.getOutputDir().trim())
+            return;
+        try {
+            await this.adapter.writeStateFile((0, filenames_1.joinPath)(this.dir(), ".state", inbox_pick_state_1.INBOX_PICK_FILE_NAME), (0, inbox_pick_state_1.serializeInboxPickState)(state));
+        }
+        catch (error) {
+            console.error("[email-outreach] 保存插入邮件上次选择失败", error);
         }
     }
 }
@@ -27281,6 +28705,23 @@ class VaultAdapter {
         if (!file)
             throw new Error(`文件不存在：${path}`);
         return this.app.vault.readBinary(file);
+    }
+    /**
+     * 写入二进制内容（收件箱附件 / 内嵌图落盘）。
+     * 已存在就覆盖；父目录不存在先建。Markdown 不走这里。
+     */
+    async writeBinary(path, bytes) {
+        const normalized = (0, obsidian_1.normalizePath)(path);
+        const existing = this.getFile(normalized);
+        const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+        if (existing) {
+            await this.app.vault.modifyBinary(existing, buffer);
+            return;
+        }
+        const parent = normalized.split("/").slice(0, -1).join("/");
+        if (parent)
+            await this.ensureFolder(parent);
+        await this.app.vault.createBinary(normalized, buffer);
     }
     /**
      * 把一个可能不完整的链接（`文件名.png`、`附件/x.png`、`[[x]]`）解析成 vault 路径。

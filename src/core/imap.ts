@@ -341,3 +341,88 @@ export async function fetchInboxMessages(
 		lastUid: uids.length > 0 ? (uids[uids.length - 1] ?? null) : null,
 	};
 }
+
+export interface InboxSearchOptions {
+	/** 联系人邮箱（客户笔记里的那个地址）。 */
+	address: string;
+	/** 也把「我发给这个地址」的邮件算进去（`OR FROM … TO …`）。 */
+	includeRecipients?: boolean;
+	/** 最多列出多少封（默认 50）；超出只留最新的一批。 */
+	limit?: number;
+}
+
+export interface InboxSearchResult {
+	/** 命中的 UID（升序）。 */
+	uids: number[];
+	/** 只取回来的信头（UID 倒序，最新在前）。 */
+	headers: Array<{ uid: number; headerRaw: string }>;
+}
+
+/** 单个联系人邮箱的往来邮件列表上限。 */
+export const INBOX_LIST_LIMIT = 50;
+
+const HEADER_FIELDS = "FROM TO SUBJECT DATE";
+
+/**
+ * 收件箱里「某个地址的邮件」列表（只读）：
+ * `SELECT INBOX → UID SEARCH FROM "addr" → UID FETCH <uid> (BODY.PEEK[HEADER.FIELDS (...)])`。
+ * 只取信头（不下载正文），也不改任何邮件状态。
+ */
+export async function searchInboxByAddress(
+	transport: ImapTransport,
+	config: ImapConfig,
+	options: InboxSearchOptions,
+): Promise<InboxSearchResult> {
+	const session = new ImapSession(transport);
+	const headers: Array<{ uid: number; headerRaw: string }> = [];
+	let uids: number[] = [];
+	const address = quoteImapString((options.address ?? "").trim());
+	const limit = Math.max(1, options.limit ?? INBOX_LIST_LIMIT);
+	try {
+		await openSession(session, transport, config);
+		await session.command("SELECT INBOX", "select");
+		const query = options.includeRecipients
+			? `UID SEARCH OR FROM ${address} TO ${address}`
+			: `UID SEARCH FROM ${address}`;
+		const searchResult = await session.command(query, "search");
+		uids = parseUidSearch(searchResult.raw);
+		if (uids.length > limit) {
+			// 列表取最新的那一批，别让老邮件把最新往来挤掉。
+			uids = uids.slice(uids.length - limit);
+		}
+		for (const uid of uids) {
+			const fetched = await session.command(
+				`UID FETCH ${uid} (BODY.PEEK[HEADER.FIELDS (${HEADER_FIELDS})])`,
+				"fetch",
+			);
+			headers.push({ uid, headerRaw: fetched.literals[0] ?? "" });
+		}
+		await session.tryCommand("LOGOUT", "logout");
+	} finally {
+		await transport.close();
+	}
+	return { uids, headers: headers.reverse() };
+}
+
+/** 按 UID 取一整封原始邮件（只读 `BODY.PEEK[]`，不会标已读）。 */
+export async function fetchInboxMessage(
+	transport: ImapTransport,
+	config: ImapConfig,
+	uid: number,
+): Promise<string> {
+	const session = new ImapSession(transport);
+	let raw = "";
+	try {
+		await openSession(session, transport, config);
+		await session.command("SELECT INBOX", "select");
+		const fetched = await session.command(
+			`UID FETCH ${Math.max(1, Math.trunc(uid))} (BODY.PEEK[])`,
+			"fetch",
+		);
+		raw = fetched.literals[0] ?? "";
+		await session.tryCommand("LOGOUT", "logout");
+	} finally {
+		await transport.close();
+	}
+	return raw;
+}

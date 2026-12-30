@@ -1,12 +1,14 @@
 import {
 	ImapError,
 	describeImapFailure,
+	fetchInboxMessage,
 	fetchInboxMessages,
 	formatImapDate,
 	imapTestConnection,
 	parseCapabilities,
 	parseUidSearch,
 	quoteImapString,
+	searchInboxByAddress,
 	type ImapConfig,
 	type ImapTransport,
 } from "../src/core/imap";
@@ -293,4 +295,127 @@ test("读信阶段服务器 NO 会抛错而不是空数据", async () => {
 		const failure = describeImapFailure(error);
 		assertEqual(failure.stage, "select", "阶段是打开 INBOX");
 	}
+});
+
+test("按地址列收件箱邮件：只取信头、新的在前、不置 \\Seen", async () => {
+	const transport = new ScriptedImapTransport([
+		"* OK IMAP4rev1 ready",
+		"* CAPABILITY IMAP4rev1 ID",
+		"@OK CAPABILITY completed",
+		"@OK LOGIN completed",
+		"* CAPABILITY IMAP4rev1 ID",
+		"@OK CAPABILITY completed",
+		"@OK ID completed",
+		"* 2 EXISTS",
+		"@OK SELECT completed",
+		"* SEARCH 42 77",
+		"@OK SEARCH completed",
+		"* 1 FETCH (UID 42 BODY[HEADER.FIELDS (FROM TO SUBJECT DATE)] {17}",
+		"~Subject: older\r\n",
+		")",
+		"@OK FETCH completed",
+		"* 2 FETCH (UID 77 BODY[HEADER.FIELDS (FROM TO SUBJECT DATE)] {17}",
+		"~Subject: newer\r\n",
+		")",
+		"@OK FETCH completed",
+		"@OK LOGOUT completed",
+	]);
+	const result = await searchInboxByAddress(transport, CONFIG, {
+		address: "zhang@example.com",
+	});
+	assertEqual(result.uids, [42, 77], "命中两个 UID");
+	assertEqual(
+		result.headers.map((item) => item.uid),
+		[77, 42],
+		"新的在前",
+	);
+	assert(
+		result.headers[0]!.headerRaw.includes("newer"),
+		`取回信头：${result.headers[0]!.headerRaw}`,
+	);
+	const commands = transport.commands();
+	assert(
+		commands.some((item) =>
+			item.includes('UID SEARCH FROM "zhang@example.com"'),
+		),
+		`按 FROM 搜：${commands.join(" | ")}`,
+	);
+	assert(
+		commands.some((item) =>
+			item.includes(
+				"UID FETCH 42 (BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE)])",
+			),
+		),
+		`只取信头且用 BODY.PEEK：${commands.join(" | ")}`,
+	);
+	assert(!commands.some((item) => item.includes("STORE")), "全程不发 UID STORE");
+	assert(!commands.some((item) => /BODY\[\]/.test(item)), "不用 BODY[]");
+});
+
+test("按地址列邮件：包含我方发出的邮件与最新 N 封上限", async () => {
+	const transport = new ScriptedImapTransport([
+		"* OK IMAP4rev1 ready",
+		"* CAPABILITY IMAP4rev1",
+		"@OK CAPABILITY completed",
+		"@OK LOGIN completed",
+		"* CAPABILITY IMAP4rev1",
+		"@OK CAPABILITY completed",
+		"@OK ID completed",
+		"* 1 EXISTS",
+		"@OK SELECT completed",
+		"* SEARCH 1 2 3 4 5",
+		"@OK SEARCH completed",
+		"* 1 FETCH (UID 4 BODY[HEADER.FIELDS (FROM TO SUBJECT DATE)] {8}",
+		"~S: 4\r\n",
+		")",
+		"@OK FETCH completed",
+		"* 2 FETCH (UID 5 BODY[HEADER.FIELDS (FROM TO SUBJECT DATE)] {8}",
+		"~S: 5\r\n",
+		")",
+		"@OK FETCH completed",
+		"@OK LOGOUT completed",
+	]);
+	const result = await searchInboxByAddress(transport, CONFIG, {
+		address: "zhang@example.com",
+		includeRecipients: true,
+		limit: 2,
+	});
+	assertEqual(result.uids, [4, 5], "只留最新两个 UID");
+	const commands = transport.commands();
+	assert(
+		commands.some((item) =>
+			item.includes(
+				'UID SEARCH OR FROM "zhang@example.com" TO "zhang@example.com"',
+			),
+		),
+		`包含往来邮件用 OR：${commands.join(" | ")}`,
+	);
+	assert(!commands.some((item) => item.includes("UID FETCH 1 ")), "老邮件不取信头");
+});
+
+test("按 UID 取整封邮件（BODY.PEEK[]）", async () => {
+	const transport = new ScriptedImapTransport([
+		"* OK IMAP4rev1 ready",
+		"* CAPABILITY IMAP4rev1",
+		"@OK CAPABILITY completed",
+		"@OK LOGIN completed",
+		"* CAPABILITY IMAP4rev1",
+		"@OK CAPABILITY completed",
+		"@OK ID completed",
+		"* 1 EXISTS",
+		"@OK SELECT completed",
+		"* 1 FETCH (UID 77 BODY[] {9}",
+		"~raw body!",
+		")",
+		"@OK FETCH completed",
+		"@OK LOGOUT completed",
+	]);
+	const raw = await fetchInboxMessage(transport, CONFIG, 77);
+	assertEqual(raw, "raw body!", "拿到整封原文");
+	const commands = transport.commands();
+	assert(
+		commands.some((item) => item.includes("UID FETCH 77 (BODY.PEEK[])")),
+		`取整封也用 BODY.PEEK[]：${commands.join(" | ")}`,
+	);
+	assert(!commands.some((item) => item.includes("STORE")), "全程不发 UID STORE");
 });

@@ -7,6 +7,13 @@ import {
 	type BounceCheckState,
 } from "../core/bounce-state";
 import { parseCustomerStatusFile, parseRunStatusFile } from "../core/run-status";
+import {
+	INBOX_PICK_FILE_NAME,
+	emptyInboxPickState,
+	parseInboxPickState,
+	serializeInboxPickState,
+	type InboxPickState,
+} from "../core/inbox-pick-state";
 import type { DevStatusMap, RunStatusFile } from "../core/types";
 import { VaultAdapter } from "./vault-adapter";
 
@@ -130,6 +137,32 @@ export class StateStore {
 			);
 		} catch (error) {
 			console.error("[email-outreach] 保存退信检查进度失败", error);
+		}
+	}
+
+	/** 「插入收件箱邮件」上次选的邮箱（`.state/inbox-pick.json`）；读不到返回空状态。 */
+	async loadInboxPickState(): Promise<InboxPickState> {
+		if (!this.getOutputDir().trim()) return emptyInboxPickState();
+		try {
+			const raw = await this.adapter.readStateFile(
+				joinPath(this.dir(), ".state", INBOX_PICK_FILE_NAME),
+			);
+			return parseInboxPickState(raw);
+		} catch (error) {
+			console.error("[email-outreach] 读取插入邮件上次选择失败", error);
+			return emptyInboxPickState();
+		}
+	}
+
+	async saveInboxPickState(state: InboxPickState): Promise<void> {
+		if (!this.getOutputDir().trim()) return;
+		try {
+			await this.adapter.writeStateFile(
+				joinPath(this.dir(), ".state", INBOX_PICK_FILE_NAME),
+				serializeInboxPickState(state),
+			);
+		} catch (error) {
+			console.error("[email-outreach] 保存插入邮件上次选择失败", error);
 		}
 	}
 }

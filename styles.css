@@ -2256,3 +2256,107 @@ a.eo-dev-cell:focus-visible {
 	font-size: 12px;
 	color: var(--text-warning, var(--color-orange));
 }
+
+/* 插入收件箱邮件弹窗 */
+.eo-inbox-pick-hint {
+	font-size: var(--font-ui-smaller);
+	color: var(--text-muted);
+	margin: 8px 0;
+	line-height: 1.6;
+}
+
+.eo-inbox-pick-status {
+	font-size: var(--font-ui-smaller);
+	color: var(--text-muted);
+	margin: 8px 0;
+}
+
+.eo-inbox-pick-error {
+	font-size: var(--font-ui-smaller);
+	color: var(--text-error);
+	margin: 8px 0;
+	overflow-wrap: anywhere;
+}
+
+.eo-inbox-pick-warning {
+	font-size: var(--font-ui-smaller);
+	color: var(--text-warning);
+	margin: 4px 0;
+	overflow-wrap: anywhere;
+}
+
+.eo-inbox-pick-empty {
+	font-size: var(--font-ui-small);
+	color: var(--text-muted);
+	margin: 12px 0;
+}
+
+.eo-inbox-pick-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	margin-bottom: 8px;
+}
+
+.eo-inbox-pick-current {
+	font-size: var(--font-ui-small);
+	color: var(--text-normal);
+	overflow-wrap: anywhere;
+}
+
+.eo-inbox-pick-list {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	max-height: 46vh;
+	overflow-y: auto;
+	margin-top: 8px;
+}
+
+.eo-inbox-pick-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	width: 100%;
+	text-align: left;
+	padding: 6px 10px;
+	height: auto;
+	line-height: 1.5;
+	white-space: normal;
+	overflow-wrap: anywhere;
+}
+
+.eo-inbox-pick-row.is-selected {
+	border-color: var(--interactive-accent);
+}
+
+.eo-inbox-pick-badge {
+	font-size: var(--font-ui-smaller);
+	color: var(--text-muted);
+	flex-shrink: 0;
+}
+
+.eo-inbox-pick-meta {
+	font-size: var(--font-ui-small);
+	line-height: 1.7;
+	margin-bottom: 8px;
+	overflow-wrap: anywhere;
+}
+
+.eo-inbox-pick-body {
+	width: 100%;
+	font-family: var(--font-monospace);
+	font-size: var(--font-ui-smaller);
+	line-height: 1.6;
+}
+
+.eo-inbox-pick-attachment {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	font-size: var(--font-ui-small);
+	padding: 2px 0;
+	overflow-wrap: anywhere;
+}

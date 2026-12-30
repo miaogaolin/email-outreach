@@ -98,6 +98,26 @@ export class VaultAdapter {
 	}
 
 	/**
+	 * 写入二进制内容（收件箱附件 / 内嵌图落盘）。
+	 * 已存在就覆盖；父目录不存在先建。Markdown 不走这里。
+	 */
+	async writeBinary(path: string, bytes: Uint8Array): Promise<void> {
+		const normalized = normalizePath(path);
+		const existing = this.getFile(normalized);
+		const buffer = bytes.buffer.slice(
+			bytes.byteOffset,
+			bytes.byteOffset + bytes.byteLength,
+		) as ArrayBuffer;
+		if (existing) {
+			await this.app.vault.modifyBinary(existing, buffer);
+			return;
+		}
+		const parent = normalized.split("/").slice(0, -1).join("/");
+		if (parent) await this.ensureFolder(parent);
+		await this.app.vault.createBinary(normalized, buffer);
+	}
+
+	/**
 	 * 把一个可能不完整的链接（`文件名.png`、`附件/x.png`、`[[x]]`）解析成 vault 路径。
 	 * 先按路径直取，再交给 Obsidian 的链接解析（与 wikilink 语义一致）。
 	 */

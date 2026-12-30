@@ -13,7 +13,7 @@
 
 import { base64Decode, utf8Decode } from "./base64";
 
-function latin1Bytes(text: string): Uint8Array {
+export function latin1Bytes(text: string): Uint8Array {
 	const bytes = new Uint8Array(text.length);
 	for (let i = 0; i < text.length; i++) {
 		bytes[i] = text.charCodeAt(i) & 0xff;
@@ -140,7 +140,7 @@ export function stripHtmlTags(html: string): string {
 		.replace(/&amp;/gi, "&");
 }
 
-function splitHeaderBody(raw: string): {
+export function splitHeaderBody(raw: string): {
 	headerBlock: string;
 	body: string;
 } {
@@ -158,7 +158,7 @@ function splitHeaderBody(raw: string): {
 	};
 }
 
-function parseHeaders(block: string): Map<string, string> {
+export function parseHeaders(block: string): Map<string, string> {
 	const map = new Map<string, string>();
 	let last = "";
 	for (const line of (block ?? "").replace(/\r\n?/g, "\n").split("\n")) {
@@ -216,7 +216,7 @@ function splitMultipart(body: string, boundary: string): string[] {
 	return parts;
 }
 
-function decodeTransferEncoding(body: string, encoding: string): Uint8Array {
+export function decodeTransferEncoding(body: string, encoding: string): Uint8Array {
 	const normalized = (encoding ?? "").trim().toLowerCase();
 	if (normalized === "base64") return base64Decode(body);
 	if (normalized === "quoted-printable") {
