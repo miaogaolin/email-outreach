@@ -153,12 +153,14 @@ import {
 } from "../core/bounce-state";
 import { parseBounceReport } from "../core/bounce-report";
 import {
+	decodeModifiedUtf7,
 	describeImapFailure,
 	fetchInboxMessage,
 	fetchInboxMessages,
 	imapTestConnection,
 	searchInboxByAddress,
 	INBOX_LIST_LIMIT,
+	INBOX_LOOKBACK_DAYS,
 	type ImapConfig,
 } from "../core/imap";
 import {
@@ -1099,6 +1101,7 @@ export default class EmailOutreachPlugin
 			customerName: record.name,
 			customerPath: record.path,
 			timezone,
+			lookbackDays: INBOX_LOOKBACK_DAYS,
 			contactEmails: emails,
 			lastEmail: lastPickedEmail(state, record.path),
 			rememberEmail: (email) => {
@@ -1137,6 +1140,10 @@ export default class EmailOutreachPlugin
 					return {
 						messages: result.hits.map((item) => ({
 							mailbox: item.mailbox,
+							mailboxLabel:
+								item.mailbox === "INBOX"
+									? ""
+									: decodeModifiedUtf7(item.mailbox),
 							uid: item.uid,
 							summary: parseHeaderSummary(item.headerRaw),
 						})),

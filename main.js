@@ -848,6 +848,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             customerName: record.name,
             customerPath: record.path,
             timezone,
+            lookbackDays: imap_1.INBOX_LOOKBACK_DAYS,
             contactEmails: emails,
             lastEmail: (0, inbox_pick_state_1.lastPickedEmail)(state, record.path),
             rememberEmail: (email) => {
@@ -884,6 +885,9 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
                     return {
                         messages: result.hits.map((item) => ({
                             mailbox: item.mailbox,
+                            mailboxLabel: item.mailbox === "INBOX"
+                                ? ""
+                                : (0, imap_1.decodeModifiedUtf7)(item.mailbox),
                             uid: item.uid,
                             summary: (0, inbox_message_1.parseHeaderSummary)(item.headerRaw),
                         })),
@@ -25104,10 +25108,11 @@ exports.FilterModal = FilterModal;
 __modules["src/obsidian/modals/inbox-pick.ts"] = function(module, exports, require) {
 "use strict";
 /**
- * 「插入收件箱邮件」弹窗：选联系人邮箱 → 选这封邮件 → 预览（可改正文）→ 插入到光标。
+ * 「插入收件箱邮件」弹窗：顶部选联系人邮箱 + 「也包含我发给他的邮件」→ 邮件列表 → 预览（可改正文）→ 插入到光标。
  *
- * 三步都在同一个弹窗里换内容；收件箱只读（IMAP 查询在宿主里做，见 `main.ts`）。
- * 附件与 `cid:` 内嵌图只在点「插入到光标」时落盘，并且只写最终文本里引用了的那几个文件。
+ * 选邮箱不换页：一个下拉框固定在顶上，换邮箱直接刷新下面的列表。
+ * 收件箱只读（IMAP 查询在宿主里做，见 `main.ts`）。附件与 `cid:` 内嵌图只在点「插入到光标」时
+ * 落盘，并且只写最终文本里引用了的那几个文件。
  */
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.InboxPickModal = void 0;
@@ -25133,7 +25138,7 @@ class InboxPickModal extends obsidian_1.Modal {
         super(app);
         this.host = host;
         this.onInsert = onInsert;
-        this.step = "email";
+        this.step = "list";
         this.selectedEmail = "";
         this.includeRecipients = false;
         this.messages = [];
@@ -25151,26 +25156,30 @@ class InboxPickModal extends obsidian_1.Modal {
         this.token = { canceled: false };
     }
     onOpen() {
-        var _a, _b;
+        var _a, _b, _c, _d, _e;
         const { contentEl } = this;
         contentEl.addClass("eo-modal", "eo-inbox-pick");
+        const options = this.host.contactEmails;
         const last = (_b = (_a = this.host.lastEmail) === null || _a === void 0 ? void 0 : _a.trim().toLowerCase()) !== null && _b !== void 0 ? _b : "";
-        const hasLast = last !== "" && this.findEmail(last) !== null;
-        if (hasLast) {
-            this.selectedEmail = last;
-        }
+        const hasLast = last !== "" && this.hasEmail(last);
+        const first = (_e = (_d = (_c = options[0]) === null || _c === void 0 ? void 0 : _c.email) === null || _d === void 0 ? void 0 : _d.toLowerCase()) !== null && _e !== void 0 ? _e : "";
+        this.selectedEmail = hasLast ? last : first;
         this.render();
-        if (hasLast)
+        if (this.selectedEmail)
             void this.loadList();
     }
     onClose() {
         this.token.canceled = true;
         this.contentEl.empty();
     }
-    findEmail(email) {
-        var _a;
+    hasEmail(email) {
         const target = email.trim().toLowerCase();
-        return ((_a = this.host.contactEmails.find((item) => item.email.toLowerCase() === target)) !== null && _a !== void 0 ? _a : null);
+        return this.host.contactEmails.some((item) => item.email.toLowerCase() === target);
+    }
+    emailOptionLabel(option) {
+        const name = option.name || "（无姓名）";
+        const suffix = option.statusLabel ? `（${option.statusLabel}）` : "";
+        return `${name} · ${option.email}${suffix}`;
     }
     timeTextOf(dateMs) {
         return dateMs > 0 ? (0, inbox_message_1.formatInboxTime)(dateMs, this.host.timezone) : "（时间未知）";
@@ -25182,138 +25191,129 @@ class InboxPickModal extends obsidian_1.Modal {
         contentEl.createEl("h2", {
             text: `${this.host.customerName} · 插入收件箱邮件`,
         });
-        if (this.step === "email")
-            this.renderEmailStep();
-        else if (this.step === "list")
-            this.renderListStep();
-        else
-            this.renderPreviewStep();
-    }
-    renderStatus(parent) {
-        if (this.status) {
-            parent.createDiv({ cls: "eo-inbox-pick-status", text: this.status });
-        }
-        if (this.error) {
-            parent.createDiv({ cls: "eo-inbox-pick-error", text: this.error });
-        }
-    }
-    renderEmailStep() {
-        var _a;
-        const { contentEl } = this;
         if (this.host.contactEmails.length === 0) {
             contentEl.createDiv({
                 cls: "eo-inbox-pick-empty",
                 text: "这个客户笔记里没有解析到联系人邮箱",
             });
+            this.renderCloseOnly();
+            return;
         }
-        else {
-            contentEl.createDiv({
-                cls: "eo-inbox-pick-hint",
-                text: "选择要查看哪一位联系人的邮件：",
+        this.renderToolbar();
+        if (this.step === "list")
+            this.renderListBody();
+        else
+            this.renderPreviewBody();
+    }
+    /** 顶部固定的工具条：邮箱下拉 + 「也包含我发给他的邮件」。 */
+    renderToolbar() {
+        const toolbar = this.contentEl.createDiv({ cls: "eo-inbox-pick-toolbar" });
+        const select = toolbar.createEl("select", {
+            cls: "eo-inbox-pick-select dropdown",
+        });
+        select.disabled = this.busy;
+        for (const option of this.host.contactEmails) {
+            const item = select.createEl("option", {
+                text: this.emailOptionLabel(option),
             });
-            const listEl = contentEl.createDiv({ cls: "eo-inbox-pick-list" });
-            for (const option of this.host.contactEmails) {
-                const row = listEl.createEl("button", {
-                    cls: "eo-inbox-pick-row",
-                    text: `${option.name || "（无姓名）"} · ${option.email}`,
-                });
-                if (option.statusLabel) {
-                    row.createSpan({
-                        cls: "eo-inbox-pick-badge",
-                        text: option.statusLabel,
-                    });
-                }
-                if (this.selectedEmail === option.email.toLowerCase() ||
-                    ((_a = this.host.lastEmail) === null || _a === void 0 ? void 0 : _a.toLowerCase()) === option.email.toLowerCase()) {
-                    row.addClass("is-selected");
-                }
-                row.addEventListener("click", () => {
-                    this.selectedEmail = option.email.toLowerCase();
-                    this.host.rememberEmail(this.selectedEmail);
-                    void this.loadList();
-                });
+            item.value = option.email.toLowerCase();
+            if (option.email.toLowerCase() === this.selectedEmail) {
+                item.selected = true;
             }
         }
-        const actions = contentEl.createDiv({ cls: "eo-modal-buttons" });
-        if (this.host.lastEmail && this.findEmail(this.host.lastEmail)) {
-            actions
-                .createEl("button", { text: "回到上次选的邮箱" })
-                .addEventListener("click", () => {
-                this.selectedEmail = this.host.lastEmail.toLowerCase();
-                void this.loadList();
-            });
-        }
-        actions
-            .createEl("button", { text: "关闭" })
-            .addEventListener("click", () => this.close());
-    }
-    renderListStep() {
-        const { contentEl } = this;
-        const header = contentEl.createDiv({ cls: "eo-inbox-pick-header" });
-        header.createSpan({
-            cls: "eo-inbox-pick-current",
-            text: `当前邮箱：${this.selectedEmail}`,
+        select.addEventListener("change", () => {
+            const next = select.value;
+            if (next === this.selectedEmail)
+                return;
+            this.selectedEmail = next;
+            this.host.rememberEmail(next);
+            this.step = "list";
+            void this.loadList();
         });
-        header
-            .createEl("button", { text: "换邮箱" })
-            .addEventListener("click", () => {
-            this.token.canceled = true;
-            this.token = { canceled: false };
-            this.step = "email";
-            this.error = "";
-            this.status = "";
-            this.render();
-        });
-        const filterWrap = contentEl.createDiv({ cls: "eo-form-field" });
-        const checkbox = filterWrap.createEl("input", { type: "checkbox" });
+        const toggle = toolbar.createEl("label", { cls: "eo-inbox-pick-toggle" });
+        const checkbox = toggle.createEl("input", { type: "checkbox" });
         checkbox.checked = this.includeRecipients;
         checkbox.disabled = this.busy;
         checkbox.addEventListener("change", () => {
             this.includeRecipients = checkbox.checked;
+            this.step = "list";
             void this.loadList();
         });
-        filterWrap.createSpan({ text: " 也包含我发给他的邮件" });
+        toggle.createSpan({ text: "也包含我发给他的邮件" });
+    }
+    renderStatus(parent) {
+        if (this.status) {
+            parent.createDiv({ cls: "eo-inbox-pick-status", text: this.status });
+        }
+    }
+    renderError(parent) {
+        if (this.error) {
+            parent.createDiv({ cls: "eo-inbox-pick-error", text: this.error });
+        }
+    }
+    renderListBody() {
+        const { contentEl } = this;
         this.renderStatus(contentEl);
+        this.renderError(contentEl);
         for (const warning of this.listWarnings) {
             contentEl.createDiv({ cls: "eo-inbox-pick-warning", text: warning });
         }
         if (!this.busy && !this.error && this.messages.length === 0) {
             const empty = contentEl.createDiv({ cls: "eo-inbox-pick-empty" });
-            const summary = this.mailboxCount === null
-                ? "这个地址在 INBOX 最近 7 天里没有查到邮件"
-                : `这个地址在 INBOX 最近 7 天里没有查到邮件（INBOX 共 ${this.mailboxCount} 封）`;
-            empty.createDiv({ text: summary });
+            const days = this.host.lookbackDays;
+            empty.createDiv({
+                text: this.mailboxCount === null
+                    ? `这个地址在 INBOX 最近 ${days} 天里没有查到邮件`
+                    : `这个地址在 INBOX 最近 ${days} 天里没有查到邮件（INBOX 共 ${this.mailboxCount} 封）`,
+            });
             if (this.listAttempts.length > 0) {
                 empty.createDiv({
+                    cls: "eo-inbox-pick-empty-detail",
                     text: `已试：${this.listAttempts
                         .map((item) => `${item.label} → ${item.error ? `失败（${item.error}）` : `${item.count} 封`}`)
                         .join("；")}`,
                 });
             }
             empty.createDiv({
-                text: "提示：只查最近 7 天；勾上「也包含我发给他的邮件」会一并查「已发送」；更早的、已归档或在其它文件夹（比如垃圾邮件）里的邮件查不到。",
+                cls: "eo-inbox-pick-empty-detail",
+                text: `提示：只查最近 ${days} 天；勾上「也包含我发给他的邮件」会一并查「已发送」；更早的、已归档或在其它文件夹（比如垃圾邮件）里的邮件查不到。`,
             });
         }
-        const listEl = contentEl.createDiv({ cls: "eo-inbox-pick-list" });
-        for (const message of this.messages) {
-            const time = this.timeTextOf(message.summary.dateMs);
-            const subject = message.summary.subject || "（无主题）";
-            const from = message.summary.fromEmail || message.summary.fromName;
-            const row = listEl.createEl("button", {
-                cls: "eo-inbox-pick-row",
-                text: `${time} · ${subject}`,
-            });
-            if (from) {
-                row.createSpan({ cls: "eo-inbox-pick-badge", text: from });
+        if (this.messages.length > 0) {
+            const listEl = contentEl.createDiv({ cls: "eo-inbox-pick-list" });
+            for (const message of this.messages) {
+                const row = listEl.createEl("button", { cls: "eo-inbox-pick-mail" });
+                row.disabled = this.busy;
+                row.createDiv({
+                    cls: "eo-inbox-pick-mail-subject",
+                    text: message.summary.subject || "（无主题）",
+                });
+                const meta = row.createDiv({ cls: "eo-inbox-pick-mail-meta" });
+                meta.createSpan({ text: this.timeTextOf(message.summary.dateMs) });
+                const who = message.summary.fromName || message.summary.fromEmail;
+                if (who)
+                    meta.createSpan({ text: `· ${who}` });
+                if (message.mailboxLabel) {
+                    meta.createSpan({
+                        cls: "eo-inbox-pick-chip",
+                        text: message.mailboxLabel,
+                    });
+                }
+                row.addEventListener("click", () => void this.loadPreview(message.mailbox, message.uid));
             }
-            row.disabled = this.busy;
-            row.addEventListener("click", () => void this.loadPreview(message.mailbox, message.uid));
         }
         const actions = contentEl.createDiv({ cls: "eo-modal-buttons" });
-        const close = actions.createEl("button", { text: "关闭" });
-        close.addEventListener("click", () => this.close());
+        actions
+            .createEl("button", { text: "关闭" })
+            .addEventListener("click", () => this.close());
     }
-    renderPreviewStep() {
+    renderCloseOnly() {
+        const actions = this.contentEl.createDiv({ cls: "eo-modal-buttons" });
+        actions
+            .createEl("button", { text: "关闭" })
+            .addEventListener("click", () => this.close());
+    }
+    renderPreviewBody() {
         var _a;
         const { contentEl } = this;
         const parsed = this.parsed;
@@ -25369,15 +25369,8 @@ class InboxPickModal extends obsidian_1.Modal {
         for (const warning of this.previewWarnings) {
             contentEl.createDiv({ cls: "eo-inbox-pick-warning", text: warning });
         }
-        if (this.status) {
-            contentEl.createDiv({
-                cls: "eo-inbox-pick-status",
-                text: this.status,
-            });
-        }
-        if (this.error) {
-            contentEl.createDiv({ cls: "eo-inbox-pick-error", text: this.error });
-        }
+        this.renderStatus(contentEl);
+        this.renderError(contentEl);
         const actions = contentEl.createDiv({ cls: "eo-modal-buttons" });
         const insert = actions.createEl("button", {
             cls: "mod-cta",
