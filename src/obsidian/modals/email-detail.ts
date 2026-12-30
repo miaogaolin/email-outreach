@@ -75,6 +75,7 @@ const STATUS_LABELS: Record<string, string> = {
 	Generated: "待审核",
 	Accepted: "已验收",
 	Sent: "已发送",
+	Cancelled: "已取消",
 	Rejected: "已拒绝",
 };
 
@@ -245,9 +246,15 @@ export class EmailDetailModal extends Modal {
 		);
 	}
 
+	private isReadOnly(): boolean {
+		return (
+			this.row.record.sent || this.row.record.status === "Cancelled"
+		);
+	}
+
 	private acceptDisabled(): boolean {
 		const record = this.row.record;
-		if (record.sent) return true;
+		if (this.isReadOnly()) return true;
 		if (record.status === "Accepted" && !this.isDirty()) return true;
 		return false;
 	}
@@ -305,10 +312,11 @@ export class EmailDetailModal extends Modal {
 			button.disabled = busy || button.dataset.eoInitialDisabled === "1";
 		}
 		// 运行期间锁住输入：结果回填时会被覆盖，边跑边改没有意义。
-		if (this.subjectInput) this.subjectInput.readOnly = busy || this.row.record.sent;
-		this.bodyEditor?.setReadOnly(busy || this.row.record.sent);
-		if (this.timeInput) this.timeInput.disabled = busy || this.row.record.sent;
-		if (this.commentInput) this.commentInput.disabled = busy || this.row.record.sent;
+		const readOnly = this.isReadOnly();
+		if (this.subjectInput) this.subjectInput.readOnly = busy || readOnly;
+		this.bodyEditor?.setReadOnly(busy || readOnly);
+		if (this.timeInput) this.timeInput.disabled = busy || readOnly;
+		if (this.commentInput) this.commentInput.disabled = busy || readOnly;
 		this.syncAcceptButton();
 	}
 
@@ -415,6 +423,7 @@ export class EmailDetailModal extends Modal {
 		contentEl.addClass("eo-modal");
 		contentEl.addClass("eo-email-detail");
 		const record = this.row.record;
+		const readOnly = this.isReadOnly();
 		const displayStatus = emailDisplayStatus(record);
 
 		const header = contentEl.createDiv({ cls: "eo-detail-header" });
@@ -470,6 +479,8 @@ export class EmailDetailModal extends Modal {
 		);
 		if (record.sent) {
 			addMeta("发送状态", `已发送 ${record.sentAt ?? ""}`);
+		} else if (record.status === "Cancelled") {
+			addMeta("发送状态", "已取消（客户已进入后续阶段）");
 		} else if (record.status === "Accepted") {
 			addMeta(
 				"发送状态",
@@ -493,7 +504,7 @@ export class EmailDetailModal extends Modal {
 			type: "text",
 		});
 		this.subjectInput.value = record.subject;
-		this.subjectInput.readOnly = record.sent;
+		this.subjectInput.readOnly = this.isReadOnly();
 		this.subjectInput.addEventListener("input", () =>
 			this.updateDirtyHint(),
 		);
@@ -528,7 +539,7 @@ export class EmailDetailModal extends Modal {
 			type: "datetime-local",
 			attr: { step: "60" },
 		});
-		this.timeInput.disabled = record.sent;
+		this.timeInput.disabled = this.isReadOnly();
 		this.timeInput.value = toDateTimeLocalValue(record.suggestedTime);
 		this.timePreviewEl = timeRow.createSpan({
 			cls: "eo-detail-time-preview",
@@ -583,6 +594,8 @@ export class EmailDetailModal extends Modal {
 			if (this.attachmentsInput) this.attachmentsInput.value = "";
 		});
 		const saveMetaButton = metaRow.createEl("button", { text: "保存修改" });
+		saveMetaButton.disabled = readOnly;
+		this.attachmentsInput.disabled = readOnly;
 		saveMetaButton.addEventListener("click", () => {
 			void (async () => {
 				try {
@@ -620,7 +633,7 @@ export class EmailDetailModal extends Modal {
 		});
 		this.commentInput.value = "";
 		this.commentInput.rows = 3;
-		this.commentInput.disabled = record.sent;
+		this.commentInput.disabled = this.isReadOnly();
 		this.commentInput.addEventListener("input", () =>
 			this.updateActionLabel(),
 		);
@@ -671,9 +684,9 @@ export class EmailDetailModal extends Modal {
 		this.actionButton = addButton("重新生成", async () => {
 			await this.submit();
 		});
-		this.actionButton.disabled = record.sent;
-		if (record.sent) this.actionButton.dataset.eoInitialDisabled = "1";
-		if (record.sent) this.bodyEditor.setReadOnly(true);
+		this.actionButton.disabled = readOnly;
+		if (readOnly) this.actionButton.dataset.eoInitialDisabled = "1";
+		if (readOnly) this.bodyEditor.setReadOnly(true);
 
 		this.acceptButton = addButton(
 			"验收通过",
@@ -691,9 +704,12 @@ export class EmailDetailModal extends Modal {
 				await this.afterAction();
 			},
 			"mod-cta",
-			record.sent || (record.status === "Accepted" && !this.isDirty()),
+			this.isReadOnly() ||
+				(record.status === "Accepted" && !this.isDirty()),
 		);
-		this.acceptButton.dataset.eoInitialDisabled = record.sent ? "1" : "0";
+		this.acceptButton.dataset.eoInitialDisabled = this.isReadOnly()
+			? "1"
+			: "0";
 		this.updateActionLabel();
 
 		addButton(
@@ -715,7 +731,7 @@ export class EmailDetailModal extends Modal {
 				await this.afterAction();
 			},
 			"mod-warning",
-			record.status === "Rejected" || record.sent,
+			record.status === "Rejected" || this.isReadOnly(),
 		);
 
 		if (record.status === "Accepted") {

@@ -945,6 +945,18 @@ export function isEffectiveEmail(
 	return emailStatusOf(contact, email) === EFFECTIVE_CONTACT_STATUS;
 }
 
+/**
+ * 联系人区段里是否至少有一行带 `#联系状态/有效沟通` 标签（邮箱 / 电话 /
+ * 链接 / 其它渠道任一类型都算）；只看标签，不看客户进度字段。
+ */
+export function hasEffectiveContactStatus(contacts: Contact[]): boolean {
+	return contacts.some((contact) =>
+		(contact.statuses ?? []).some(
+			(mark) => mark.status === EFFECTIVE_CONTACT_STATUS,
+		),
+	);
+}
+
 /** Return the raw `## Contact` / `## 联系人` section, or an empty string. */
 export function extractContactSection(markdown: string): string {
 	const lines = markdown.replace(/\r\n?/g, "\n").split("\n");

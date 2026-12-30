@@ -71,6 +71,7 @@ suite("email list");
 test("isPendingStatus", () => {
 	assert(isPendingStatus("Generated"), "Generated 待审");
 	assert(!isPendingStatus("Accepted"), "Accepted 不是待审");
+	assert(!isPendingStatus("Cancelled"), "Cancelled 不是待审");
 	assert(!isPendingStatus("Rejected"), "Rejected 不是待审");
 });
 
@@ -224,9 +225,15 @@ test("hiddenDuplicateCount 只统计通过过滤的隐藏行", () => {
 	const older = row({ id: "1", status: "Generated", summaryZh: "旧草稿" });
 	const newer = row({ id: "2", status: "Generated", summaryZh: "新草稿" });
 	const rejected = row({ id: "3", status: "Rejected", email: "bob@acme.com" });
+	const cancelled = row({ id: "4", status: "Cancelled", email: "cn@acme.com" });
 
-	const all = filterEmailRows([older, newer, rejected], query());
-	assertEqual(all.visible.map((item) => item.key), [newer.key], "all 排除 Rejected");
+	const all = filterEmailRows([older, newer, rejected, cancelled], query());
+	assertEqual(all.visible.map((item) => item.key), [newer.key], "all 排除 Rejected / Cancelled");
+	const onlyCancelled = filterEmailRows(
+		[older, newer, rejected, cancelled],
+		query({ status: "Cancelled" }),
+	);
+	assertEqual(onlyCancelled.visible.map((item) => item.key), [cancelled.key], "已取消可见");
 	assertEqual(all.hiddenDuplicateCount, 1, "隐藏 1 封旧待审");
 
 	const onlyRejected = filterEmailRows(
@@ -295,12 +302,14 @@ test("批量验收候选：跳过已验收、已发送与已拒绝外的待审",
 	const rejected = row({ id: "2", status: "Rejected", email: "b@acme.com" });
 	const accepted = row({ id: "3", status: "Accepted", email: "c@acme.com" });
 	const sent = row({ id: "4", status: "Accepted", email: "d@acme.com", sent: true });
+	const cancelled = row({ id: "5", status: "Cancelled", email: "e@acme.com" });
 	assert(isBatchAcceptable(pending), "待审可验收");
 	assert(isBatchAcceptable(rejected), "已拒绝可重新验收");
 	assert(!isBatchAcceptable(accepted), "已验收跳过");
 	assert(!isBatchAcceptable(sent), "已发送跳过");
+	assert(!isBatchAcceptable(cancelled), "已取消跳过");
 	assertEqual(
-		batchAcceptCandidates([pending, accepted, rejected, sent]).map(
+		batchAcceptCandidates([pending, accepted, rejected, sent, cancelled]).map(
 			(item) => item.key,
 		),
 		[pending.key, rejected.key],

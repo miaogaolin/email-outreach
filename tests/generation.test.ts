@@ -169,6 +169,22 @@ test("全部已拒绝：state 仍为 known、时间为空", () => {
 	assertEqual(info.pendingCount, 0, "没有待审");
 });
 
+test("全部已取消：排除出有效邮件，标记 allCancelled", () => {
+	const info = summarizeGeneration(
+		[
+			email("1", "Cancelled", "2026-11-16 09:00"),
+			email("2", "Cancelled", "2026-11-16 10:00"),
+		],
+		true,
+	);
+	assertEqual(info.state, "known", "有邮件块");
+	assertEqual(info.emailCount, 0, "有效邮件数为 0");
+	assertEqual(info.cancelledCount, 2, "已取消计数");
+	assertEqual(info.allCancelled, true, "全部已取消");
+	assertEqual(info.allRejected, false, "不是全部拒绝");
+	assertEqual(info.pendingCount, 0, "没有待审");
+});
+
 test("AI 文件存在但解析不出邮件 → unknown", () => {
 	const info = summarizeGeneration([], true);
 	assertEqual(info.state, "unknown", "unknown");

@@ -17,7 +17,7 @@ import { suite, test, assert, assertEqual } from "./harness";
 function row(
 	id: string,
 	options: {
-		status?: "Generated" | "Accepted" | "Rejected";
+		status?: "Generated" | "Accepted" | "Cancelled" | "Rejected";
 		suggestedTime?: string | null;
 		timezone?: string | null;
 		email?: string;
@@ -72,6 +72,7 @@ test("未到期、已发送、未验收、已拒绝、无时间的都不选", ()
 		row("003", { status: "Generated" }),
 		row("004", { status: "Rejected" }),
 		row("005", { suggestedTime: null, timezone: null }),
+		row("006", { status: "Cancelled" }),
 	];
 	assertEqual(selectDueEmails(rows, { now: AFTER_DUE }).length, 0, "全部排除");
 });

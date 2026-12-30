@@ -738,6 +738,11 @@ a.eo-dev-cell:focus-visible {
 	border-color: var(--text-success);
 }
 
+.eo-status-cancelled {
+	color: var(--text-muted);
+	border-color: var(--text-muted);
+}
+
 .eo-status-rejected {
 	color: var(--text-error);
 	border-color: var(--text-error);

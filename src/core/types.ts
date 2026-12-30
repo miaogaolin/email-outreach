@@ -1,18 +1,19 @@
 import type { ContactStatusMark, ContactStatusValue } from "./contact-status";
 
-export type EmailStatus = "Generated" | "Accepted" | "Rejected";
+export type EmailStatus = "Generated" | "Accepted" | "Cancelled" | "Rejected";
 
 export const EMAIL_STATUSES: EmailStatus[] = [
 	"Generated",
 	"Accepted",
+	"Cancelled",
 	"Rejected",
 ];
 
 /**
- * 界面上的展示状态：在文件里存的三种审核状态之外，
+ * 界面上的展示状态：在文件里存的审核状态之外，
  * 发送成功后（`sent: true`）显示为「已发送」。
- * 文件里的 `status` 仍保持 Generated / Accepted / Rejected，
- * 这样旧文件的标题链接和提醒不需要迁移。
+ * 文件里的 `status` 保持 Generated / Accepted / Cancelled / Rejected，
+ * 其中 Cancelled 表示客户已进入后续阶段，未发送的计划被取消。
  */
 export type EmailDisplayStatus = EmailStatus | "Sent";
 
@@ -20,6 +21,7 @@ export const EMAIL_DISPLAY_STATUSES: EmailDisplayStatus[] = [
 	"Generated",
 	"Accepted",
 	"Sent",
+	"Cancelled",
 	"Rejected",
 ];
 

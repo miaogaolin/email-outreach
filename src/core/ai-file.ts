@@ -32,7 +32,7 @@ export interface RemoveEmailsResult {
 }
 
 const EMAIL_HEADING_RE =
-	/^###\s+邮件\s+([0-9A-Za-z_-]+)\s*·\s*(.*)\s*·\s*(Generated|Revision|Accepted|Rejected)\s*$/;
+	/^###\s+邮件\s+([0-9A-Za-z_-]+)\s*·\s*(.*)\s*·\s*(Generated|Revision|Accepted|Cancelled|Rejected)\s*$/;
 
 /**
  * 状态归一化：旧文件里的「已修改，待审核」(Revision) 已合并到待审核
@@ -755,7 +755,7 @@ export function setEmailStatus(
 	return {
 		...record,
 		status,
-		// 只有「验收通过」这一步会给自动发送资格；重新生成 / 拒绝都会收回。
+		// 只有「验收通过」这一步会给自动发送资格；重新生成 / 取消 / 拒绝都会收回。
 		autoSend: status === "Accepted",
 		updatedAt: isoNow(now),
 	};
@@ -1161,6 +1161,49 @@ export function removeEmailsFromContent(
 	parsed.file.lastStatus = remaining[remaining.length - 1]?.status ?? "";
 	parsed.file.updated = isoNow();
 	return { content: renderCustomerAIFile(parsed.file), removed, missing };
+}
+
+export interface CancelUnsentEmailsResult {
+	content: string;
+	cancelledEmails: number;
+}
+
+/**
+ * 客户进入后续阶段时，把未发送的 Generated / Accepted 邮件改为 Cancelled。
+ * 已发送与已拒绝邮件不动；提醒区段里残留的同文件标题链接同步改成 Cancelled。
+ */
+export function cancelUnsentEmailsInContent(
+	content: string,
+	now: Date = new Date(),
+): CancelUnsentEmailsResult {
+	const parsed = parseCustomerAIFile(content);
+	const updates: Array<{ from: string; to: string }> = [];
+	parsed.file.emails = parsed.file.emails.map((record) => {
+		if (record.sent) return record;
+		if (record.status !== "Generated" && record.status !== "Accepted") {
+			return record;
+		}
+		const before = emailHeadingText(record);
+		const nextRecord = setEmailStatus(record, "Cancelled", now);
+		updates.push({ from: before, to: emailHeadingText(nextRecord) });
+		return nextRecord;
+	});
+	if (updates.length === 0) return { content, cancelledEmails: 0 };
+
+	if (parsed.file.trailing) {
+		let trailing = parsed.file.trailing;
+		for (const update of updates) {
+			trailing = trailing.split(update.from).join(update.to);
+		}
+		parsed.file.trailing = trailing;
+	}
+	parsed.file.lastStatus =
+		parsed.file.emails[parsed.file.emails.length - 1]?.status ?? "";
+	parsed.file.updated = isoNow(now);
+	return {
+		content: renderCustomerAIFile(parsed.file),
+		cancelledEmails: updates.length,
+	};
 }
 
 export function updateEmailInContent(

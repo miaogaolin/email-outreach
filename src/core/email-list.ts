@@ -38,9 +38,13 @@ export function isPendingStatus(status: EmailStatus): boolean {
 	return status === "Generated";
 }
 
-/** 批量验收时可被选中的邮件：未发送，且还没验收通过。 */
+/** 批量验收时可被选中的邮件：未发送，且还没验收通过 / 未取消。 */
 export function isBatchAcceptable(row: EmailRow): boolean {
-	return !row.record.sent && row.record.status !== "Accepted";
+	return (
+		!row.record.sent &&
+		row.record.status !== "Accepted" &&
+		row.record.status !== "Cancelled"
+	);
 }
 
 /** 从勾选的邮件里挑出批量验收要处理的，顺序保持不变。 */
@@ -162,7 +166,12 @@ export function dedupePendingRows(
 }
 
 function matchesStatus(row: EmailRow, status: EmailDisplayStatus | "all"): boolean {
-	if (status === "all") return row.record.status !== "Rejected";
+	if (status === "all") {
+		return (
+			row.record.status !== "Rejected" &&
+			row.record.status !== "Cancelled"
+		);
+	}
 	if (status === "Sent") return row.record.sent;
 	// 筛选「已验收」时不再包含已发送的邮件，已发送在「已发送」里单独筛。
 	if (status === "Accepted") {

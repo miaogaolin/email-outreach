@@ -10,6 +10,7 @@ import {
 	analysisRecordToResult,
 	addEmailVersion,
 	applyEmailDraft,
+	cancelUnsentEmailsInContent,
 	currentEmailVersion,
 	emailAttachments,
 	emailHeadingText,
@@ -27,6 +28,7 @@ import {
 	ccEmailsForPrimary,
 	describeContactReachCounts,
 	findContactByEmail,
+	hasEffectiveContactStatus,
 	invalidStatusOf,
 	isDepartedContact,
 	parseContacts,
@@ -349,6 +351,11 @@ export default class EmailOutreachPlugin
 			id: "sync-sent-progress",
 			name: "同步已发送客户的进度为初步开发",
 			callback: () => void this.syncSentCustomersProgress(),
+		});
+		this.addCommand({
+			id: "fix-effective-history",
+			name: "修正已有效沟通客户的历史待办",
+			callback: () => void this.fixEffectiveContactHistory(),
 		});
 		this.addCommand({
 			id: "check-bounces",
@@ -1431,16 +1438,40 @@ export default class EmailOutreachPlugin
 	}
 
 	/**
-	 * 客户已过开发阶段时，删掉 AI 文件里未完成的 `## 发送提醒` 任务。
-	 * 返回删除条数；不需要改或改不了时返回 0。
+	 * 客户已过开发阶段：未发送的邮件改为 Cancelled，并按原有策略删除
+	 * `## 发送提醒` 里未完成的任务（含邮件主任务与所有渠道任务）。
+	 * 只返回内容不直接写盘，调用方一次写入。
 	 */
-	private async sweepDormantReminders(aiFilePath: string): Promise<number> {
+	private cancelDormantContent(content: string): {
+		content: string;
+		emails: number;
+		tasks: number;
+		changed: boolean;
+	} {
+		const cancelled = cancelUnsentEmailsInContent(content);
+		const cleaned = removePendingRemindersInContent(cancelled.content);
+		return {
+			content: cleaned.content,
+			emails: cancelled.cancelledEmails,
+			tasks: cleaned.removed,
+			changed: cleaned.content !== content,
+		};
+	}
+
+	/**
+	 * 客户已过开发阶段时，一次写盘取消未发送邮件并清理未完成提醒。
+	 * 返回取消的邮件数与删除的任务数；不需要改或改不了时返回 0。
+	 */
+	private async sweepDormantPlan(aiFilePath: string): Promise<{
+		emails: number;
+		tasks: number;
+	}> {
 		let content: string;
 		try {
 			content = await this.adapter.read(aiFilePath);
 		} catch (error) {
 			console.warn("[email-outreach] 读取 AI 文件失败", aiFilePath, error);
-			return 0;
+			return { emails: 0, tasks: 0 };
 		}
 		try {
 			const parsed = parseCustomerAIFile(content);
@@ -1448,21 +1479,21 @@ export default class EmailOutreachPlugin
 				aiFilePath,
 				parsed.file.customerLink,
 			);
-			if (!this.isDormantCustomer(customer)) return 0;
-			const result = removePendingRemindersInContent(content);
-			if (result.removed === 0 || result.content === content) return 0;
+			if (!this.isDormantCustomer(customer)) return { emails: 0, tasks: 0 };
+			const result = this.cancelDormantContent(content);
+			if (!result.changed) return { emails: 0, tasks: 0 };
 			await this.adapter.write(aiFilePath, result.content);
-			return result.removed;
+			return { emails: result.emails, tasks: result.tasks };
 		} catch (error) {
-			console.warn("[email-outreach] 清理已过阶段客户的提醒失败", aiFilePath, error);
-			return 0;
+			console.warn("[email-outreach] 取消失效客户的未完成计划失败", aiFilePath, error);
+			return { emails: 0, tasks: 0 };
 		}
 	}
 
 	/**
 	 * 联系人里某个联系方式被标了 `#联系状态/有效沟通`：把客户进度改成 `3.有效沟通`。
 	 * 只向前推（已到报价/样品/订单等不动），不改最近联系时间，也不动其它字段。
-	 * 推进后客户就不再联系：立即把该客户 AI 文件里未完成的发送提醒删掉。
+	 * 推进后客户就不再联系：立即把该客户未发送邮件与未完成提醒标为已取消。
 	 */
 	private async promoteProgressToEffective(
 		customerPath: string,
@@ -1494,12 +1525,12 @@ export default class EmailOutreachPlugin
 		this.repo.invalidate();
 		this.refreshWorkbenchViews();
 		await this.refreshEmailList();
-		// 进度到「有效沟通」就不再联系：把该客户 AI 文件里未完成的提醒删掉。
-		await this.sweepDormantRemindersForCustomer(customerPath);
+		// 进度到「有效沟通」就不再联系：取消未发送邮件与未完成提醒。
+		await this.sweepDormantPlanForCustomer(customerPath);
 	}
 
-	/** 按客户笔记找到 AI 开发信息文件，再清未完成的发送提醒。 */
-	private async sweepDormantRemindersForCustomer(
+	/** 按客户笔记找到 AI 开发信息文件，再取消未完成计划与提醒。 */
+	private async sweepDormantPlanForCustomer(
 		customerPath: string,
 	): Promise<void> {
 		try {
@@ -1511,14 +1542,172 @@ export default class EmailOutreachPlugin
 				? this.adapter.resolveLinkPath(target, customerPath)
 				: null;
 			if (!aiPath) return;
-			const removed = await this.sweepDormantReminders(aiPath);
-			if (removed > 0) {
+			const result = await this.sweepDormantPlan(aiPath);
+			if (result.emails > 0 || result.tasks > 0) {
 				await this.emailStore.refresh();
-				new Notice(`客户已在后续阶段，已删掉 ${removed} 条未完成的发送提醒`);
+				this.refreshWorkbenchViews();
+				await this.refreshEmailList();
+				const parts: string[] = [];
+				if (result.emails > 0) parts.push(`取消 ${result.emails} 封邮件`);
+				if (result.tasks > 0) parts.push(`清理 ${result.tasks} 条未完成提醒`);
+				new Notice(`客户已在后续阶段，已${parts.join("、")}`);
 			}
 		} catch (error) {
-			console.warn("[email-outreach] 清理已过阶段客户的提醒失败", customerPath, error);
+			console.warn("[email-outreach] 取消失效客户的未完成计划失败", customerPath, error);
 		}
+	}
+
+	/**
+	 * 手动命令：修正历史数据。只处理联系人区段实际带 `#联系状态/有效沟通`
+	 * 标签的客户（不看单独的进度字段），把未发送邮件改为 Cancelled，并把该
+	 * 客户所有未完成的邮件/渠道提醒标为已取消；幂等。
+	 */
+	async fixEffectiveContactHistory(): Promise<void> {
+		if (this.isRunning()) {
+			new Notice("生成任务正在运行，完成后再修正历史数据。");
+			return;
+		}
+		const propertyName = this.settings.linkPropertyName || "AI开发信息";
+		const warnings: string[] = [];
+		const seenAiPaths = new Set<string>();
+		const changes: Array<{
+			path: string;
+			customerName: string;
+			content: string;
+			emails: number;
+			tasks: number;
+		}> = [];
+		let effectiveCustomers = 0;
+		let totalEmails = 0;
+		let totalTasks = 0;
+
+		for (const customer of this.repo.list(true)) {
+			let note: string;
+			try {
+				note = await this.adapter.read(customer.path);
+			} catch (error) {
+				warnings.push(`${customer.name}：读取客户笔记失败`);
+				continue;
+			}
+			const contacts = parseContacts(note).contacts;
+			if (!hasEffectiveContactStatus(contacts)) continue;
+			effectiveCustomers++;
+			const target = parseSingleWikilink(customer.fm[propertyName]);
+			const aiPath = target
+				? this.adapter.resolveLinkPath(target, customer.path)
+				: null;
+			if (!aiPath) {
+				warnings.push(`${customer.name}：找不到 AI 开发信息文件`);
+				continue;
+			}
+			if (seenAiPaths.has(aiPath)) continue;
+			seenAiPaths.add(aiPath);
+			let aiContent: string;
+			try {
+				aiContent = await this.adapter.read(aiPath);
+			} catch (error) {
+				warnings.push(`${customer.name}：读取 AI 开发信息文件失败`);
+				continue;
+			}
+			const result = this.cancelDormantContent(aiContent);
+			if (!result.changed) continue;
+			changes.push({
+				path: aiPath,
+				customerName: customer.name,
+				content: result.content,
+				emails: result.emails,
+				tasks: result.tasks,
+			});
+			totalEmails += result.emails;
+			totalTasks += result.tasks;
+		}
+
+		if (warnings.length > 0) {
+			console.warn("[email-outreach] 历史待办修正提示", warnings);
+		}
+		if (changes.length === 0) {
+			const reason =
+				effectiveCustomers === 0
+					? "没有找到带 #联系状态/有效沟通 标签的客户"
+					: `找到 ${effectiveCustomers} 家带有效沟通标签的客户，但没有需要修正的未完成计划`;
+			new Notice(
+				warnings.length > 0
+					? `${reason}（${warnings.length} 个文件跳过，详见控制台）`
+					: reason,
+			);
+			return;
+		}
+
+		const confirmed = await confirm(this.app, {
+			title: "修正已有效沟通客户的历史待办",
+			confirmText: "确认修正",
+			build: (container) => {
+				container.createEl("p", {
+					text: `将修正 ${changes.length} 个 AI 开发信息文件：取消 ${totalEmails} 封未发送邮件、清理 ${totalTasks} 条未完成提醒（含邮件主任务与渠道任务）。`,
+				});
+				container.createEl("p", {
+					cls: "eo-muted",
+					text: "只处理联系人区段实际带 #联系状态/有效沟通 标签的客户；已发送/已拒绝邮件与已完成提醒不动。邮件改为「已取消」状态，未完成的邮件/渠道提醒按原有策略删除，可重复执行。",
+				});
+				if (warnings.length > 0) {
+					container.createEl("p", {
+						cls: "eo-warning-box",
+						text: `有 ${warnings.length} 个文件/客户被跳过，详见控制台。`,
+					});
+				}
+				const list = container.createEl("ul");
+				for (const change of changes.slice(0, 5)) {
+					list.createEl("li", {
+						text: `${change.customerName}：取消 ${change.emails} 封邮件 / 清理 ${change.tasks} 条提醒`,
+					});
+				}
+				if (changes.length > 5) {
+					container.createEl("p", {
+						cls: "eo-muted",
+						text: `等 ${changes.length} 个文件`,
+					});
+				}
+			},
+		});
+		if (!confirmed) return;
+
+		let written = 0;
+		let writtenEmails = 0;
+		let writtenTasks = 0;
+		let failed = 0;
+		for (const change of changes) {
+			try {
+				await this.adapter.write(change.path, change.content);
+				written++;
+				writtenEmails += change.emails;
+				writtenTasks += change.tasks;
+			} catch (error) {
+				failed++;
+				warnings.push(`${change.customerName}：写入 AI 文件失败`);
+				console.error(
+					"[email-outreach] 写入历史待办修正失败",
+					change.path,
+					error,
+				);
+			}
+		}
+		if (written > 0) {
+			await this.emailStore.refresh();
+			this.repo.invalidate();
+			this.refreshWorkbenchViews();
+			await this.refreshEmailList();
+		}
+		if (warnings.length > 0) {
+			console.warn("[email-outreach] 历史待办修正提示", warnings);
+		}
+		const parts = [
+			`已修正 ${written} 个 AI 文件：取消 ${writtenEmails} 封邮件、清理 ${writtenTasks} 条提醒`,
+		];
+		if (failed > 0) parts.push(`${failed} 个写入失败`);
+		if (warnings.length > 0) {
+			parts.push(`${warnings.length} 个文件/客户被跳过（详见控制台）`);
+		}
+		new Notice(parts.join("；"), failed > 0 ? 9000 : undefined);
 	}
 
 	// ------------------------------------------------------- 收件（IMAP）查退信
@@ -2065,6 +2254,9 @@ export default class EmailOutreachPlugin
 		);
 		if (!record) throw new Error("AI 文件中找不到这封邮件");
 		if (record.sent) throw new Error("已发送邮件不能再修改");
+		if (record.status === "Cancelled") {
+			throw new Error("已取消邮件不能再修改");
+		}
 		const updated = applyEmailDraft(record, draft, { accept: false });
 		if (updated === record) {
 			new Notice("没有需要保存的修改");
@@ -2107,6 +2299,9 @@ export default class EmailOutreachPlugin
 		const parsed = parseCustomerAIFile(content);
 		const record = parsed.file.emails.find((item) => item.id === row.record.id);
 		if (!record) throw new Error("AI 文件中找不到这封邮件");
+		if (record.status === "Cancelled") {
+			throw new Error("已取消邮件不能再重新生成");
+		}
 		const version = currentEmailVersion(record);
 		report(
 			"准备客户资料",
@@ -2115,6 +2310,9 @@ export default class EmailOutreachPlugin
 		);
 		const customer = await this.resolveCustomer(row.filePath, parsed.file.customerLink);
 		if (!customer) throw new Error("客户文件链接失效，无法重新生成");
+		if (this.isDormantCustomer(customer)) {
+			throw new Error("客户已过开发阶段（不再联系），不能重新生成邮件");
+		}
 		const loaded = await this.knowledgeLoader.load();
 		if (!loaded.bundle) throw new Error("知识库加载失败");
 		const payload = await this.repo.load(
@@ -2285,8 +2483,16 @@ export default class EmailOutreachPlugin
 			new Notice("已发送邮件不能再修改或重新验收");
 			return false;
 		}
+		if (diskRecord.status === "Cancelled") {
+			new Notice("已取消邮件不能再修改或重新验收");
+			return false;
+		}
 		const customer = await this.resolveCustomer(row.filePath, link);
 		if (customer) {
+			if (this.isDormantCustomer(customer)) {
+				new Notice("客户已过开发阶段（不再联系），不能验收邮件");
+				return false;
+			}
 			const invalidStatus = await this.invalidIndex.readStatusFromFile(
 				customer.path,
 				diskRecord.email,
@@ -2899,10 +3105,6 @@ export default class EmailOutreachPlugin
 			.filter((file) => file.basename.includes(AI_FILE_SUFFIX));
 		const warnings: string[] = [];
 		let migrated = 0;
-		// 客户笔记按名建一次索引（不强制重扫），用来判断进度是否已过开发阶段。
-		const customerByName = new Map(
-			this.repo.list().map((record) => [record.name, record] as const),
-		);
 
 		for (const file of files) {
 			try {
@@ -2915,28 +3117,16 @@ export default class EmailOutreachPlugin
 				const stripped = stripInsertedWhatsAppLinksInContent(cleaned);
 				// 已发送邮件的提醒被 Reminder 插件「稍后提醒」勾掉时补回完成状态。
 				const reconciled = reconcileSentEmailRemindersInContent(stripped);
-				// 客户进度已过开发阶段：未完成的提醒直接删掉，不再提醒。
-				const parsedDormant = parseCustomerAIFile(reconciled);
-				const linkName = (parsedDormant.file.customerLink ?? "")
-					.split("/")
-					.pop()!
-					.replace(/\.md$/i, "")
-					.trim();
-				const alive = this.isDormantCustomer(
-					customerByName.get(linkName) ?? null,
-				)
-					? removePendingRemindersInContent(reconciled).content
-					: reconciled;
-				const parsed = parseCustomerAIFile(alive);
-				const tasks = listEmailReminderTasks(alive).filter(
+				const parsed = parseCustomerAIFile(reconciled);
+				const tasks = listEmailReminderTasks(reconciled).filter(
 					(task) =>
 						task.kind === "email" &&
 						!task.checked &&
 						!task.done &&
 						isLegacyReminderBlock(task.block),
 				);
-				let updated = alive;
-				let changed = alive !== content;
+				let updated = reconciled;
+				let changed = reconciled !== content;
 				let fileMigrated = 0;
 
 				if (tasks.length > 0) {
@@ -3046,15 +3236,15 @@ export default class EmailOutreachPlugin
 			await this.adapter.write(path, reconciled);
 			content = reconciled;
 		}
-		// 客户进度已到后续阶段：对账时把未完成的提醒删掉，不再提醒。
+		// 客户进度已到后续阶段：对账时取消未发送邮件与未完成提醒。
 		const parsedDormant = parseCustomerAIFile(content);
 		const dormantCustomer = await this.resolveCustomer(
 			path,
 			parsedDormant.file.customerLink,
 		);
 		if (this.isDormantCustomer(dormantCustomer)) {
-			const swept = removePendingRemindersInContent(content);
-			if (swept.removed > 0 && swept.content !== content) {
+			const swept = this.cancelDormantContent(content);
+			if (swept.changed) {
 				await this.adapter.write(path, swept.content);
 				content = swept.content;
 			}
@@ -3175,6 +3365,10 @@ export default class EmailOutreachPlugin
 	}
 
 	async rejectEmail(row: EmailRow): Promise<void> {
+		if (row.record.status === "Cancelled") {
+			new Notice("已取消邮件不能再拒绝");
+			return;
+		}
 		const updated = setEmailStatus(row.record, "Rejected");
 		await this.emailStore.saveRecord(
 			row.filePath,

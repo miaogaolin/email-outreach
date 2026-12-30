@@ -255,6 +255,8 @@ function generationOf(
 		emailCount: 1,
 		totalEmailCount: 1,
 		allRejected: false,
+		allCancelled: false,
+		cancelledCount: 0,
 		pendingCount: 0,
 		filePath: null,
 		lastStatus: "Generated",

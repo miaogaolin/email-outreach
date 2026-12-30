@@ -74,6 +74,9 @@ export function describeDevState(
 	} else if (info.allRejected) {
 		text = "已拒绝";
 		level = "none";
+	} else if (info.allCancelled) {
+		text = "已取消";
+		level = "none";
 	} else {
 		text = "未知";
 		level = "warn";

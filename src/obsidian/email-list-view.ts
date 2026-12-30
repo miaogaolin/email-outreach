@@ -44,6 +44,7 @@ const STATUS_LABELS: Record<EmailDisplayStatus | "all", string> = {
 	Generated: "待审核",
 	Accepted: "已验收",
 	Sent: "已发送",
+	Cancelled: "已取消",
 	Rejected: "已拒绝",
 };
 
@@ -839,6 +840,18 @@ export class EmailListView extends ItemView implements HoverParent {
 				} else {
 					addButton("查看已拒绝", () => {
 						this.statusFilter = "Rejected";
+						this.render();
+					});
+				}
+				return;
+			}
+			if (allForCustomer.every((row) => row.record.status === "Cancelled")) {
+				empty.setText("这个客户只有已取消的邮件");
+				if (this.statusFilter === "Cancelled") {
+					addButton("清除客户筛选", () => this.setCustomerFilter(null));
+				} else {
+					addButton("查看已取消", () => {
+						this.statusFilter = "Cancelled";
 						this.render();
 					});
 				}

@@ -171,6 +171,11 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             callback: () => void this.syncSentCustomersProgress(),
         });
         this.addCommand({
+            id: "fix-effective-history",
+            name: "修正已有效沟通客户的历史待办",
+            callback: () => void this.fixEffectiveContactHistory(),
+        });
+        this.addCommand({
             id: "check-bounces",
             name: "立即检查退信（IMAP 收件箱）",
             callback: () => void this.checkBounces({ manual: true }),
@@ -1133,38 +1138,53 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         return this.isDormantCustomerName(row.customerName);
     }
     /**
-     * 客户已过开发阶段时，删掉 AI 文件里未完成的 `## 发送提醒` 任务。
-     * 返回删除条数；不需要改或改不了时返回 0。
+     * 客户已过开发阶段：未发送的邮件改为 Cancelled，并按原有策略删除
+     * `## 发送提醒` 里未完成的任务（含邮件主任务与所有渠道任务）。
+     * 只返回内容不直接写盘，调用方一次写入。
      */
-    async sweepDormantReminders(aiFilePath) {
+    cancelDormantContent(content) {
+        const cancelled = (0, ai_file_1.cancelUnsentEmailsInContent)(content);
+        const cleaned = (0, reminder_1.removePendingRemindersInContent)(cancelled.content);
+        return {
+            content: cleaned.content,
+            emails: cancelled.cancelledEmails,
+            tasks: cleaned.removed,
+            changed: cleaned.content !== content,
+        };
+    }
+    /**
+     * 客户已过开发阶段时，一次写盘取消未发送邮件并清理未完成提醒。
+     * 返回取消的邮件数与删除的任务数；不需要改或改不了时返回 0。
+     */
+    async sweepDormantPlan(aiFilePath) {
         let content;
         try {
             content = await this.adapter.read(aiFilePath);
         }
         catch (error) {
             console.warn("[email-outreach] 读取 AI 文件失败", aiFilePath, error);
-            return 0;
+            return { emails: 0, tasks: 0 };
         }
         try {
             const parsed = (0, ai_file_1.parseCustomerAIFile)(content);
             const customer = await this.resolveCustomer(aiFilePath, parsed.file.customerLink);
             if (!this.isDormantCustomer(customer))
-                return 0;
-            const result = (0, reminder_1.removePendingRemindersInContent)(content);
-            if (result.removed === 0 || result.content === content)
-                return 0;
+                return { emails: 0, tasks: 0 };
+            const result = this.cancelDormantContent(content);
+            if (!result.changed)
+                return { emails: 0, tasks: 0 };
             await this.adapter.write(aiFilePath, result.content);
-            return result.removed;
+            return { emails: result.emails, tasks: result.tasks };
         }
         catch (error) {
-            console.warn("[email-outreach] 清理已过阶段客户的提醒失败", aiFilePath, error);
-            return 0;
+            console.warn("[email-outreach] 取消失效客户的未完成计划失败", aiFilePath, error);
+            return { emails: 0, tasks: 0 };
         }
     }
     /**
      * 联系人里某个联系方式被标了 `#联系状态/有效沟通`：把客户进度改成 `3.有效沟通`。
      * 只向前推（已到报价/样品/订单等不动），不改最近联系时间，也不动其它字段。
-     * 推进后客户就不再联系：立即把该客户 AI 文件里未完成的发送提醒删掉。
+     * 推进后客户就不再联系：立即把该客户未发送邮件与未完成提醒标为已取消。
      */
     async promoteProgressToEffective(customerPath) {
         let changed = false;
@@ -1189,11 +1209,11 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         this.repo.invalidate();
         this.refreshWorkbenchViews();
         await this.refreshEmailList();
-        // 进度到「有效沟通」就不再联系：把该客户 AI 文件里未完成的提醒删掉。
-        await this.sweepDormantRemindersForCustomer(customerPath);
+        // 进度到「有效沟通」就不再联系：取消未发送邮件与未完成提醒。
+        await this.sweepDormantPlanForCustomer(customerPath);
     }
-    /** 按客户笔记找到 AI 开发信息文件，再清未完成的发送提醒。 */
-    async sweepDormantRemindersForCustomer(customerPath) {
+    /** 按客户笔记找到 AI 开发信息文件，再取消未完成计划与提醒。 */
+    async sweepDormantPlanForCustomer(customerPath) {
         try {
             const customer = this.customerRecordFor(customerPath);
             if (!this.isDormantCustomer(customer))
@@ -1205,15 +1225,165 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
                 : null;
             if (!aiPath)
                 return;
-            const removed = await this.sweepDormantReminders(aiPath);
-            if (removed > 0) {
+            const result = await this.sweepDormantPlan(aiPath);
+            if (result.emails > 0 || result.tasks > 0) {
                 await this.emailStore.refresh();
-                new obsidian_1.Notice(`客户已在后续阶段，已删掉 ${removed} 条未完成的发送提醒`);
+                this.refreshWorkbenchViews();
+                await this.refreshEmailList();
+                const parts = [];
+                if (result.emails > 0)
+                    parts.push(`取消 ${result.emails} 封邮件`);
+                if (result.tasks > 0)
+                    parts.push(`清理 ${result.tasks} 条未完成提醒`);
+                new obsidian_1.Notice(`客户已在后续阶段，已${parts.join("、")}`);
             }
         }
         catch (error) {
-            console.warn("[email-outreach] 清理已过阶段客户的提醒失败", customerPath, error);
+            console.warn("[email-outreach] 取消失效客户的未完成计划失败", customerPath, error);
         }
+    }
+    /**
+     * 手动命令：修正历史数据。只处理联系人区段实际带 `#联系状态/有效沟通`
+     * 标签的客户（不看单独的进度字段），把未发送邮件改为 Cancelled，并把该
+     * 客户所有未完成的邮件/渠道提醒标为已取消；幂等。
+     */
+    async fixEffectiveContactHistory() {
+        if (this.isRunning()) {
+            new obsidian_1.Notice("生成任务正在运行，完成后再修正历史数据。");
+            return;
+        }
+        const propertyName = this.settings.linkPropertyName || "AI开发信息";
+        const warnings = [];
+        const seenAiPaths = new Set();
+        const changes = [];
+        let effectiveCustomers = 0;
+        let totalEmails = 0;
+        let totalTasks = 0;
+        for (const customer of this.repo.list(true)) {
+            let note;
+            try {
+                note = await this.adapter.read(customer.path);
+            }
+            catch (error) {
+                warnings.push(`${customer.name}：读取客户笔记失败`);
+                continue;
+            }
+            const contacts = (0, contact_parser_1.parseContacts)(note).contacts;
+            if (!(0, contact_parser_1.hasEffectiveContactStatus)(contacts))
+                continue;
+            effectiveCustomers++;
+            const target = (0, wikilinks_1.parseSingleWikilink)(customer.fm[propertyName]);
+            const aiPath = target
+                ? this.adapter.resolveLinkPath(target, customer.path)
+                : null;
+            if (!aiPath) {
+                warnings.push(`${customer.name}：找不到 AI 开发信息文件`);
+                continue;
+            }
+            if (seenAiPaths.has(aiPath))
+                continue;
+            seenAiPaths.add(aiPath);
+            let aiContent;
+            try {
+                aiContent = await this.adapter.read(aiPath);
+            }
+            catch (error) {
+                warnings.push(`${customer.name}：读取 AI 开发信息文件失败`);
+                continue;
+            }
+            const result = this.cancelDormantContent(aiContent);
+            if (!result.changed)
+                continue;
+            changes.push({
+                path: aiPath,
+                customerName: customer.name,
+                content: result.content,
+                emails: result.emails,
+                tasks: result.tasks,
+            });
+            totalEmails += result.emails;
+            totalTasks += result.tasks;
+        }
+        if (warnings.length > 0) {
+            console.warn("[email-outreach] 历史待办修正提示", warnings);
+        }
+        if (changes.length === 0) {
+            const reason = effectiveCustomers === 0
+                ? "没有找到带 #联系状态/有效沟通 标签的客户"
+                : `找到 ${effectiveCustomers} 家带有效沟通标签的客户，但没有需要修正的未完成计划`;
+            new obsidian_1.Notice(warnings.length > 0
+                ? `${reason}（${warnings.length} 个文件跳过，详见控制台）`
+                : reason);
+            return;
+        }
+        const confirmed = await (0, confirm_1.confirm)(this.app, {
+            title: "修正已有效沟通客户的历史待办",
+            confirmText: "确认修正",
+            build: (container) => {
+                container.createEl("p", {
+                    text: `将修正 ${changes.length} 个 AI 开发信息文件：取消 ${totalEmails} 封未发送邮件、清理 ${totalTasks} 条未完成提醒（含邮件主任务与渠道任务）。`,
+                });
+                container.createEl("p", {
+                    cls: "eo-muted",
+                    text: "只处理联系人区段实际带 #联系状态/有效沟通 标签的客户；已发送/已拒绝邮件与已完成提醒不动。邮件改为「已取消」状态，未完成的邮件/渠道提醒按原有策略删除，可重复执行。",
+                });
+                if (warnings.length > 0) {
+                    container.createEl("p", {
+                        cls: "eo-warning-box",
+                        text: `有 ${warnings.length} 个文件/客户被跳过，详见控制台。`,
+                    });
+                }
+                const list = container.createEl("ul");
+                for (const change of changes.slice(0, 5)) {
+                    list.createEl("li", {
+                        text: `${change.customerName}：取消 ${change.emails} 封邮件 / 清理 ${change.tasks} 条提醒`,
+                    });
+                }
+                if (changes.length > 5) {
+                    container.createEl("p", {
+                        cls: "eo-muted",
+                        text: `等 ${changes.length} 个文件`,
+                    });
+                }
+            },
+        });
+        if (!confirmed)
+            return;
+        let written = 0;
+        let writtenEmails = 0;
+        let writtenTasks = 0;
+        let failed = 0;
+        for (const change of changes) {
+            try {
+                await this.adapter.write(change.path, change.content);
+                written++;
+                writtenEmails += change.emails;
+                writtenTasks += change.tasks;
+            }
+            catch (error) {
+                failed++;
+                warnings.push(`${change.customerName}：写入 AI 文件失败`);
+                console.error("[email-outreach] 写入历史待办修正失败", change.path, error);
+            }
+        }
+        if (written > 0) {
+            await this.emailStore.refresh();
+            this.repo.invalidate();
+            this.refreshWorkbenchViews();
+            await this.refreshEmailList();
+        }
+        if (warnings.length > 0) {
+            console.warn("[email-outreach] 历史待办修正提示", warnings);
+        }
+        const parts = [
+            `已修正 ${written} 个 AI 文件：取消 ${writtenEmails} 封邮件、清理 ${writtenTasks} 条提醒`,
+        ];
+        if (failed > 0)
+            parts.push(`${failed} 个写入失败`);
+        if (warnings.length > 0) {
+            parts.push(`${warnings.length} 个文件/客户被跳过（详见控制台）`);
+        }
+        new obsidian_1.Notice(parts.join("；"), failed > 0 ? 9000 : undefined);
     }
     /** 启动后查一次 + 之后每 30 分钟查一次（都可以在设置里关掉）。 */
     startBounceChecks() {
@@ -1703,6 +1873,9 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             throw new Error("AI 文件中找不到这封邮件");
         if (record.sent)
             throw new Error("已发送邮件不能再修改");
+        if (record.status === "Cancelled") {
+            throw new Error("已取消邮件不能再修改");
+        }
         const updated = (0, ai_file_1.applyEmailDraft)(record, draft, { accept: false });
         if (updated === record) {
             new obsidian_1.Notice("没有需要保存的修改");
@@ -1731,11 +1904,17 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         const record = parsed.file.emails.find((item) => item.id === row.record.id);
         if (!record)
             throw new Error("AI 文件中找不到这封邮件");
+        if (record.status === "Cancelled") {
+            throw new Error("已取消邮件不能再重新生成");
+        }
         const version = (0, ai_file_1.currentEmailVersion)(record);
         report("准备客户资料", `已保存版本 v${version} · ${record.subject || "（无 Subject）"}`, 0.12);
         const customer = await this.resolveCustomer(row.filePath, parsed.file.customerLink);
         if (!customer)
             throw new Error("客户文件链接失效，无法重新生成");
+        if (this.isDormantCustomer(customer)) {
+            throw new Error("客户已过开发阶段（不再联系），不能重新生成邮件");
+        }
         const loaded = await this.knowledgeLoader.load();
         if (!loaded.bundle)
             throw new Error("知识库加载失败");
@@ -1860,8 +2039,16 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             new obsidian_1.Notice("已发送邮件不能再修改或重新验收");
             return false;
         }
+        if (diskRecord.status === "Cancelled") {
+            new obsidian_1.Notice("已取消邮件不能再修改或重新验收");
+            return false;
+        }
         const customer = await this.resolveCustomer(row.filePath, link);
         if (customer) {
+            if (this.isDormantCustomer(customer)) {
+                new obsidian_1.Notice("客户已过开发阶段（不再联系），不能验收邮件");
+                return false;
+            }
             const invalidStatus = await this.invalidIndex.readStatusFromFile(customer.path, diskRecord.email);
             if (invalidStatus) {
                 new obsidian_1.Notice(`收件邮箱 ${diskRecord.email} 已标记失效（${invalidStatus}），无法验收；先到客户笔记联系人区段改掉 #联系状态 标签`, 10000);
@@ -2359,7 +2546,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
      * 失败时只记录警告，不影响插件加载。
      */
     async migrateLegacyReminders() {
-        var _a, _b, _c;
+        var _a;
         if (!this.settings.outputDir.trim())
             return;
         const files = this.adapter
@@ -2367,8 +2554,6 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             .filter((file) => file.basename.includes(filenames_1.AI_FILE_SUFFIX));
         const warnings = [];
         let migrated = 0;
-        // 客户笔记按名建一次索引（不强制重扫），用来判断进度是否已过开发阶段。
-        const customerByName = new Map(this.repo.list().map((record) => [record.name, record]));
         for (const file of files) {
             try {
                 const content = await this.adapter.read(file.path);
@@ -2378,29 +2563,19 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
                 const stripped = (0, reminder_1.stripInsertedWhatsAppLinksInContent)(cleaned);
                 // 已发送邮件的提醒被 Reminder 插件「稍后提醒」勾掉时补回完成状态。
                 const reconciled = (0, reminder_1.reconcileSentEmailRemindersInContent)(stripped);
-                // 客户进度已过开发阶段：未完成的提醒直接删掉，不再提醒。
-                const parsedDormant = (0, ai_file_1.parseCustomerAIFile)(reconciled);
-                const linkName = ((_a = parsedDormant.file.customerLink) !== null && _a !== void 0 ? _a : "")
-                    .split("/")
-                    .pop()
-                    .replace(/\.md$/i, "")
-                    .trim();
-                const alive = this.isDormantCustomer((_b = customerByName.get(linkName)) !== null && _b !== void 0 ? _b : null)
-                    ? (0, reminder_1.removePendingRemindersInContent)(reconciled).content
-                    : reconciled;
-                const parsed = (0, ai_file_1.parseCustomerAIFile)(alive);
-                const tasks = (0, reminder_1.listEmailReminderTasks)(alive).filter((task) => task.kind === "email" &&
+                const parsed = (0, ai_file_1.parseCustomerAIFile)(reconciled);
+                const tasks = (0, reminder_1.listEmailReminderTasks)(reconciled).filter((task) => task.kind === "email" &&
                     !task.checked &&
                     !task.done &&
                     (0, reminder_1.isLegacyReminderBlock)(task.block));
-                let updated = alive;
-                let changed = alive !== content;
+                let updated = reconciled;
+                let changed = reconciled !== content;
                 let fileMigrated = 0;
                 if (tasks.length > 0) {
                     const link = parsed.file.customerLink;
                     const customer = await this.resolveCustomer(file.path, link);
                     const fallbackName = (0, filenames_1.customerNameFromAIFile)(file.basename);
-                    const customerName = (_c = customer === null || customer === void 0 ? void 0 : customer.name) !== null && _c !== void 0 ? _c : fallbackName;
+                    const customerName = (_a = customer === null || customer === void 0 ? void 0 : customer.name) !== null && _a !== void 0 ? _a : fallbackName;
                     const contacts = customer
                         ? (await this.repo.load(customer, 500)).contacts.contacts
                         : [];
@@ -2482,12 +2657,12 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             await this.adapter.write(path, reconciled);
             content = reconciled;
         }
-        // 客户进度已到后续阶段：对账时把未完成的提醒删掉，不再提醒。
+        // 客户进度已到后续阶段：对账时取消未发送邮件与未完成提醒。
         const parsedDormant = (0, ai_file_1.parseCustomerAIFile)(content);
         const dormantCustomer = await this.resolveCustomer(path, parsedDormant.file.customerLink);
         if (this.isDormantCustomer(dormantCustomer)) {
-            const swept = (0, reminder_1.removePendingRemindersInContent)(content);
-            if (swept.removed > 0 && swept.content !== content) {
+            const swept = this.cancelDormantContent(content);
+            if (swept.changed) {
                 await this.adapter.write(path, swept.content);
                 content = swept.content;
             }
@@ -2585,6 +2760,10 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         }
     }
     async rejectEmail(row) {
+        if (row.record.status === "Cancelled") {
+            new obsidian_1.Notice("已取消邮件不能再拒绝");
+            return;
+        }
         const updated = (0, ai_file_1.setEmailStatus)(row.record, "Rejected");
         await this.emailStore.saveRecord(row.filePath, updated, this.reminderRemoval(row.record.id));
         new obsidian_1.Notice("已拒绝这封邮件");
@@ -2968,6 +3147,7 @@ exports.formatEmailTime = formatEmailTime;
 exports.appendEmailsToContent = appendEmailsToContent;
 exports.appendEmailToContent = appendEmailToContent;
 exports.removeEmailsFromContent = removeEmailsFromContent;
+exports.cancelUnsentEmailsInContent = cancelUnsentEmailsInContent;
 exports.updateEmailInContent = updateEmailInContent;
 exports.updateAnalysisInContent = updateAnalysisInContent;
 exports.versionSnapshotText = versionSnapshotText;
@@ -2975,7 +3155,7 @@ const filenames_1 = require("src/core/filenames.ts");
 const attachments_1 = require("src/core/attachments.ts");
 const wikilinks_1 = require("src/core/wikilinks.ts");
 const types_1 = require("src/core/types.ts");
-const EMAIL_HEADING_RE = /^###\s+邮件\s+([0-9A-Za-z_-]+)\s*·\s*(.*)\s*·\s*(Generated|Revision|Accepted|Rejected)\s*$/;
+const EMAIL_HEADING_RE = /^###\s+邮件\s+([0-9A-Za-z_-]+)\s*·\s*(.*)\s*·\s*(Generated|Revision|Accepted|Cancelled|Rejected)\s*$/;
 /**
  * 状态归一化：旧文件里的「已修改，待审核」(Revision) 已合并到待审核
  * (Generated)。标题正则仍接受 Revision，避免旧文件解析失败。
@@ -3658,7 +3838,7 @@ function setEmailStatus(record, status, now = new Date()) {
     return {
         ...record,
         status,
-        // 只有「验收通过」这一步会给自动发送资格；重新生成 / 拒绝都会收回。
+        // 只有「验收通过」这一步会给自动发送资格；重新生成 / 取消 / 拒绝都会收回。
         autoSend: status === "Accepted",
         updatedAt: (0, filenames_1.isoNow)(now),
     };
@@ -3965,6 +4145,42 @@ function removeEmailsFromContent(content, ids) {
     parsed.file.lastStatus = (_b = (_a = remaining[remaining.length - 1]) === null || _a === void 0 ? void 0 : _a.status) !== null && _b !== void 0 ? _b : "";
     parsed.file.updated = (0, filenames_1.isoNow)();
     return { content: renderCustomerAIFile(parsed.file), removed, missing };
+}
+/**
+ * 客户进入后续阶段时，把未发送的 Generated / Accepted 邮件改为 Cancelled。
+ * 已发送与已拒绝邮件不动；提醒区段里残留的同文件标题链接同步改成 Cancelled。
+ */
+function cancelUnsentEmailsInContent(content, now = new Date()) {
+    var _a, _b;
+    const parsed = parseCustomerAIFile(content);
+    const updates = [];
+    parsed.file.emails = parsed.file.emails.map((record) => {
+        if (record.sent)
+            return record;
+        if (record.status !== "Generated" && record.status !== "Accepted") {
+            return record;
+        }
+        const before = emailHeadingText(record);
+        const nextRecord = setEmailStatus(record, "Cancelled", now);
+        updates.push({ from: before, to: emailHeadingText(nextRecord) });
+        return nextRecord;
+    });
+    if (updates.length === 0)
+        return { content, cancelledEmails: 0 };
+    if (parsed.file.trailing) {
+        let trailing = parsed.file.trailing;
+        for (const update of updates) {
+            trailing = trailing.split(update.from).join(update.to);
+        }
+        parsed.file.trailing = trailing;
+    }
+    parsed.file.lastStatus =
+        (_b = (_a = parsed.file.emails[parsed.file.emails.length - 1]) === null || _a === void 0 ? void 0 : _a.status) !== null && _b !== void 0 ? _b : "";
+    parsed.file.updated = (0, filenames_1.isoNow)(now);
+    return {
+        content: renderCustomerAIFile(parsed.file),
+        cancelledEmails: updates.length,
+    };
 }
 function updateEmailInContent(content, record) {
     const parsed = parseCustomerAIFile(content);
@@ -7221,6 +7437,7 @@ exports.addContactReachCounts = addContactReachCounts;
 exports.countContactReach = countContactReach;
 exports.describeContactReachCounts = describeContactReachCounts;
 exports.isEffectiveEmail = isEffectiveEmail;
+exports.hasEffectiveContactStatus = hasEffectiveContactStatus;
 exports.extractContactSection = extractContactSection;
 exports.stripFrontmatter = stripFrontmatter;
 exports.findContact = findContact;
@@ -8021,6 +8238,16 @@ function describeContactReachCounts(counts) {
 /** 某个邮箱是否被标了 `#联系状态/有效沟通`。 */
 function isEffectiveEmail(contact, email) {
     return emailStatusOf(contact, email) === contact_status_1.EFFECTIVE_CONTACT_STATUS;
+}
+/**
+ * 联系人区段里是否至少有一行带 `#联系状态/有效沟通` 标签（邮箱 / 电话 /
+ * 链接 / 其它渠道任一类型都算）；只看标签，不看客户进度字段。
+ */
+function hasEffectiveContactStatus(contacts) {
+    return contacts.some((contact) => {
+        var _a;
+        return ((_a = contact.statuses) !== null && _a !== void 0 ? _a : []).some((mark) => mark.status === contact_status_1.EFFECTIVE_CONTACT_STATUS);
+    });
 }
 /** Return the raw `## Contact` / `## 联系人` section, or an empty string. */
 function extractContactSection(markdown) {
@@ -9582,6 +9809,10 @@ function describeDevState(info, attempt, now) {
         text = "已拒绝";
         level = "none";
     }
+    else if (info.allCancelled) {
+        text = "已取消";
+        level = "none";
+    }
     else {
         text = "未知";
         level = "warn";
@@ -9639,9 +9870,11 @@ const generation_1 = require("src/core/generation.ts");
 function isPendingStatus(status) {
     return status === "Generated";
 }
-/** 批量验收时可被选中的邮件：未发送，且还没验收通过。 */
+/** 批量验收时可被选中的邮件：未发送，且还没验收通过 / 未取消。 */
 function isBatchAcceptable(row) {
-    return !row.record.sent && row.record.status !== "Accepted";
+    return (!row.record.sent &&
+        row.record.status !== "Accepted" &&
+        row.record.status !== "Cancelled");
 }
 /** 从勾选的邮件里挑出批量验收要处理的，顺序保持不变。 */
 function batchAcceptCandidates(rows) {
@@ -9761,8 +9994,10 @@ function dedupePendingRows(rows, scope = "customer") {
     return { kept, hidden };
 }
 function matchesStatus(row, status) {
-    if (status === "all")
-        return row.record.status !== "Rejected";
+    if (status === "all") {
+        return (row.record.status !== "Rejected" &&
+            row.record.status !== "Cancelled");
+    }
     if (status === "Sent")
         return row.record.sent;
     // 筛选「已验收」时不再包含已发送的邮件，已发送在「已发送」里单独筛。
@@ -10351,6 +10586,8 @@ exports.NEVER_GENERATION = {
     emailCount: 0,
     totalEmailCount: 0,
     allRejected: false,
+    allCancelled: false,
+    cancelledCount: 0,
     pendingCount: 0,
     filePath: null,
     lastStatus: null,
@@ -10455,9 +10692,14 @@ function summarizeGeneration(emails, hasAIFile, declaredEmailCount = null) {
     let pendingCount = 0;
     let lastStatus = null;
     let rejected = 0;
+    let cancelled = 0;
     for (const email of emails) {
         if (email.status === "Rejected") {
             rejected++;
+            continue;
+        }
+        if (email.status === "Cancelled") {
+            cancelled++;
             continue;
         }
         if (email.status === "Generated") {
@@ -10475,6 +10717,7 @@ function summarizeGeneration(emails, hasAIFile, declaredEmailCount = null) {
         }
     }
     const allRejected = totalEmailCount > 0 && rejected === totalEmailCount;
+    const allCancelled = totalEmailCount > 0 && cancelled === totalEmailCount;
     // `email_count: 0` 是插件删除全部邮件后写回的显式空文件，不能当成
     // 「文件存在但解析不出邮件」的 unknown，否则开发状态不会回退。
     const explicitlyEmpty = totalEmailCount === 0 && hasAIFile && declaredEmailCount === 0;
@@ -10492,6 +10735,8 @@ function summarizeGeneration(emails, hasAIFile, declaredEmailCount = null) {
         emailCount,
         totalEmailCount,
         allRejected,
+        allCancelled,
+        cancelledCount: cancelled,
         pendingCount,
         filePath: null,
         lastStatus,
@@ -10715,6 +10960,8 @@ function formatGenerationAge(info, now) {
     }
     if (info.allRejected)
         return "已拒绝";
+    if (info.allCancelled)
+        return "已取消";
     return "未知";
 }
 function generationTooltip(info) {
@@ -10735,11 +10982,17 @@ function generationTooltip(info) {
     if (info.allRejected) {
         lines.push(`全部 ${info.totalEmailCount} 封邮件已拒绝`);
     }
+    else if (info.allCancelled) {
+        lines.push(`全部 ${info.totalEmailCount} 封邮件已取消`);
+    }
     else if (info.totalEmailCount > 0) {
         lines.push(`有效 ${info.emailCount} 封 / 共 ${info.totalEmailCount} 封`);
     }
     else {
         lines.push("AI 开发信息文件里没有邮件块");
+    }
+    if (info.cancelledCount > 0 && !info.allCancelled) {
+        lines.push(`已取消 ${info.cancelledCount} 封`);
     }
     if (info.pendingCount > 0)
         lines.push(`待审 ${info.pendingCount} 封`);
@@ -17133,12 +17386,14 @@ exports.EMAIL_DISPLAY_STATUSES = exports.EMAIL_STATUSES = void 0;
 exports.EMAIL_STATUSES = [
     "Generated",
     "Accepted",
+    "Cancelled",
     "Rejected",
 ];
 exports.EMAIL_DISPLAY_STATUSES = [
     "Generated",
     "Accepted",
     "Sent",
+    "Cancelled",
     "Rejected",
 ];
 
@@ -20856,6 +21111,7 @@ const STATUS_LABELS = {
     Generated: "待审核",
     Accepted: "已验收",
     Sent: "已发送",
+    Cancelled: "已取消",
     Rejected: "已拒绝",
 };
 /**
@@ -21561,6 +21817,19 @@ class EmailListView extends obsidian_1.ItemView {
                 else {
                     addButton("查看已拒绝", () => {
                         this.statusFilter = "Rejected";
+                        this.render();
+                    });
+                }
+                return;
+            }
+            if (allForCustomer.every((row) => row.record.status === "Cancelled")) {
+                empty.setText("这个客户只有已取消的邮件");
+                if (this.statusFilter === "Cancelled") {
+                    addButton("清除客户筛选", () => this.setCustomerFilter(null));
+                }
+                else {
+                    addButton("查看已取消", () => {
+                        this.statusFilter = "Cancelled";
                         this.render();
                     });
                 }
@@ -24252,6 +24521,7 @@ const STATUS_LABELS = {
     Generated: "待审核",
     Accepted: "已验收",
     Sent: "已发送",
+    Cancelled: "已取消",
     Rejected: "已拒绝",
 };
 function normalizeText(value) {
@@ -24415,9 +24685,12 @@ class EmailDetailModal extends obsidian_1.Modal {
             ? `客户当地时间（${zone}）→ 北京时间 ${beijing}`
             : `客户当地时间（${zone}）`);
     }
+    isReadOnly() {
+        return (this.row.record.sent || this.row.record.status === "Cancelled");
+    }
     acceptDisabled() {
         const record = this.row.record;
-        if (record.sent)
+        if (this.isReadOnly())
             return true;
         if (record.status === "Accepted" && !this.isDirty())
             return true;
@@ -24467,13 +24740,14 @@ class EmailDetailModal extends obsidian_1.Modal {
             button.disabled = busy || button.dataset.eoInitialDisabled === "1";
         }
         // 运行期间锁住输入：结果回填时会被覆盖，边跑边改没有意义。
+        const readOnly = this.isReadOnly();
         if (this.subjectInput)
-            this.subjectInput.readOnly = busy || this.row.record.sent;
-        (_a = this.bodyEditor) === null || _a === void 0 ? void 0 : _a.setReadOnly(busy || this.row.record.sent);
+            this.subjectInput.readOnly = busy || readOnly;
+        (_a = this.bodyEditor) === null || _a === void 0 ? void 0 : _a.setReadOnly(busy || readOnly);
         if (this.timeInput)
-            this.timeInput.disabled = busy || this.row.record.sent;
+            this.timeInput.disabled = busy || readOnly;
         if (this.commentInput)
-            this.commentInput.disabled = busy || this.row.record.sent;
+            this.commentInput.disabled = busy || readOnly;
         this.syncAcceptButton();
     }
     startElapsedTimer() {
@@ -24580,6 +24854,7 @@ class EmailDetailModal extends obsidian_1.Modal {
         contentEl.addClass("eo-modal");
         contentEl.addClass("eo-email-detail");
         const record = this.row.record;
+        const readOnly = this.isReadOnly();
         const displayStatus = (0, ai_file_1.emailDisplayStatus)(record);
         const header = contentEl.createDiv({ cls: "eo-detail-header" });
         header.createEl("h2", { text: this.row.customerName });
@@ -24620,6 +24895,9 @@ class EmailDetailModal extends obsidian_1.Modal {
         if (record.sent) {
             addMeta("发送状态", `已发送 ${(_c = record.sentAt) !== null && _c !== void 0 ? _c : ""}`);
         }
+        else if (record.status === "Cancelled") {
+            addMeta("发送状态", "已取消（客户已进入后续阶段）");
+        }
         else if (record.status === "Accepted") {
             addMeta("发送状态", record.autoSend
                 ? "待发送（可自动发送）"
@@ -24637,7 +24915,7 @@ class EmailDetailModal extends obsidian_1.Modal {
             type: "text",
         });
         this.subjectInput.value = record.subject;
-        this.subjectInput.readOnly = record.sent;
+        this.subjectInput.readOnly = this.isReadOnly();
         this.subjectInput.addEventListener("input", () => this.updateDirtyHint());
         const bodyGroup = contentEl.createDiv({ cls: "eo-detail-field" });
         bodyGroup.createEl("label", {
@@ -24668,7 +24946,7 @@ class EmailDetailModal extends obsidian_1.Modal {
             type: "datetime-local",
             attr: { step: "60" },
         });
-        this.timeInput.disabled = record.sent;
+        this.timeInput.disabled = this.isReadOnly();
         this.timeInput.value = toDateTimeLocalValue(record.suggestedTime);
         this.timePreviewEl = timeRow.createSpan({
             cls: "eo-detail-time-preview",
@@ -24723,6 +25001,8 @@ class EmailDetailModal extends obsidian_1.Modal {
                 this.attachmentsInput.value = "";
         });
         const saveMetaButton = metaRow.createEl("button", { text: "保存修改" });
+        saveMetaButton.disabled = readOnly;
+        this.attachmentsInput.disabled = readOnly;
         saveMetaButton.addEventListener("click", () => {
             void (async () => {
                 try {
@@ -24757,7 +25037,7 @@ class EmailDetailModal extends obsidian_1.Modal {
         });
         this.commentInput.value = "";
         this.commentInput.rows = 3;
-        this.commentInput.disabled = record.sent;
+        this.commentInput.disabled = this.isReadOnly();
         this.commentInput.addEventListener("input", () => this.updateActionLabel());
         const progress = contentEl.createDiv({ cls: "eo-detail-progress" });
         progress.hidden = true;
@@ -24797,10 +25077,10 @@ class EmailDetailModal extends obsidian_1.Modal {
         this.actionButton = addButton("重新生成", async () => {
             await this.submit();
         });
-        this.actionButton.disabled = record.sent;
-        if (record.sent)
+        this.actionButton.disabled = readOnly;
+        if (readOnly)
             this.actionButton.dataset.eoInitialDisabled = "1";
-        if (record.sent)
+        if (readOnly)
             this.bodyEditor.setReadOnly(true);
         this.acceptButton = addButton("验收通过", async () => {
             const error = this.validateDraft();
@@ -24812,8 +25092,11 @@ class EmailDetailModal extends obsidian_1.Modal {
             if (!accepted)
                 return;
             await this.afterAction();
-        }, "mod-cta", record.sent || (record.status === "Accepted" && !this.isDirty()));
-        this.acceptButton.dataset.eoInitialDisabled = record.sent ? "1" : "0";
+        }, "mod-cta", this.isReadOnly() ||
+            (record.status === "Accepted" && !this.isDirty()));
+        this.acceptButton.dataset.eoInitialDisabled = this.isReadOnly()
+            ? "1"
+            : "0";
         this.updateActionLabel();
         addButton("拒绝", async () => {
             if (this.isDirty()) {
@@ -24831,7 +25114,7 @@ class EmailDetailModal extends obsidian_1.Modal {
             }
             await this.host.rejectEmail(this.row);
             await this.afterAction();
-        }, "mod-warning", record.status === "Rejected" || record.sent);
+        }, "mod-warning", record.status === "Rejected" || this.isReadOnly());
         if (record.status === "Accepted") {
             addButton(record.sent ? "已发送" : "立即发送", async () => this.sendNow(), "mod-cta", record.sent || !this.host.isEmailSendable(this.row));
         }

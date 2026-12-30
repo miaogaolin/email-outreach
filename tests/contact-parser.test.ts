@@ -19,6 +19,7 @@ import {
 	selectPrimaryAndCcEmails,
 	extractContactSection,
 	findContactByEmail,
+	hasEffectiveContactStatus,
 	statusOf,
 } from "../src/core/contact-parser";
 import { contactNameKind } from "../src/core/contact-name";
@@ -743,4 +744,25 @@ test("公司域名匹配支持子域且不区分大小写", () => {
 	);
 	assert(!emailMatchesCompanyDomain("a@gmail.com", "acme.com"), "不匹配");
 	assert(!emailMatchesCompanyDomain("a@notacme.com", "acme.com"), "后缀边界");
+});
+
+suite("effective contact status");
+
+test("hasEffectiveContactStatus 只认联系人区段里实际带有效沟通标签的行", () => {
+	const tagged = `## Contact
+- Kim Lucas 采购
+	- kim@example.com #联系状态/有效沟通
+`;
+	assert(hasEffectiveContactStatus(parseContacts(tagged).contacts), "带标签命中");
+	const channelTagged = `## Contact
+- Kim Lucas 采购
+	- +1 555 0100 #Contact/WA #联系状态/有效沟通
+`;
+	assert(hasEffectiveContactStatus(parseContacts(channelTagged).contacts), "渠道行带标签命中");
+	const untagged = `## Contact
+- Kim Lucas 采购
+	- kim@example.com
+`;
+	assert(!hasEffectiveContactStatus(parseContacts(untagged).contacts), "没标签不命中");
+	assert(!hasEffectiveContactStatus(parseContacts("## 备注\n- a@b.com #联系状态/有效沟通\n").contacts), "区段外标签不命中");
 });

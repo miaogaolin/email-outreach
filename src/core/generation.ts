@@ -16,12 +16,16 @@ export interface CustomerGeneration {
 	/** 最近一次有效生成时间，保留原始 ISO 偏移；没有有效生成时为 null。 */
 	lastGeneratedAt: string | null;
 	lastGeneratedMs: number | null;
-	/** 有效邮件数（status !== "Rejected" 且能解析出时间）。 */
+	/** 有效邮件数（排除 Rejected / Cancelled 且能解析出时间）。 */
 	emailCount: number;
-	/** 含已拒绝的总邮件数。 */
+	/** 含已拒绝 / 已取消的总邮件数。 */
 	totalEmailCount: number;
 	/** 所有邮件都被拒绝（用于区分「已拒绝」和「时间无法解析」）。 */
 	allRejected: boolean;
+	/** 所有邮件都被取消（客户进入后续阶段）。 */
+	allCancelled: boolean;
+	/** 已取消邮件数。 */
+	cancelledCount: number;
 	/** 待审邮件数（Generated），用于开发状态单元格的「✉」角标。 */
 	pendingCount: number;
 	/** 匹配到的 AI 开发信息文件路径；没有匹配 / 从未生成时为 null。 */
@@ -58,6 +62,8 @@ export const NEVER_GENERATION: CustomerGeneration = {
 	emailCount: 0,
 	totalEmailCount: 0,
 	allRejected: false,
+	allCancelled: false,
+	cancelledCount: 0,
 	pendingCount: 0,
 	filePath: null,
 	lastStatus: null,
@@ -178,9 +184,14 @@ export function summarizeGeneration(
 	let pendingCount = 0;
 	let lastStatus: EmailStatus | null = null;
 	let rejected = 0;
+	let cancelled = 0;
 	for (const email of emails) {
 		if (email.status === "Rejected") {
 			rejected++;
+			continue;
+		}
+		if (email.status === "Cancelled") {
+			cancelled++;
 			continue;
 		}
 		if (email.status === "Generated") {
@@ -197,6 +208,7 @@ export function summarizeGeneration(
 		}
 	}
 	const allRejected = totalEmailCount > 0 && rejected === totalEmailCount;
+	const allCancelled = totalEmailCount > 0 && cancelled === totalEmailCount;
 	// `email_count: 0` 是插件删除全部邮件后写回的显式空文件，不能当成
 	// 「文件存在但解析不出邮件」的 unknown，否则开发状态不会回退。
 	const explicitlyEmpty =
@@ -216,6 +228,8 @@ export function summarizeGeneration(
 		emailCount,
 		totalEmailCount,
 		allRejected,
+		allCancelled,
+		cancelledCount: cancelled,
 		pendingCount,
 		filePath: null,
 		lastStatus,
@@ -486,6 +500,7 @@ export function formatGenerationAge(
 		return formatElapsed(info.lastGeneratedMs, now);
 	}
 	if (info.allRejected) return "已拒绝";
+	if (info.allCancelled) return "已取消";
 	return "未知";
 }
 
@@ -507,10 +522,15 @@ export function generationTooltip(
 	}
 	if (info.allRejected) {
 		lines.push(`全部 ${info.totalEmailCount} 封邮件已拒绝`);
+	} else if (info.allCancelled) {
+		lines.push(`全部 ${info.totalEmailCount} 封邮件已取消`);
 	} else if (info.totalEmailCount > 0) {
 		lines.push(`有效 ${info.emailCount} 封 / 共 ${info.totalEmailCount} 封`);
 	} else {
 		lines.push("AI 开发信息文件里没有邮件块");
+	}
+	if (info.cancelledCount > 0 && !info.allCancelled) {
+		lines.push(`已取消 ${info.cancelledCount} 封`);
 	}
 	if (info.pendingCount > 0) lines.push(`待审 ${info.pendingCount} 封`);
 	return lines.join("\n");

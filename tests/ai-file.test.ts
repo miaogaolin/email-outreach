@@ -2,6 +2,7 @@ import {
 	addEmailVersion,
 	appendEmailToContent,
 	appendEmailsToContent,
+	cancelUnsentEmailsInContent,
 	createEmailRecord,
 	emailUpdatedAt,
 	formatEmailTime,
@@ -10,6 +11,8 @@ import {
 	parseEmailStatus,
 	removeEmailsFromContent,
 	renderCustomerAIFile,
+	setEmailSent,
+	setEmailStatus,
 } from "../src/core/ai-file";
 import { EMAIL_STATUSES } from "../src/core/types";
 import { suite, test, assert, assertEqual } from "./harness";
@@ -56,7 +59,9 @@ test("旧 Revision 状态解析为待审核，并在渲染时归一化", () => {
 	assert(!(EMAIL_STATUSES as string[]).includes("Revision"), "Revision 已从状态枚举移除");
 	assertEqual(parseEmailStatus("Revision"), "Generated", "Revision → Generated");
 	assertEqual(parseEmailStatus("Accepted"), "Accepted", "合法状态保留");
+	assertEqual(parseEmailStatus("Cancelled"), "Cancelled", "已取消状态可解析");
 	assertEqual(parseEmailStatus("Nope"), null, "非法状态返回 null");
+	assert(EMAIL_STATUSES.includes("Cancelled"), "状态枚举包含 Cancelled");
 
 	const legacy = appendEmailToContent(null, "G", record())
 		.replace("· Generated", "· Revision")
@@ -356,3 +361,35 @@ test("空白与重复 ID 先去重，再按文件顺序删除", () => {
 	);
 });
 
+
+test("取消未发送邮件：Generated / Accepted → Cancelled，保留已发送与已拒绝", () => {
+	const accepted = setEmailStatus(record(), "Accepted");
+	const sent = setEmailSent(setEmailStatus(record(), "Accepted"));
+	const rejected = setEmailStatus(record(), "Rejected");
+	const generated = record();
+	let base = appendEmailsToContent(null, "Gallaway Safety & Supply", [
+		accepted,
+		sent,
+		rejected,
+		generated,
+	]);
+	base +=
+		"\n## 发送提醒\n\n- [x] 联系人提醒 [[#邮件 001 · Kim Lucas 采购 · Accepted]]\n";
+	const result = cancelUnsentEmailsInContent(base);
+	assertEqual(result.cancelledEmails, 2, "只取消未发送的 Accepted / Generated");
+	const emails = parseCustomerAIFile(result.content).file.emails;
+	assertEqual(emails[0]!.status, "Cancelled", "Accepted → Cancelled");
+	assertEqual(emails[1]!.status, "Accepted", "已发送保持原状态");
+	assertEqual(emails[1]!.sent, true, "sent 不变");
+	assertEqual(emails[2]!.status, "Rejected", "已拒绝不变");
+	assertEqual(emails[3]!.status, "Cancelled", "Generated → Cancelled");
+	assert(
+		result.content.includes(
+			"[[#邮件 001 · Kim Lucas 采购 · Cancelled]]",
+		),
+		"残留提醒里的同文件标题链接同步更新",
+	);
+	const again = cancelUnsentEmailsInContent(result.content);
+	assertEqual(again.cancelledEmails, 0, "二次执行不再取消");
+	assertEqual(again.content, result.content, "幂等");
+});
