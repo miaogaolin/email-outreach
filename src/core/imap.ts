@@ -349,18 +349,20 @@ export async function fetchInboxMessages(
 export interface InboxSearchOptions {
 	/** 联系人邮箱（客户笔记里的那个地址）。 */
 	address: string;
-	/** 也把「我发给这个地址」的邮件算进去（INBOX 查 TO，并额外查已发送文件夹）。 */
+	/** 也把「我发给这个地址」的邮件算进去（INBOX 里连 To/Cc 一起看，并额外查已发送）。 */
 	includeRecipients?: boolean;
 	/** 最多列出多少封（默认 50）；超出只留最新的一批。 */
 	limit?: number;
+	/** 只查最近多少天（默认 7）。 */
+	lookbackDays?: number;
 }
 
 export interface InboxSearchAttempt {
-	/** 给人看的说明（例如 `INBOX · FROM a@b.com`）。 */
+	/** 给人看的说明（例如 `INBOX · 最近 7 天`）。 */
 	label: string;
-	/** 实际发出去的 SEARCH 命令（排错用）。 */
+	/** 实际发出去的 SEARCH 命令（排错用；命中的那条没有命令）。 */
 	query: string;
-	/** 命中数（失败时为 0）。 */
+	/** 命中数 / 扫到的封数（失败时为 0）。 */
 	count: number;
 	error?: string;
 }
@@ -376,16 +378,17 @@ export interface InboxSearchResult {
 	hits: InboxSearchHit[];
 	/** INBOX 里的邮件总数（SELECT 的 EXISTS；拿不到为 null）。 */
 	mailboxCount: number | null;
-	/** 依次试过的查询（都没命中时用来看是哪一步空）。 */
+	/** 依次做过的查询与命中（都没命中时用来看是哪一步空）。 */
 	attempts: InboxSearchAttempt[];
 	warnings: string[];
 }
 
 /** 单个联系人邮箱的往来邮件列表上限。 */
 export const INBOX_LIST_LIMIT = 50;
-/** 服务端搜索全空时兜底逐封核对最多看多少封（只扫最近 90 天）。 */
-export const INBOX_FALLBACK_SCAN_LIMIT = 300;
-const INBOX_FALLBACK_DAYS = 90;
+/** 窗口内最多扫多少封信头（超出只扫最新的一批）。 */
+export const INBOX_SCAN_LIMIT = 300;
+/** 默认只查最近几天（与退信检查同一思路，够新、扫得也快）。 */
+export const INBOX_LOOKBACK_DAYS = 7;
 const HEADER_FIELDS = "FROM TO SUBJECT DATE";
 
 /** IMAP 的 modified UTF-7 文件夹名（`&XfJT0ZAB-` ＝ 已发送）→ 可读文本。 */
@@ -463,65 +466,39 @@ export function parseExistsCount(raw: string): number | null {
 	return Number.isFinite(value) ? value : null;
 }
 
-/** 兜底扫描时按信头判断这封邮件是不是这个地址的（域名也算）。 */
-function headerMatchesAddress(
+/** 按信头判断这封邮件是不是这个地址的（域名也算）。 */
+export function headerMatchesAddress(
 	headerRaw: string,
 	address: string,
 	domain: string,
-	includeRecipients: boolean,
+	match: { matchFrom: boolean; matchTo: boolean },
 ): boolean {
 	const text = (headerRaw ?? "").toLowerCase();
-	const from = text.match(/^from:.*(?:\r?\n[ \t].*)*/m)?.[0] ?? "";
-	const to = (text.match(/^(?:to|cc):.*(?:\r?\n[ \t].*)*/gm) ?? []).join("\n");
+	const target = address.toLowerCase();
+	const dom = domain.toLowerCase();
 	const hit = (block: string): boolean =>
-		(address !== "" && block.includes(address.toLowerCase())) ||
-		(domain !== "" && block.includes(domain.toLowerCase()));
-	if (hit(from)) return true;
-	return includeRecipients && hit(to);
-}
-
-interface SearchStep {
-	label: string;
-	query: string;
-}
-
-function searchSteps(
-	mailboxLabel: string,
-	address: string,
-	domain: string,
-	mode: "from" | "to" | "fromOrTo",
-): SearchStep[] {
-	const steps: SearchStep[] = [];
-	const query = (value: string): string => {
-		const quoted = quoteImapString(value);
-		if (mode === "to") return `UID SEARCH TO ${quoted}`;
-		if (mode === "fromOrTo") {
-			return `UID SEARCH OR FROM ${quoted} TO ${quoted}`;
-		}
-		return `UID SEARCH FROM ${quoted}`;
-	};
-	const keyLabel =
-		mode === "to" ? "TO" : mode === "fromOrTo" ? "FROM/TO" : "FROM";
-	if (address) {
-		steps.push({
-			label: `${mailboxLabel} · ${keyLabel} ${address}`,
-			query: query(address),
-		});
+		(target !== "" && block.includes(target)) ||
+		(dom !== "" && block.includes(dom));
+	if (match.matchFrom) {
+		const from =
+			text.match(/^from:.*(?:\r?\n[ \t].*)*/m)?.[0] ?? "";
+		if (hit(from)) return true;
 	}
-	if (domain) {
-		steps.push({
-			label: `${mailboxLabel} · ${keyLabel} @${domain}`,
-			query: query(domain),
-		});
+	if (match.matchTo) {
+		const to = (text.match(/^(?:to|cc):.*(?:\r?\n[ \t].*)*/gm) ?? []).join(
+			"\n",
+		);
+		if (hit(to)) return true;
 	}
-	return steps;
+	return false;
 }
 
 /**
- * 收件箱里「某个地址的邮件」列表（只读）：
- * `SELECT INBOX → UID SEARCH (FROM 地址 / 域名) → UID FETCH (BODY.PEEK[HEADER.FIELDS ...])`。
- * - 地址一条都没命中时按域名再试，再不行就扫最近 90 天的信头逐封核对兜底；
- * - `includeRecipients` 时额外打开「已发送」文件夹查 `TO 地址`（我发给他的邮件在那儿）；
+ * 收件箱里「某个地址最近几天的邮件」列表（只读）：
+ * `SELECT INBOX → UID SEARCH SINCE <N 天前> → UID FETCH (BODY.PEEK[HEADER.FIELDS ...])`，
+ * 拿回信头后**在本地按 From / To / Cc 过滤**（不依赖服务端的 FROM/TO 搜索，行为稳定）。
+ * - 默认只看最近 7 天（`INBOX_LOOKBACK_DAYS`），窗口内最多扫 `INBOX_SCAN_LIMIT` 封；
+ * - `includeRecipients` 时把 To/Cc 也算上，并额外打开「已发送」文件夹查我发给他的邮件；
  * - 信头用一条 `UID FETCH a,b,c` 批量取，服务器不认再退回逐封取。
  * 全程只读，不改任何邮件状态。
  */
@@ -536,9 +513,15 @@ export async function searchInboxByAddress(
 	const warnings: string[] = [];
 	let mailboxCount: number | null = null;
 	const limit = Math.max(1, options.limit ?? INBOX_LIST_LIMIT);
+	const lookbackDays = Math.max(
+		1,
+		Math.trunc(options.lookbackDays ?? INBOX_LOOKBACK_DAYS),
+	);
 	const address = (options.address ?? "").trim();
 	const domain = address.split("@")[1]?.trim() ?? "";
 	const includeRecipients = options.includeRecipients === true;
+	const since = new Date(Date.now() - lookbackDays * 24 * 3600 * 1000);
+	const sinceQuery = `UID SEARCH SINCE ${formatImapDate(since)}`;
 
 	/** 批量取信头；批量失败/没解析出内容就退回逐封取。 */
 	const fetchHeaderMap = async (
@@ -574,107 +557,64 @@ export async function searchInboxByAddress(
 		return map;
 	};
 
-	const fetchHeaders = async (
+	/** 读一个文件夹窗口内的信头，按地址过滤后收进 hits（新的在前）。 */
+	const collectFromMailbox = async (
 		mailbox: string,
-		uidsAscending: number[],
+		label: string,
+		match: { matchFrom: boolean; matchTo: boolean },
 	): Promise<void> => {
-		// 传进来的是升序 UID：只留最新的一批，再倒序取（新在前）。
-		const picked =
-			uidsAscending.length > limit
-				? uidsAscending.slice(uidsAscending.length - limit)
-				: uidsAscending;
-		const ordered = [...picked].reverse();
+		let uids: number[];
+		try {
+			const result = await session.command(sinceQuery, "search");
+			uids = parseUidSearch(result.raw);
+			attempts.push({
+				label: `${label} · 最近 ${lookbackDays} 天`,
+				query: sinceQuery,
+				count: uids.length,
+			});
+		} catch (error) {
+			const message = describeImapFailure(error).message;
+			attempts.push({
+				label: `${label} · 最近 ${lookbackDays} 天`,
+				query: sinceQuery,
+				count: 0,
+				error: message,
+			});
+			warnings.push(`${label} 查询失败：${message}`);
+			return;
+		}
+		if (uids.length === 0) return;
+		if (uids.length > INBOX_SCAN_LIMIT) {
+			warnings.push(
+				`${label} 最近 ${lookbackDays} 天有 ${uids.length} 封邮件，只扫最新的 ${INBOX_SCAN_LIMIT} 封`,
+			);
+			uids = uids.slice(uids.length - INBOX_SCAN_LIMIT);
+		}
+		const ordered = [...uids].reverse();
 		const map = await fetchHeaderMap(ordered);
+		let matched = 0;
 		for (const uid of ordered) {
 			const headerRaw = map.get(uid);
 			if (headerRaw === undefined) continue;
+			if (!headerMatchesAddress(headerRaw, address, domain, match)) continue;
 			hits.push({ mailbox, uid, headerRaw });
+			matched += 1;
 		}
-	};
-
-	const runSteps = async (steps: SearchStep[]): Promise<number[]> => {
-		for (const step of steps) {
-			try {
-				const result = await session.command(step.query, "search");
-				const uids = parseUidSearch(result.raw);
-				attempts.push({ label: step.label, query: step.query, count: uids.length });
-				if (uids.length > 0) return uids;
-			} catch (error) {
-				attempts.push({
-					label: step.label,
-					query: step.query,
-					count: 0,
-					error: describeImapFailure(error).message,
-				});
-			}
-		}
-		return [];
+		attempts.push({
+			label: `${label} · 匹配 ${address || domain}`,
+			query: "",
+			count: matched,
+		});
 	};
 
 	try {
 		await openSession(session, transport, config);
 		const selectResult = await session.command("SELECT INBOX", "select");
 		mailboxCount = parseExistsCount(selectResult.raw);
-
-		const inboxUids = await runSteps(
-			searchSteps(
-				"INBOX",
-				address,
-				domain,
-				includeRecipients ? "fromOrTo" : "from",
-			),
-		);
-		if (inboxUids.length > 0) {
-			await fetchHeaders("INBOX", inboxUids);
-		} else {
-			// 服务端 SEARCH 一条都没命中：扫最近 90 天的信头自己核对一遍（有数量上限）。
-			const since = new Date(
-				Date.now() - INBOX_FALLBACK_DAYS * 24 * 3600 * 1000,
-			);
-			const query = `UID SEARCH SINCE ${formatImapDate(since)}`;
-			try {
-				const result = await session.command(query, "search");
-				const recent = parseUidSearch(result.raw);
-				attempts.push({
-					label: `INBOX · 最近 ${INBOX_FALLBACK_DAYS} 天`,
-					query,
-					count: recent.length,
-				});
-				if (recent.length > INBOX_FALLBACK_SCAN_LIMIT) {
-					warnings.push(
-						`INBOX 最近 ${INBOX_FALLBACK_DAYS} 天有 ${recent.length} 封邮件，逐封核对太慢已跳过`,
-					);
-				} else if (recent.length > 0) {
-					const ordered = [...recent].reverse();
-					const map = await fetchHeaderMap(ordered);
-					let matched = 0;
-					for (const uid of ordered) {
-						const headerRaw = map.get(uid);
-						if (headerRaw === undefined) continue;
-						if (
-							headerMatchesAddress(
-								headerRaw,
-								address,
-								domain,
-								includeRecipients,
-							)
-						) {
-							hits.push({ mailbox: "INBOX", uid, headerRaw });
-							matched += 1;
-						}
-					}
-					if (matched > 0) {
-						attempts.push({
-							label: "INBOX · 逐封核对命中",
-							query: "",
-							count: matched,
-						});
-					}
-				}
-			} catch (error) {
-				warnings.push(`兜底扫描失败：${describeImapFailure(error).message}`);
-			}
-		}
+		await collectFromMailbox("INBOX", "INBOX", {
+			matchFrom: true,
+			matchTo: includeRecipients,
+		});
 
 		if (includeRecipients) {
 			try {
@@ -687,12 +627,11 @@ export async function searchInboxByAddress(
 						`SELECT ${quoteImapString(sent.name)}`,
 						"select",
 					);
-					const sentUids = await runSteps(
-						searchSteps(decodeModifiedUtf7(sent.name), address, domain, "to"),
+					await collectFromMailbox(
+						sent.name,
+						decodeModifiedUtf7(sent.name),
+						{ matchFrom: false, matchTo: true },
 					);
-					if (sentUids.length > 0) {
-						await fetchHeaders(sent.name, sentUids);
-					}
 				}
 			} catch (error) {
 				warnings.push(
@@ -704,7 +643,10 @@ export async function searchInboxByAddress(
 	} finally {
 		await transport.close();
 	}
-	return { hits, mailboxCount, attempts, warnings };
+	if (hits.length > limit) {
+		warnings.push(`只显示最新的 ${limit} 封`);
+	}
+	return { hits: hits.slice(0, limit), mailboxCount, attempts, warnings };
 }
 
 /** 从 `UID FETCH` 应答里把每个信头字面量配回 UID（批量取信头用）。 */

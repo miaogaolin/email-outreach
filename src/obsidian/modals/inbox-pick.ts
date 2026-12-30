@@ -257,8 +257,8 @@ export class InboxPickModal extends Modal {
 			const empty = contentEl.createDiv({ cls: "eo-inbox-pick-empty" });
 			const summary =
 				this.mailboxCount === null
-					? "这个地址在 INBOX 里没有查到邮件"
-					: `这个地址在 INBOX 里没有查到邮件（INBOX 共 ${this.mailboxCount} 封）`;
+					? "这个地址在 INBOX 最近 7 天里没有查到邮件"
+					: `这个地址在 INBOX 最近 7 天里没有查到邮件（INBOX 共 ${this.mailboxCount} 封）`;
 			empty.createDiv({ text: summary });
 			if (this.listAttempts.length > 0) {
 				empty.createDiv({
@@ -271,7 +271,7 @@ export class InboxPickModal extends Modal {
 				});
 			}
 			empty.createDiv({
-				text: "提示：勾上「也包含我发给他的邮件」会一并查「已发送」；已归档或在其它文件夹（比如垃圾邮件）里的邮件这里查不到。",
+				text: "提示：只查最近 7 天；勾上「也包含我发给他的邮件」会一并查「已发送」；更早的、已归档或在其它文件夹（比如垃圾邮件）里的邮件查不到。",
 			});
 		}
 		const listEl = contentEl.createDiv({ cls: "eo-inbox-pick-list" });

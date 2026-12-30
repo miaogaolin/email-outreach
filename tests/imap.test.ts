@@ -6,6 +6,7 @@ import {
 	fetchInboxMessages,
 	findSentMailbox,
 	formatImapDate,
+	headerMatchesAddress,
 	imapTestConnection,
 	parseCapabilities,
 	parseExistsCount,
@@ -306,17 +307,21 @@ function headerScript(
 	uid: number,
 	subject: string,
 	from = "cotizaciones@csihonduras.com",
+	to = "sales8@ppemax.com",
 ): string[] {
-	return batchHeaderScript([{ uid, subject, from }]);
+	return batchHeaderScript([{ uid, subject, from, to }]);
 }
 
 /** 一条批量 `UID FETCH a,b,c` 的应答（一个 @OK 结束）。 */
 function batchHeaderScript(
-	items: Array<{ uid: number; subject: string; from?: string }>,
+	items: Array<{ uid: number; subject: string; from?: string; to?: string }>,
 ): string[] {
 	const out: string[] = [];
 	items.forEach((item, index) => {
-		const header = `Subject: ${item.subject}\r\nFrom: ${item.from ?? "cotizaciones@csihonduras.com"}\r\n`;
+		const header =
+			`Subject: ${item.subject}\r\n` +
+			`From: ${item.from ?? "cotizaciones@csihonduras.com"}\r\n` +
+			`To: ${item.to ?? "sales8@ppemax.com"}\r\n`;
 		out.push(
 			`* ${index + 1} FETCH (UID ${item.uid} BODY[HEADER.FIELDS (FROM TO SUBJECT DATE)] {${header.length}}`,
 			`~${header}`,
@@ -327,8 +332,8 @@ function batchHeaderScript(
 	return out;
 }
 
-test("按地址列收件箱邮件：只取信头、新的在前、mailboxCount 来自 EXISTS", async () => {
-	const transport = new ScriptedImapTransport([
+function loginScript(): string[] {
+	return [
 		"* OK IMAP4rev1 ready",
 		"* CAPABILITY IMAP4rev1 ID",
 		"@OK CAPABILITY completed",
@@ -336,36 +341,48 @@ test("按地址列收件箱邮件：只取信头、新的在前、mailboxCount �
 		"* CAPABILITY IMAP4rev1 ID",
 		"@OK CAPABILITY completed",
 		"@OK ID completed",
+	];
+}
+
+test("按地址列最近 7 天的邮件：拉窗口信头本地按 From 过滤、新的在前", async () => {
+	const transport = new ScriptedImapTransport([
+		...loginScript(),
 		"* 2 EXISTS",
 		"@OK SELECT completed",
 		"* SEARCH 42 77",
 		"@OK SEARCH completed",
 		...batchHeaderScript([
-			{ uid: 77, subject: "newer" },
-			{ uid: 42, subject: "older" },
+			{ uid: 77, subject: "newer", from: "cotizaciones@csihonduras.com" },
+			{ uid: 42, subject: "older", from: "news@other.com", to: "sales8@ppemax.com" },
 		]),
 		"@OK LOGOUT completed",
 	]);
 	const result = await searchInboxByAddress(transport, CONFIG, {
 		address: "cotizaciones@csihonduras.com",
 	});
-	assertEqual(
-		result.hits.map((item) => item.uid),
-		[77, 42],
-		"新的在前",
-	);
+	assertEqual(result.hits.map((item) => item.uid), [77], "只留下 From 是那个地址的");
 	assertEqual(result.hits[0]!.mailbox, "INBOX", "记下文件夹");
-	assert(
-		result.hits[0]!.headerRaw.includes("newer"),
-		`取回信头：${result.hits[0]!.headerRaw}`,
-	);
 	assertEqual(result.mailboxCount, 2, "EXISTS 数量");
+	assert(
+		result.attempts.some(
+			(item) => item.label.includes("最近 7 天") && item.count === 2,
+		),
+		`记下窗口大小：${JSON.stringify(result.attempts)}`,
+	);
+	assert(
+		result.attempts.some(
+			(item) => item.label.includes("匹配") && item.count === 1,
+		),
+		`记下命中数：${JSON.stringify(result.attempts)}`,
+	);
 	const commands = transport.commands();
 	assert(
-		commands.some((item) =>
-			item.includes('UID SEARCH FROM "cotizaciones@csihonduras.com"'),
-		),
-		`按 FROM 搜：${commands.join(" | ")}`,
+		commands.some((item) => item.includes("UID SEARCH SINCE ")),
+		`按时间窗拉信头：${commands.join(" | ")}`,
+	);
+	assert(
+		!commands.some((item) => item.includes("UID SEARCH FROM")),
+		`不依赖服务端 FROM 搜索：${commands.join(" | ")}`,
 	);
 	assert(
 		commands.some((item) =>
@@ -373,101 +390,22 @@ test("按地址列收件箱邮件：只取信头、新的在前、mailboxCount �
 				"UID FETCH 77,42 (BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE)])",
 			),
 		),
-		`一条命令批量取信头且用 BODY.PEEK：${commands.join(" | ")}`,
+		`一条命令批量取信头而且用 BODY.PEEK：${commands.join(" | ")}`,
 	);
 	assert(!commands.some((item) => item.includes("STORE")), "全程不发 UID STORE");
 	assert(!commands.some((item) => /BODY\[\]/.test(item)), "不用 BODY[]");
 });
 
-test("地址搜不到时按域名再试", async () => {
+test("勾选「也包含我发给他的邮件」：To 匹配 + 打开已发送文件夹", async () => {
 	const transport = new ScriptedImapTransport([
-		"* OK IMAP4rev1 ready",
-		"* CAPABILITY IMAP4rev1",
-		"@OK CAPABILITY completed",
-		"@OK LOGIN completed",
-		"* CAPABILITY IMAP4rev1",
-		"@OK CAPABILITY completed",
-		"@OK ID completed",
-		"* 10 EXISTS",
-		"@OK SELECT completed",
-		"* SEARCH",
-		"@OK SEARCH completed",
-		"* SEARCH 9",
-		"@OK SEARCH completed",
-		...batchHeaderScript([{ uid: 9, subject: "form" }]),
-		"@OK LOGOUT completed",
-	]);
-	const result = await searchInboxByAddress(transport, CONFIG, {
-		address: "cotizaciones@csihonduras.com",
-	});
-	assertEqual(result.hits.length, 1, "域名查到 1 封");
-	assert(
-		result.attempts.some(
-			(item) => item.count === 0 && item.label.includes("FROM cotizaciones@csihonduras.com"),
-		),
-		`记下空的第一条：${JSON.stringify(result.attempts)}`,
-	);
-	assert(
-		transport
-			.commands()
-			.some((item) => item.includes('UID SEARCH FROM "csihonduras.com"')),
-		"第二条查域名",
-	);
-});
-
-test("服务端搜索全空：兜底扫最近 90 天信头自己核对", async () => {
-	const transport = new ScriptedImapTransport([
-		"* OK IMAP4rev1 ready",
-		"* CAPABILITY IMAP4rev1",
-		"@OK CAPABILITY completed",
-		"@OK LOGIN completed",
-		"* CAPABILITY IMAP4rev1",
-		"@OK CAPABILITY completed",
-		"@OK ID completed",
-		"* 30 EXISTS",
-		"@OK SELECT completed",
-		"* SEARCH",
-		"@OK SEARCH completed",
-		"* SEARCH",
-		"@OK SEARCH completed",
-		"* SEARCH 20 21",
-		"@OK SEARCH completed",
-		...batchHeaderScript([
-			{ uid: 21, subject: "hi from him" },
-			{ uid: 20, subject: "newsletter", from: "news@other.com" },
-		]),
-		"@OK LOGOUT completed",
-	]);
-	const result = await searchInboxByAddress(transport, CONFIG, {
-		address: "cotizaciones@csihonduras.com",
-	});
-	assertEqual(result.hits.length, 1, "只有 From 匹配的那封被收下");
-	assertEqual(result.hits[0]!.uid, 21, "收下的是匹配的 UID");
-	assert(
-		transport
-			.commands()
-			.some((item) => item.includes("UID SEARCH SINCE ")),
-		"兜底用 SINCE 扫",
-	);
-});
-
-test("勾选「也包含我发给他的邮件」会额外查已发送文件夹", async () => {
-	const transport = new ScriptedImapTransport([
-		"* OK IMAP4rev1 ready",
-		"* CAPABILITY IMAP4rev1",
-		"@OK CAPABILITY completed",
-		"@OK LOGIN completed",
-		"* CAPABILITY IMAP4rev1",
-		"@OK CAPABILITY completed",
-		"@OK ID completed",
+		...loginScript(),
 		"* 1 EXISTS",
 		"@OK SELECT completed",
-		"* SEARCH",
+		"* SEARCH 8",
 		"@OK SEARCH completed",
-		"* SEARCH",
-		"@OK SEARCH completed",
-		"* SEARCH",
-		"@OK SEARCH completed",
+		...batchHeaderScript([
+			{ uid: 8, subject: "cc of my mail", from: "sales8@ppemax.com", to: "cotizaciones@csihonduras.com" },
+		]),
 		'* LIST (\\HasNoChildren) "/" "INBOX"',
 		'* LIST (\\HasNoChildren \\Sent) "/" "Sent Messages"',
 		"@OK LIST completed",
@@ -475,45 +413,82 @@ test("勾选「也包含我发给他的邮件」会额外查已发送文件夹",
 		"@OK SELECT completed",
 		"* SEARCH 5",
 		"@OK SEARCH completed",
-		...batchHeaderScript([{ uid: 5, subject: "my outreach" }]),
+		...batchHeaderScript([
+			{ uid: 5, subject: "my outreach", from: "sales8@ppemax.com", to: "cotizaciones@csihonduras.com" },
+		]),
 		"@OK LOGOUT completed",
 	]);
 	const result = await searchInboxByAddress(transport, CONFIG, {
 		address: "cotizaciones@csihonduras.com",
 		includeRecipients: true,
 	});
-	assertEqual(result.hits.length, 1, "已发送里命中 1 封");
-	assertEqual(result.hits[0]!.mailbox, "Sent Messages", "记下命中文件夹");
+	assertEqual(result.hits.length, 2, "INBOX 里 To 命中的 + 已发送里的各 1 封");
+	assertEqual(
+		result.hits.map((item) => item.mailbox),
+		["INBOX", "Sent Messages"],
+		"两封分别来自 INBOX 与已发送",
+	);
 	const commands = transport.commands();
 	assert(
-		commands.some(
-			(item) =>
-				item.includes('UID SEARCH OR FROM "cotizaciones@csihonduras.com" TO') ||
-				item.includes('UID SEARCH FROM "cotizaciones@csihonduras.com"'),
-		),
-		`INBOX 查往来：${commands.join(" | ")}`,
-	);
-	assert(
 		commands.some((item) => item.includes('SELECT "Sent Messages"')),
-		"打开了已发送",
+		`打开了已发送：${commands.join(" | ")}`,
 	);
 	assert(
-		commands.some(
-			(item) => item.includes('UID SEARCH TO "cotizaciones@csihonduras.com"'),
-		),
-		`已发送里按 TO 搜：${commands.join(" | ")}`,
+		!commands.some((item) => item.includes("UID SEARCH TO")),
+		`不依赖服务端 TO 搜索：${commands.join(" | ")}`,
+	);
+});
+
+test("不勾「也包含我发给他的邮件」时 To 命中的不算", async () => {
+	const transport = new ScriptedImapTransport([
+		...loginScript(),
+		"* 1 EXISTS",
+		"@OK SELECT completed",
+		"* SEARCH 8",
+		"@OK SEARCH completed",
+		...batchHeaderScript([
+			{ uid: 8, subject: "cc of my mail", from: "sales8@ppemax.com", to: "cotizaciones@csihonduras.com" },
+		]),
+		"@OK LOGOUT completed",
+	]);
+	const result = await searchInboxByAddress(transport, CONFIG, {
+		address: "cotizaciones@csihonduras.com",
+	});
+	assertEqual(result.hits.length, 0, "只看 From，To 命中的不收");
+	assert(
+		!transport.commands().some((item) => item.includes("LIST")),
+		"没勾就不查已发送",
+	);
+});
+
+test("列表上限：命中超过 limit 只留最新的一批", async () => {
+	const transport = new ScriptedImapTransport([
+		...loginScript(),
+		"* 3 EXISTS",
+		"@OK SELECT completed",
+		"* SEARCH 1 2 3",
+		"@OK SEARCH completed",
+		...batchHeaderScript([
+			{ uid: 3, subject: "c" },
+			{ uid: 2, subject: "b" },
+			{ uid: 1, subject: "a" },
+		]),
+		"@OK LOGOUT completed",
+	]);
+	const result = await searchInboxByAddress(transport, CONFIG, {
+		address: "cotizaciones@csihonduras.com",
+		limit: 2,
+	});
+	assertEqual(result.hits.map((item) => item.uid), [3, 2], "只留最新两封");
+	assert(
+		result.warnings.some((item) => item.includes("只显示最新的 2 封")),
+		`给出截断提示：${result.warnings.join(" | ")}`,
 	);
 });
 
 test("批量取信头失败时退回逐封取", async () => {
 	const transport = new ScriptedImapTransport([
-		"* OK IMAP4rev1 ready",
-		"* CAPABILITY IMAP4rev1",
-		"@OK CAPABILITY completed",
-		"@OK LOGIN completed",
-		"* CAPABILITY IMAP4rev1",
-		"@OK CAPABILITY completed",
-		"@OK ID completed",
+		...loginScript(),
 		"* 2 EXISTS",
 		"@OK SELECT completed",
 		"* SEARCH 4 5",
@@ -535,42 +510,9 @@ test("批量取信头失败时退回逐封取", async () => {
 	);
 });
 
-test("最新 N 封上限：只取最新两个 UID 的信头", async () => {
-	const transport = new ScriptedImapTransport([
-		"* OK IMAP4rev1 ready",
-		"* CAPABILITY IMAP4rev1",
-		"@OK CAPABILITY completed",
-		"@OK LOGIN completed",
-		"* CAPABILITY IMAP4rev1",
-		"@OK CAPABILITY completed",
-		"@OK ID completed",
-		"* 5 EXISTS",
-		"@OK SELECT completed",
-		"* SEARCH 1 2 3 4 5",
-		"@OK SEARCH completed",
-		...batchHeaderScript([
-			{ uid: 5, subject: "S: 5" },
-			{ uid: 4, subject: "S: 4" },
-		]),
-		"@OK LOGOUT completed",
-	]);
-	const result = await searchInboxByAddress(transport, CONFIG, {
-		address: "cotizaciones@csihonduras.com",
-		limit: 2,
-	});
-	assertEqual(result.hits.map((item) => item.uid), [5, 4], "只留最新两个");
-	assert(!transport.commands().some((item) => item.includes("UID FETCH 1 ")), "老邮件不取信头");
-});
-
 test("按 UID 取整封邮件（BODY.PEEK[]，可指定文件夹）", async () => {
 	const transport = new ScriptedImapTransport([
-		"* OK IMAP4rev1 ready",
-		"* CAPABILITY IMAP4rev1",
-		"@OK CAPABILITY completed",
-		"@OK LOGIN completed",
-		"* CAPABILITY IMAP4rev1",
-		"@OK CAPABILITY completed",
-		"@OK ID completed",
+		...loginScript(),
 		"* 1 EXISTS",
 		"@OK SELECT completed",
 		"* 1 FETCH (UID 77 BODY[] {9}",
@@ -593,7 +535,7 @@ test("按 UID 取整封邮件（BODY.PEEK[]，可指定文件夹）", async () =
 	assert(!commands.some((item) => item.includes("STORE")), "全程不发 UID STORE");
 });
 
-test("文件夹列表解析：\Sent 标记与中文文件夹名", () => {
+test("文件夹列表解析与地址匹配", () => {
 	assertEqual(decodeModifiedUtf7("&XfJT0ZAB-"), "已发送", "modified UTF-7 解码");
 	assertEqual(decodeModifiedUtf7("INBOX"), "INBOX", "纯 ASCII 原样");
 	const list = parseMailboxList(
@@ -608,4 +550,31 @@ test("文件夹列表解析：\Sent 标记与中文文件夹名", () => {
 	assertEqual(findSentMailbox(flagged)?.name, "Outbox-Custom", "优先用 \\Sent 标记");
 	assertEqual(parseExistsCount("* 123 EXISTS\r\n"), 123, "EXISTS 数量");
 	assertEqual(parseExistsCount("* OK done\r\n"), null, "没有 EXISTS 返回 null");
+
+	const header = "From: Zhang <zhang@csihonduras.com>\r\nTo: sales8@ppemax.com\r\n";
+	assertEqual(
+		headerMatchesAddress(header, "cotizaciones@csihonduras.com", "csihonduras.com", {
+			matchFrom: true,
+			matchTo: false,
+		}),
+		true,
+		"同域名算命中 From",
+	);
+	const outbound = "From: sales8@ppemax.com\r\nTo: cotizaciones@csihonduras.com\r\n";
+	assertEqual(
+		headerMatchesAddress(outbound, "cotizaciones@csihonduras.com", "csihonduras.com", {
+			matchFrom: true,
+			matchTo: false,
+		}),
+		false,
+		"只看 From 时不认 To",
+	);
+	assertEqual(
+		headerMatchesAddress(outbound, "cotizaciones@csihonduras.com", "csihonduras.com", {
+			matchFrom: false,
+			matchTo: true,
+		}),
+		true,
+		"已发送里看 To",
+	);
 });

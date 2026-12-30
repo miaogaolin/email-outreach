@@ -1134,9 +1134,6 @@ export default class EmailOutreachPlugin
 						};
 					}
 					const warnings = [...result.warnings];
-					if (result.hits.length >= INBOX_LIST_LIMIT) {
-						warnings.push(`只显示最新的 ${INBOX_LIST_LIMIT} 封`);
-					}
 					return {
 						messages: result.hits.map((item) => ({
 							mailbox: item.mailbox,
