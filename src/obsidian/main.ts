@@ -24,11 +24,13 @@ import type { AILogEntry } from "../core/ai-log";
 import { buildAttachmentCatalog } from "../core/attachments";
 import { normalizeTableColumnWidths } from "../core/column-widths";
 import {
+	ccEmailsForPrimary,
 	describeContactReachCounts,
 	findContactByEmail,
 	invalidStatusOf,
 	isDepartedContact,
 	parseContacts,
+	selectPrimaryAndCcEmails,
 	usableChannels,
 	usableEmails,
 } from "../core/contact-parser";
@@ -78,6 +80,7 @@ import {
 	findChannelGreeting,
 	parseChannelGreetings,
 } from "../core/channel-greeting";
+import { companyEmailDomainFromFrontmatter } from "../core/website";
 import {
 	CONTACT_SEARCH_SYSTEM_PROMPT,
 	DEFAULT_CONTACT_SEARCH_GUIDE,
@@ -492,6 +495,8 @@ export default class EmailOutreachPlugin
 				this.invalidIndex.readStatusFromFile(customerPath, email),
 			isDepartedRecipient: (customerPath, email, contactRaw) =>
 				this.isDepartedRecipient(customerPath, email, contactRaw),
+			ccEmailsFor: (customerPath, email, contactRaw) =>
+				this.ccEmailsForCustomerPath(customerPath, email, contactRaw),
 			markInvalidEmail: (customerPath, email, kind) =>
 				this.markEmailInvalid(customerPath, email, kind),
 			notify: (message, timeout) => new Notice(message, timeout),
@@ -2132,10 +2137,17 @@ export default class EmailOutreachPlugin
 		const contacts = allContacts.filter(
 			(contact) => !isDepartedContact(contact),
 		);
+		const companyDomain = companyEmailDomainFromFrontmatter(customer.fm);
 		const validationContext = {
 			contactIds: new Set(contacts.map((contact) => contact.id)),
 			contactEmails: new Map(
-				contacts.map((contact) => [contact.id, usableEmails(contact)]),
+				contacts.map((contact) => {
+					const plan = selectPrimaryAndCcEmails(contact, companyDomain);
+					const ordered = plan.primary
+						? [plan.primary, ...plan.cc]
+						: usableEmails(contact);
+					return [contact.id, ordered];
+				}),
 			),
 			maxBodyChars: 8000,
 		};
@@ -2241,7 +2253,7 @@ export default class EmailOutreachPlugin
 			language: draft.language,
 			languageLabel: languageLabel(draft.language),
 			contact: focusContact.raw,
-			email: usableEmails(focusContact)[0]!,
+			email: selectPrimaryAndCcEmails(focusContact, companyDomain).primary,
 			suggestedTime: plan.suggestedTime,
 			timezone: plan.timezone,
 			timeReason: plan.timeReason,
@@ -2667,6 +2679,34 @@ export default class EmailOutreachPlugin
 		} catch (error) {
 			console.error("[email-outreach] 读取联系人离职状态失败", customerPath, error);
 			return false;
+		}
+	}
+
+	/** 读客户笔记取该联系人的抄送邮箱（主收件人之外的可用邮箱）。 */
+	private async ccEmailsForCustomerPath(
+		customerPath: string,
+		email: string,
+		contactRaw: string,
+	): Promise<string[]> {
+		const content = await this.adapter.read(customerPath);
+		const contact = findContactByEmail(
+			parseContacts(content).contacts,
+			email,
+			contactRaw,
+		);
+		return contact ? ccEmailsForPrimary(contact, email) : [];
+	}
+
+	/** 审核弹窗只读展示：该邮件当前会抄送哪些邮箱。 */
+	async ccEmailsForRow(row: EmailRow): Promise<string[]> {
+		try {
+			const customer = await this.resolveCustomer(row.filePath, row.customerLink);
+			if (!customer) return [];
+			const contact = await this.loadContactForRow(customer, row);
+			return contact ? ccEmailsForPrimary(contact, row.record.email) : [];
+		} catch (error) {
+			console.error("[email-outreach] 读取抄送邮箱失败", row.filePath, error);
+			return [];
 		}
 	}
 

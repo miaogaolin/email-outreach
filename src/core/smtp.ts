@@ -90,12 +90,15 @@ export class SmtpError extends Error {
 	readonly response: string;
 	/** true = 重试也没用（5xx / 配置错误）；false = 可重试（4xx / 网络）。 */
 	readonly permanent: boolean;
+	/** rcpt 阶段被拒的具体收件人地址；其它阶段为 null。 */
+	readonly recipient: string | null;
 
 	constructor(
 		stage: SmtpStage,
 		code: number | null,
 		response: string,
 		permanent: boolean,
+		recipient: string | null = null,
 	) {
 		super(`SMTP ${stage} 失败${code ? `（${code}）` : ""}：${response}`);
 		this.name = "SmtpError";
@@ -103,6 +106,7 @@ export class SmtpError extends Error {
 		this.code = code;
 		this.response = response;
 		this.permanent = permanent;
+		this.recipient = recipient;
 	}
 }
 
@@ -179,9 +183,19 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
 	});
 }
 
-function errorFromReply(stage: SmtpStage, reply: SmtpReply): SmtpError {
+function errorFromReply(
+	stage: SmtpStage,
+	reply: SmtpReply,
+	recipient?: string,
+): SmtpError {
 	const permanent = reply.code <= 0 || reply.code >= 500;
-	return new SmtpError(stage, reply.code || null, reply.text, permanent);
+	return new SmtpError(
+		stage,
+		reply.code || null,
+		reply.text,
+		permanent,
+		recipient ?? null,
+	);
 }
 
 function uniqueRecipients(recipients: string[]): string[] {
@@ -242,11 +256,12 @@ class SmtpSession {
 	private async command(
 		line: string,
 		expected: number[] | null,
+		recipient?: string,
 	): Promise<SmtpReply> {
 		await this.writeLine(line);
 		const reply = await this.readReply();
 		if (expected && expected.length > 0 && !expected.includes(reply.code)) {
-			throw errorFromReply(this.stageForCommand(line), reply);
+			throw errorFromReply(this.stageForCommand(line), reply, recipient);
 		}
 		return reply;
 	}
@@ -398,7 +413,7 @@ class SmtpSession {
 	}
 
 	async rcptTo(recipient: string): Promise<void> {
-		await this.command(`RCPT TO:<${recipient}>`, [250, 251]);
+		await this.command(`RCPT TO:<${recipient}>`, [250, 251], recipient);
 	}
 
 	async data(message: string): Promise<SmtpReply> {

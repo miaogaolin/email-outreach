@@ -18,6 +18,7 @@ export interface SendLogEntry {
 	filePath: string;
 	emailId: string;
 	to: string[];
+	cc: string[];
 	attachmentCount: number;
 	/** 被丢弃的附件 / 正文图片原因。 */
 	warnings: string[];
@@ -79,6 +80,7 @@ export function parseSendLog(raw: string): SendLogEntry[] {
 			filePath: asString(record.filePath),
 			emailId: asString(record.emailId),
 			to: asStringArray(record.to),
+			cc: asStringArray(record.cc),
 			attachmentCount: asNumber(record.attachmentCount),
 			warnings: asStringArray(record.warnings),
 			ok: record.ok === true,

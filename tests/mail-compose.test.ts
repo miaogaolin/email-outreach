@@ -245,3 +245,33 @@ test("正文里的 ![[非图片]] 与找不到的 [[链接]] 都记 warning，�
 	assert(!result.textBody.includes("![[") && !result.textBody.includes("[[缺失"), "纯文本去掉双链语法");
 	assert(result.textBody.includes("附件/目录.pdf"), "非图片嵌入在纯文本里保留文字");
 });
+
+test("抄送地址校验、去重并排除主收件人", () => {
+	const result = composeMail({
+		record: record(),
+		cc: [
+			"fredy@example.com",
+			"boss@acme.com",
+			"BOSS@acme.com",
+			"Sales <sales@acme.com>",
+		],
+	});
+	assert(result.ok, "应该成功");
+	if (!result.ok) return;
+	assertEqual(result.to, ["fredy@example.com"], "主收件人不变");
+	assertEqual(
+		result.cc,
+		["boss@acme.com", "sales@acme.com"],
+		"去重、去主收件人并归一地址",
+	);
+});
+
+test("抄送地址格式非法时整封拒发", () => {
+	const result = composeMail({
+		record: record(),
+		cc: ["ok@acme.com", "not-an-email"],
+	});
+	assert(!result.ok, "不允许静默丢弃非法抄送地址");
+	if (result.ok) return;
+	assert(result.reason.includes("抄送邮箱格式无效"), "原因说明清楚");
+});

@@ -217,6 +217,36 @@ test("收件人被拒 421 判为可重试", async () => {
 	assertEqual(failure.permanent, false, "4xx 可重试");
 });
 
+test("rcpt 阶段失败时错误里带出被拒的收件人", async () => {
+	const transport = new ScriptedTransport([
+		"220 ready",
+		PLAIN_CAPS,
+		"220 go ahead",
+		PLAIN_CAPS,
+		"235 ok",
+		"250 ok",
+		"250 ok",
+		"550 5.1.1 User unknown",
+	]);
+	let captured: unknown = null;
+	try {
+		await sendMail(transport, {
+			config: config(),
+			envelope: {
+				from: "zoe@example.com",
+				recipients: ["a@b.com", "bad@b.com"],
+			},
+			message: MESSAGE,
+		});
+	} catch (error) {
+		captured = error;
+	}
+	const error = captured instanceof SmtpError ? captured : null;
+	assert(error !== null, "抛出 SmtpError");
+	assertEqual(error?.recipient, "bad@b.com", "记录真正被拒的收件人");
+	assertEqual(error?.stage, "rcpt", "阶段 rcpt");
+});
+
 test("EHLO 被拒时降级 HELO", async () => {
 	const transport = new ScriptedTransport([
 		"220 ready",

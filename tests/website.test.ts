@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+	companyEmailDomainFromFrontmatter,
 	isWebsiteProperty,
 	parseWebsiteValue,
 } from "../src/core/website";
@@ -51,6 +52,26 @@ test("非网址值按普通文本处理", () => {
 
 test("邮箱里的点号不会被误判成官网", () => {
 	assertEqual(parseWebsiteValue("a@b.com"), null, "带 @ 且无协议");
+});
+
+test("从官网 frontmatter 取公司邮箱域名", () => {
+	assertEqual(
+		companyEmailDomainFromFrontmatter({ 官网: "https://www.1000bulbs.com/" }),
+		"1000bulbs.com",
+		"去协议、www 与路径",
+	);
+	assertEqual(
+		companyEmailDomainFromFrontmatter({ Website: "acme-gloves.com" }),
+		"acme-gloves.com",
+		"裸域名",
+	);
+	assertEqual(
+		companyEmailDomainFromFrontmatter({ 网址: "https://cbk.pe:8443/x" }),
+		"cbk.pe",
+		"去端口",
+	);
+	assertEqual(companyEmailDomainFromFrontmatter({}), "", "没有官网");
+	assertEqual(companyEmailDomainFromFrontmatter(null), "", "空 frontmatter");
 });
 
 test("工作台和 Bases 两个列表都渲染官网单元格", () => {

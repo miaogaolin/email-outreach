@@ -83,3 +83,20 @@ export function findWebsiteInFrontmatter(
 	}
 	return "";
 }
+
+/**
+ * 客户官网域名（小写、去前导 `www.`、去端口/路径），用于判断公司邮箱后缀。
+ * 没有官网或地址解析不了时返回空串，由调用方回退。
+ */
+export function companyEmailDomainFromFrontmatter(
+	frontmatter: Record<string, unknown> | null | undefined,
+): string {
+	const href = findWebsiteInFrontmatter(frontmatter);
+	if (!href) return "";
+	try {
+		const host = new URL(href).hostname.toLowerCase();
+		return host.replace(/^www\./, "").replace(/\.$/, "");
+	} catch {
+		return "";
+	}
+}

@@ -41,6 +41,7 @@ import {
 import {
 	describeSmtpFailure,
 	sendMail,
+	SmtpError,
 	testSmtpConnection,
 	type SmtpConfig,
 } from "../core/smtp";
@@ -83,6 +84,12 @@ export interface MailSenderHost {
 		email: string,
 		contactRaw: string,
 	): Promise<boolean>;
+	/** 该联系人名下除主收件人外的其余可用邮箱（抄送名单）；读取客户笔记失败时抛错。 */
+	ccEmailsFor(
+		customerPath: string,
+		email: string,
+		contactRaw: string,
+	): Promise<string[]>;
 	/** 硬退信后给客户笔记的该邮箱行加 `#联系状态/<失效>` 标签。 */
 	markInvalidEmail(
 		customerPath: string,
@@ -201,6 +208,7 @@ export class MailSender {
 		const startedAt = Date.now();
 		// 硬退信后要回写客户笔记，提前把客户路径记下来供 catch 用。
 		let customerPath: string | null = null;
+		const preWarnings: string[] = [];
 		try {
 			// 1. 以文件为准重新解析，别信列表快照。
 			const content = await this.host.adapter.read(row.filePath);
@@ -258,8 +266,27 @@ export class MailSender {
 			}
 
 			// 3. 组装内容（附件、正文图片、签名都在这里处理与校验）。
+			let cc: string[] = [];
+			if (customerPath) {
+				try {
+					cc = await this.host.ccEmailsFor(
+						customerPath,
+						record.email,
+						record.contact,
+					);
+				} catch (error) {
+					const message = `读取抄送邮箱失败，按无抄送发送：${
+						error instanceof Error ? error.message : String(error)
+					}`;
+					preWarnings.push(message);
+					cc = [];
+				}
+			} else {
+				preWarnings.push("找不到客户笔记，未抄送该联系人其余邮箱");
+			}
 			const draft = composeMail({
 				record,
+				cc,
 				resolveImagePath: (target) =>
 					this.host.adapter.resolveLinkPath(target, row.filePath),
 				statFile: (path) => this.host.adapter.fileSize(path),
@@ -269,9 +296,10 @@ export class MailSender {
 				return await this.fail(row, trigger, "compose", startedAt, {
 					reason: draft.reason,
 					permanent: true,
+					cc,
 				});
 			}
-			for (const warning of draft.warnings) {
+			for (const warning of [...preWarnings, ...draft.warnings]) {
 				console.warn("[email-outreach] 发送提醒", warning);
 			}
 
@@ -300,6 +328,7 @@ export class MailSender {
 					email: fromEmail,
 				},
 				to: draft.to,
+				cc: draft.cc,
 				replyTo: settings.smtpReplyTo.trim() || null,
 				subject: draft.subject,
 				text: draft.textBody,
@@ -313,7 +342,7 @@ export class MailSender {
 				config,
 				envelope: {
 					from: fromEmail,
-					recipients: draft.to,
+					recipients: [...draft.to, ...draft.cc],
 				},
 				message,
 			});
@@ -327,8 +356,9 @@ export class MailSender {
 				filePath: row.filePath,
 				emailId,
 				to: draft.to,
+				cc: draft.cc,
 				attachmentCount: draft.attachments.length + draft.inlineImages.length,
-				warnings: draft.warnings,
+				warnings: [...preWarnings, ...draft.warnings],
 				ok: true,
 				stage: null,
 				reply: result.reply.text,
@@ -340,11 +370,15 @@ export class MailSender {
 		} catch (error) {
 			const failure = describeSmtpFailure(error);
 			console.error("[email-outreach] 发送邮件失败", row.filePath, error);
-			const bounce = hardBounceOf(error, row.record.email);
+			const bounceEmail =
+				error instanceof SmtpError && error.recipient
+					? error.recipient
+					: row.record.email;
+			const bounce = hardBounceOf(error, bounceEmail);
 			if (bounce && customerPath) {
 				await this.recordHardBounce(
 					customerPath,
-					row.record.email,
+					bounceEmail,
 					bounce.status,
 					bounce.reply,
 				);
@@ -397,7 +431,7 @@ export class MailSender {
 		trigger: SendTrigger,
 		stage: string,
 		startedAt: number,
-		detail: { reason: string; permanent: boolean },
+		detail: { reason: string; permanent: boolean; cc?: string[] },
 	): Promise<SendOutcome> {
 		this.registerFailure(row.key, detail.permanent, detail.reason);
 		await this.appendLog({
@@ -406,6 +440,7 @@ export class MailSender {
 			filePath: row.filePath,
 			emailId: row.record.id,
 			to: [row.record.email],
+			cc: detail.cc ?? [],
 			attachmentCount: 0,
 			warnings: [],
 			ok: false,
@@ -634,6 +669,7 @@ export class MailSender {
 				filePath: "",
 				emailId: "",
 				to: [fromEmail],
+				cc: [],
 				attachmentCount: draft.attachments.length + draft.inlineImages.length,
 				warnings: draft.warnings,
 				ok: true,
@@ -651,6 +687,7 @@ export class MailSender {
 				filePath: "",
 				emailId: "",
 				to: [fromEmail],
+				cc: [],
 				attachmentCount: 0,
 				warnings: [],
 				ok: false,

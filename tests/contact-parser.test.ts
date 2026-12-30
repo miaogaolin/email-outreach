@@ -14,6 +14,9 @@ import {
 	usableEmails,
 	usableLinks,
 	usablePhones,
+	ccEmailsForPrimary,
+	emailMatchesCompanyDomain,
+	selectPrimaryAndCcEmails,
 	extractContactSection,
 	findContactByEmail,
 	statusOf,
@@ -660,4 +663,84 @@ test("按邮箱 / WhatsApp / 领英统计触达人数，并为 0 的渠道省略
 		["WhatsApp 联系：1 人"],
 		"只显示非 0 渠道",
 	);
+});
+
+test("主收件人优先取公司后缀邮箱，其余可用邮箱抄送", () => {
+	const parsed = parseContacts(`## Contact
+- Alice
+	- alice@gmail.com
+	- alice@acme.com
+	- sales@mail.acme.com
+	- ALICE@gmail.com
+`);
+	const contact = parsed.contacts[0]!;
+	assertEqual(
+		selectPrimaryAndCcEmails(contact, "www.acme.com"),
+		{
+			primary: "alice@acme.com",
+			cc: ["alice@gmail.com", "sales@mail.acme.com"],
+		},
+		"公司后缀优先 + 顺序保留 + 去重",
+	);
+	assertEqual(
+		selectPrimaryAndCcEmails(contact, ""),
+		{
+			primary: "alice@gmail.com",
+			cc: ["alice@acme.com", "sales@mail.acme.com"],
+		},
+		"没有官网时退回第一个可用邮箱",
+	);
+	assertEqual(
+		selectPrimaryAndCcEmails(contact, "other.com").primary,
+		"alice@gmail.com",
+		"没有匹配时退回第一个",
+	);
+	assertEqual(
+		ccEmailsForPrimary(contact, "alice@acme.com"),
+		["alice@gmail.com", "sales@mail.acme.com"],
+		"按主收件人取抄送",
+	);
+});
+
+test("失效邮箱不参与主收件人与抄送；单邮箱无抄送", () => {
+	const parsed = parseContacts(`## Contact
+- Bob
+	- bob@gmail.com
+	- bob@acme.com #联系状态/失效
+	- bob2@acme.com
+- Carol
+	- carol@acme.com
+- Dave 离职
+	- dave@acme.com
+`);
+	const [bob, carol, dave] = parsed.contacts;
+	assertEqual(
+		selectPrimaryAndCcEmails(bob!, "acme.com"),
+		{ primary: "bob2@acme.com", cc: ["bob@gmail.com"] },
+		"失效邮箱被排除",
+	);
+	assertEqual(
+		selectPrimaryAndCcEmails(carol!, "acme.com"),
+		{ primary: "carol@acme.com", cc: [] },
+		"单邮箱没有抄送",
+	);
+	assertEqual(
+		selectPrimaryAndCcEmails(dave!, "acme.com"),
+		{ primary: "", cc: [] },
+		"离职联系人没有可用邮箱",
+	);
+});
+
+test("公司域名匹配支持子域且不区分大小写", () => {
+	assert(emailMatchesCompanyDomain("a@acme.com", "ACME.com"), "同域");
+	assert(
+		emailMatchesCompanyDomain("a@mail.acme.com", "acme.com"),
+		"邮箱域名是官网子域",
+	);
+	assert(
+		emailMatchesCompanyDomain("a@acme.com", "sales.acme.com"),
+		"官网是子域时邮箱用主域",
+	);
+	assert(!emailMatchesCompanyDomain("a@gmail.com", "acme.com"), "不匹配");
+	assert(!emailMatchesCompanyDomain("a@notacme.com", "acme.com"), "后缀边界");
 });

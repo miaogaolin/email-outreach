@@ -31,6 +31,7 @@ const filenames_1 = require("src/core/filenames.ts");
 const language_1 = require("src/core/language.ts");
 const channel_labels_1 = require("src/core/channel-labels.ts");
 const channel_greeting_1 = require("src/core/channel-greeting.ts");
+const website_1 = require("src/core/website.ts");
 const prompt_1 = require("src/core/prompt.ts");
 const reminder_1 = require("src/core/reminder.ts");
 const run_status_1 = require("src/core/run-status.ts");
@@ -285,6 +286,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             },
             invalidStatusOf: (customerPath, email) => this.invalidIndex.readStatusFromFile(customerPath, email),
             isDepartedRecipient: (customerPath, email, contactRaw) => this.isDepartedRecipient(customerPath, email, contactRaw),
+            ccEmailsFor: (customerPath, email, contactRaw) => this.ccEmailsForCustomerPath(customerPath, email, contactRaw),
             markInvalidEmail: (customerPath, email, kind) => this.markEmailInvalid(customerPath, email, kind),
             notify: (message, timeout) => new obsidian_1.Notice(message, timeout),
             onFinished: () => {
@@ -1748,9 +1750,16 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         }
         // 已离职联系人不出现在提示词和校验上下文里。
         const contacts = allContacts.filter((contact) => !(0, contact_parser_1.isDepartedContact)(contact));
+        const companyDomain = (0, website_1.companyEmailDomainFromFrontmatter)(customer.fm);
         const validationContext = {
             contactIds: new Set(contacts.map((contact) => contact.id)),
-            contactEmails: new Map(contacts.map((contact) => [contact.id, (0, contact_parser_1.usableEmails)(contact)])),
+            contactEmails: new Map(contacts.map((contact) => {
+                const plan = (0, contact_parser_1.selectPrimaryAndCcEmails)(contact, companyDomain);
+                const ordered = plan.primary
+                    ? [plan.primary, ...plan.cc]
+                    : (0, contact_parser_1.usableEmails)(contact);
+                return [contact.id, ordered];
+            })),
             maxBodyChars: 8000,
         };
         const promptCustomer = {
@@ -1829,7 +1838,7 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
             language: draft.language,
             languageLabel: (0, language_1.languageLabel)(draft.language),
             contact: focusContact.raw,
-            email: (0, contact_parser_1.usableEmails)(focusContact)[0],
+            email: (0, contact_parser_1.selectPrimaryAndCcEmails)(focusContact, companyDomain).primary,
             suggestedTime: plan.suggestedTime,
             timezone: plan.timezone,
             timeReason: plan.timeReason,
@@ -2173,6 +2182,26 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
         catch (error) {
             console.error("[email-outreach] 读取联系人离职状态失败", customerPath, error);
             return false;
+        }
+    }
+    /** 读客户笔记取该联系人的抄送邮箱（主收件人之外的可用邮箱）。 */
+    async ccEmailsForCustomerPath(customerPath, email, contactRaw) {
+        const content = await this.adapter.read(customerPath);
+        const contact = (0, contact_parser_1.findContactByEmail)((0, contact_parser_1.parseContacts)(content).contacts, email, contactRaw);
+        return contact ? (0, contact_parser_1.ccEmailsForPrimary)(contact, email) : [];
+    }
+    /** 审核弹窗只读展示：该邮件当前会抄送哪些邮箱。 */
+    async ccEmailsForRow(row) {
+        try {
+            const customer = await this.resolveCustomer(row.filePath, row.customerLink);
+            if (!customer)
+                return [];
+            const contact = await this.loadContactForRow(customer, row);
+            return contact ? (0, contact_parser_1.ccEmailsForPrimary)(contact, row.record.email) : [];
+        }
+        catch (error) {
+            console.error("[email-outreach] 读取抄送邮箱失败", row.filePath, error);
+            return [];
         }
     }
     /** 失效状态（未标记或有效沟通返回 null）；列表徒标与统计用索引，不读盘。 */
@@ -7174,6 +7203,9 @@ exports.parseContacts = parseContacts;
 exports.isDepartedContact = isDepartedContact;
 exports.contactsWithEmail = contactsWithEmail;
 exports.usableEmails = usableEmails;
+exports.emailMatchesCompanyDomain = emailMatchesCompanyDomain;
+exports.selectPrimaryAndCcEmails = selectPrimaryAndCcEmails;
+exports.ccEmailsForPrimary = ccEmailsForPrimary;
 exports.statusOf = statusOf;
 exports.emailStatusOf = emailStatusOf;
 exports.usablePhones = usablePhones;
@@ -7812,6 +7844,62 @@ function usableEmails(contact) {
         .filter((mark) => mark.kind === "email" && (0, contact_status_1.isInvalidStatus)(mark.status))
         .map((mark) => mark.value));
     return contact.emails.filter((address) => !blocked.has((0, contact_status_1.normalizeEmailAddress)(address)));
+}
+function emailDomainOf(address) {
+    const at = address.lastIndexOf("@");
+    return at < 0 ? "" : address.slice(at + 1).trim().toLowerCase();
+}
+/** 邮箱域名与公司域名相同，或互为点号边界的子域（不区分大小写）。 */
+function emailMatchesCompanyDomain(email, companyDomain) {
+    const emailDomain = emailDomainOf(email);
+    const domain = companyDomain
+        .trim()
+        .toLowerCase()
+        .replace(/^www\./, "")
+        .replace(/\.$/, "");
+    if (!emailDomain || !domain)
+        return false;
+    return (emailDomain === domain ||
+        emailDomain.endsWith(`.${domain}`) ||
+        domain.endsWith(`.${emailDomain}`));
+}
+function dedupeEmails(emails) {
+    const seen = new Set();
+    const out = [];
+    for (const raw of emails) {
+        const address = raw.trim();
+        if (!address)
+            continue;
+        const key = address.toLowerCase();
+        if (seen.has(key))
+            continue;
+        seen.add(key);
+        out.push(address);
+    }
+    return out;
+}
+/**
+ * 主收件人 + 抄送名单：
+ * - 主收件人取第一个域名匹配公司官网域名的可用邮箱，没有官网或无匹配时退回第一个可用邮箱；
+ * - 其余可用邮箱按原顺序、不区分大小写去重后全部抄送。
+ */
+function selectPrimaryAndCcEmails(contact, companyDomain) {
+    const usable = dedupeEmails(usableEmails(contact));
+    if (usable.length === 0)
+        return { primary: "", cc: [] };
+    const domain = (companyDomain !== null && companyDomain !== void 0 ? companyDomain : "").trim();
+    const matched = domain
+        ? usable.find((address) => emailMatchesCompanyDomain(address, domain))
+        : undefined;
+    const primary = matched !== null && matched !== void 0 ? matched : usable[0];
+    const cc = usable.filter((address) => address.toLowerCase() !== primary.toLowerCase());
+    return { primary, cc };
+}
+/** 某联系人除主收件人外的其余可用邮箱（抄送名单）。 */
+function ccEmailsForPrimary(contact, primaryEmail) {
+    const usable = dedupeEmails(usableEmails(contact));
+    const key = primaryEmail.trim().toLowerCase();
+    return usable.filter((address) => address.toLowerCase() !== key);
 }
 /** 某个联系方式行的状态；没被标记返回 null。 */
 function statusOf(contact, target) {
@@ -12411,7 +12499,7 @@ function extractEmail(value) {
 }
 const MB = 1024 * 1024;
 function composeMail(input) {
-    var _a, _b, _c;
+    var _a, _b, _c, _d;
     const { record } = input;
     const warnings = [];
     const toEmail = extractEmail(record.email);
@@ -12429,7 +12517,23 @@ function composeMail(input) {
     const rawBody = (_a = record.body) !== null && _a !== void 0 ? _a : "";
     if (!rawBody.trim())
         return { ok: false, reason: "Body 为空" };
-    const resolveImage = (_b = input.resolveImagePath) !== null && _b !== void 0 ? _b : (() => null);
+    const cc = [];
+    const seenCc = new Set([toEmail.toLowerCase()]);
+    for (const raw of (_b = input.cc) !== null && _b !== void 0 ? _b : []) {
+        const text = (raw !== null && raw !== void 0 ? raw : "").trim();
+        if (!text)
+            continue;
+        const address = extractEmail(text);
+        if (!address) {
+            return { ok: false, reason: `抄送邮箱格式无效：${text}` };
+        }
+        const key = address.toLowerCase();
+        if (seenCc.has(key))
+            continue;
+        seenCc.add(key);
+        cc.push(address);
+    }
+    const resolveImage = (_c = input.resolveImagePath) !== null && _c !== void 0 ? _c : (() => null);
     const inlineImages = [];
     const cidByTarget = new Map();
     const registerImage = (target) => {
@@ -12495,7 +12599,7 @@ function composeMail(input) {
         attachments.push(path);
     }
     // 3. 签名：附加在 HTML 末尾；签名里的图片走内嵌图通道。
-    const signature = ((_c = input.signature) === null || _c === void 0 ? void 0 : _c.enabled) ? input.signature : null;
+    const signature = ((_d = input.signature) === null || _d === void 0 ? void 0 : _d.enabled) ? input.signature : null;
     let signatureHtml = "";
     if (signature) {
         signatureHtml = signature.html.replace(SIGNATURE_IMAGE_RE, (match, target) => {
@@ -12541,6 +12645,7 @@ function composeMail(input) {
     return {
         ok: true,
         to: [toEmail],
+        cc,
         subject,
         textBody,
         htmlBody,
@@ -15775,6 +15880,7 @@ function parseSendLog(raw) {
             filePath: asString(record.filePath),
             emailId: asString(record.emailId),
             to: asStringArray(record.to),
+            cc: asStringArray(record.cc),
             attachmentCount: asNumber(record.attachmentCount),
             warnings: asStringArray(record.warnings),
             ok: record.ok === true,
@@ -16612,13 +16718,14 @@ const base64_1 = require("src/core/base64.ts");
 const CRLF = "\r\n";
 const REPLY_LINE_RE = /^(\d{3})([ -])/;
 class SmtpError extends Error {
-    constructor(stage, code, response, permanent) {
+    constructor(stage, code, response, permanent, recipient = null) {
         super(`SMTP ${stage} 失败${code ? `（${code}）` : ""}：${response}`);
         this.name = "SmtpError";
         this.stage = stage;
         this.code = code;
         this.response = response;
         this.permanent = permanent;
+        this.recipient = recipient;
     }
 }
 exports.SmtpError = SmtpError;
@@ -16694,9 +16801,9 @@ function withTimeout(promise, ms, label) {
         });
     });
 }
-function errorFromReply(stage, reply) {
+function errorFromReply(stage, reply, recipient) {
     const permanent = reply.code <= 0 || reply.code >= 500;
-    return new SmtpError(stage, reply.code || null, reply.text, permanent);
+    return new SmtpError(stage, reply.code || null, reply.text, permanent, recipient !== null && recipient !== void 0 ? recipient : null);
 }
 function uniqueRecipients(recipients) {
     const seen = new Set();
@@ -16750,11 +16857,11 @@ class SmtpSession {
         await this.transport.write(`${line}${CRLF}`);
     }
     /** 发一条命令并读应答；`expected` 为空表示调用方自己判断状态码。 */
-    async command(line, expected) {
+    async command(line, expected, recipient) {
         await this.writeLine(line);
         const reply = await this.readReply();
         if (expected && expected.length > 0 && !expected.includes(reply.code)) {
-            throw errorFromReply(this.stageForCommand(line), reply);
+            throw errorFromReply(this.stageForCommand(line), reply, recipient);
         }
         return reply;
     }
@@ -16871,7 +16978,7 @@ class SmtpSession {
         await this.command(`MAIL FROM:<${from}>${sizeArg}`, [250]);
     }
     async rcptTo(recipient) {
-        await this.command(`RCPT TO:<${recipient}>`, [250, 251]);
+        await this.command(`RCPT TO:<${recipient}>`, [250, 251], recipient);
     }
     async data(message) {
         var _a;
@@ -17623,6 +17730,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.isWebsiteProperty = isWebsiteProperty;
 exports.parseWebsiteValue = parseWebsiteValue;
 exports.findWebsiteInFrontmatter = findWebsiteInFrontmatter;
+exports.companyEmailDomainFromFrontmatter = companyEmailDomainFromFrontmatter;
 /** 被视为「官网」列的属性名（大小写不敏感）。 */
 const WEBSITE_KEYS = new Set(["官网", "网址", "website", "websiteurl", "url", "site"]);
 function isWebsiteProperty(key) {
@@ -17691,6 +17799,22 @@ function findWebsiteInFrontmatter(frontmatter) {
             return link.href;
     }
     return "";
+}
+/**
+ * 客户官网域名（小写、去前导 `www.`、去端口/路径），用于判断公司邮箱后缀。
+ * 没有官网或地址解析不了时返回空串，由调用方回退。
+ */
+function companyEmailDomainFromFrontmatter(frontmatter) {
+    const href = findWebsiteInFrontmatter(frontmatter);
+    if (!href)
+        return "";
+    try {
+        const host = new URL(href).hostname.toLowerCase();
+        return host.replace(/^www\./, "").replace(/\.$/, "");
+    }
+    catch (_a) {
+        return "";
+    }
 }
 
 };
@@ -22373,6 +22497,7 @@ class MailSender {
         const startedAt = Date.now();
         // 硬退信后要回写客户笔记，提前把客户路径记下来供 catch 用。
         let customerPath = null;
+        const preWarnings = [];
         try {
             // 1. 以文件为准重新解析，别信列表快照。
             const content = await this.host.adapter.read(row.filePath);
@@ -22416,8 +22541,23 @@ class MailSender {
                 }
             }
             // 3. 组装内容（附件、正文图片、签名都在这里处理与校验）。
+            let cc = [];
+            if (customerPath) {
+                try {
+                    cc = await this.host.ccEmailsFor(customerPath, record.email, record.contact);
+                }
+                catch (error) {
+                    const message = `读取抄送邮箱失败，按无抄送发送：${error instanceof Error ? error.message : String(error)}`;
+                    preWarnings.push(message);
+                    cc = [];
+                }
+            }
+            else {
+                preWarnings.push("找不到客户笔记，未抄送该联系人其余邮箱");
+            }
             const draft = (0, mail_compose_1.composeMail)({
                 record,
+                cc,
                 resolveImagePath: (target) => this.host.adapter.resolveLinkPath(target, row.filePath),
                 statFile: (path) => this.host.adapter.fileSize(path),
                 signature: this.signature(),
@@ -22426,9 +22566,10 @@ class MailSender {
                 return await this.fail(row, trigger, "compose", startedAt, {
                     reason: draft.reason,
                     permanent: true,
+                    cc,
                 });
             }
-            for (const warning of draft.warnings) {
+            for (const warning of [...preWarnings, ...draft.warnings]) {
                 console.warn("[email-outreach] 发送提醒", warning);
             }
             const attachments = [];
@@ -22455,6 +22596,7 @@ class MailSender {
                     email: fromEmail,
                 },
                 to: draft.to,
+                cc: draft.cc,
                 replyTo: settings.smtpReplyTo.trim() || null,
                 subject: draft.subject,
                 text: draft.textBody,
@@ -22467,7 +22609,7 @@ class MailSender {
                 config,
                 envelope: {
                     from: fromEmail,
-                    recipients: draft.to,
+                    recipients: [...draft.to, ...draft.cc],
                 },
                 message,
             });
@@ -22480,8 +22622,9 @@ class MailSender {
                 filePath: row.filePath,
                 emailId,
                 to: draft.to,
+                cc: draft.cc,
                 attachmentCount: draft.attachments.length + draft.inlineImages.length,
-                warnings: draft.warnings,
+                warnings: [...preWarnings, ...draft.warnings],
                 ok: true,
                 stage: null,
                 reply: result.reply.text,
@@ -22494,9 +22637,12 @@ class MailSender {
         catch (error) {
             const failure = (0, smtp_1.describeSmtpFailure)(error);
             console.error("[email-outreach] 发送邮件失败", row.filePath, error);
-            const bounce = (0, bounce_rules_1.hardBounceOf)(error, row.record.email);
+            const bounceEmail = error instanceof smtp_1.SmtpError && error.recipient
+                ? error.recipient
+                : row.record.email;
+            const bounce = (0, bounce_rules_1.hardBounceOf)(error, bounceEmail);
             if (bounce && customerPath) {
-                await this.recordHardBounce(customerPath, row.record.email, bounce.status, bounce.reply);
+                await this.recordHardBounce(customerPath, bounceEmail, bounce.status, bounce.reply);
             }
             return await this.fail(row, trigger, failure.stage, startedAt, {
                 reason: failure.message,
@@ -22526,6 +22672,7 @@ class MailSender {
         }
     }
     async fail(row, trigger, stage, startedAt, detail) {
+        var _a;
         this.registerFailure(row.key, detail.permanent, detail.reason);
         await this.appendLog({
             at: (0, filenames_1.isoNow)(),
@@ -22533,6 +22680,7 @@ class MailSender {
             filePath: row.filePath,
             emailId: row.record.id,
             to: [row.record.email],
+            cc: (_a = detail.cc) !== null && _a !== void 0 ? _a : [],
             attachmentCount: 0,
             warnings: [],
             ok: false,
@@ -22730,6 +22878,7 @@ class MailSender {
                 filePath: "",
                 emailId: "",
                 to: [fromEmail],
+                cc: [],
                 attachmentCount: draft.attachments.length + draft.inlineImages.length,
                 warnings: draft.warnings,
                 ok: true,
@@ -22748,6 +22897,7 @@ class MailSender {
                 filePath: "",
                 emailId: "",
                 to: [fromEmail],
+                cc: [],
                 attachmentCount: 0,
                 warnings: [],
                 ok: false,
@@ -24129,6 +24279,8 @@ class EmailDetailModal extends obsidian_1.Modal {
         this.actionButton = null;
         this.acceptButton = null;
         this.dirtyEl = null;
+        this.ccValueEl = null;
+        this.ccEmails = [];
         this.progressEl = null;
         this.progressStepEl = null;
         this.progressDetailEl = null;
@@ -24143,6 +24295,20 @@ class EmailDetailModal extends obsidian_1.Modal {
     }
     onOpen() {
         this.render();
+        void this.loadCc();
+    }
+    async loadCc() {
+        let cc = [];
+        try {
+            cc = await this.host.ccEmailsForRow(this.row);
+        }
+        catch (_a) {
+            cc = [];
+        }
+        this.ccEmails = cc;
+        if (this.ccValueEl) {
+            this.ccValueEl.setText(cc.join("、") || "—");
+        }
     }
     async afterAction() {
         await this.host.refreshEmails();
@@ -24155,6 +24321,7 @@ class EmailDetailModal extends obsidian_1.Modal {
         }
         this.row = updated;
         this.render();
+        void this.loadCc();
     }
     // ------------------------------------------------------------ dirty state
     isTimeDirty() {
@@ -24400,6 +24567,7 @@ class EmailDetailModal extends obsidian_1.Modal {
         this.actionButton = null;
         this.acceptButton = null;
         this.dirtyEl = null;
+        this.ccValueEl = null;
         this.progressEl = null;
         this.progressStepEl = null;
         this.progressDetailEl = null;
@@ -24427,6 +24595,11 @@ class EmailDetailModal extends obsidian_1.Modal {
         };
         addMeta("联系人", record.contact);
         addMeta("邮箱", record.email);
+        const ccItem = meta.createDiv({ cls: "eo-detail-meta-item" });
+        ccItem.createSpan({ cls: "eo-muted", text: "抄送" });
+        this.ccValueEl = ccItem.createSpan({
+            text: this.ccEmails.join("、") || "—",
+        });
         this.renderInvalidEmailNotice(contentEl);
         addMeta("邮件语言", `${record.languageLabel || ""}（${record.language}）`);
         const beijingTime = (0, send_time_1.formatBeijingTime)(record.suggestedTime, record.timezone);
@@ -25729,6 +25902,7 @@ const contact_status_1 = require("src/core/contact-status.ts");
 const prompt_1 = require("src/core/prompt.ts");
 const schema_1 = require("src/core/schema.ts");
 const send_time_1 = require("src/core/send-time.ts");
+const website_1 = require("src/core/website.ts");
 const ai_client_1 = require("src/obsidian/ai-client.ts");
 const EMAIL_MAX_CHARS = 8000;
 /**
@@ -25946,9 +26120,20 @@ class Pipeline {
             bodyExcerpt: payload.bodyExcerpt,
             bodyTruncated: payload.bodyTruncated,
         };
+        const companyDomain = (0, website_1.companyEmailDomainFromFrontmatter)(customer.fm);
+        const emailPlans = new Map(contacts.map((contact) => [
+            contact.id,
+            (0, contact_parser_1.selectPrimaryAndCcEmails)(contact, companyDomain),
+        ]));
         const validationContext = {
             contactIds: new Set(contacts.map((contact) => contact.id)),
-            contactEmails: new Map(contacts.map((contact) => [contact.id, (0, contact_parser_1.usableEmails)(contact)])),
+            contactEmails: new Map(contacts.map((contact) => {
+                const plan = emailPlans.get(contact.id);
+                const ordered = (plan === null || plan === void 0 ? void 0 : plan.primary)
+                    ? [plan.primary, ...plan.cc]
+                    : (0, contact_parser_1.usableEmails)(contact);
+                return [contact.id, ordered];
+            })),
             maxBodyChars: EMAIL_MAX_CHARS,
             resolveAttachment,
         };
@@ -26037,8 +26222,10 @@ class Pipeline {
             else {
                 outcome.emails.forEach((draft, index) => {
                     const contact = (0, contact_parser_1.findContact)(contacts, draft.contactId);
-                    const recipients = contact ? (0, contact_parser_1.usableEmails)(contact) : [];
-                    if (!contact || recipients.length === 0) {
+                    const recipients = contact
+                        ? (0, contact_parser_1.selectPrimaryAndCcEmails)(contact, companyDomain)
+                        : { primary: "", cc: [] };
+                    if (!contact || !recipients.primary) {
                         errors.push(`找不到联系人 ${draft.contactId} 的可用邮箱，已跳过这封邮件`);
                         return;
                     }
@@ -26052,7 +26239,7 @@ class Pipeline {
                     warnings.push(...plan.warnings);
                     records.push((0, ai_file_1.createEmailRecord)({
                         contactRaw: contact.raw,
-                        email: recipients[0],
+                        email: recipients.primary,
                         language: draft.language,
                         languageLabel: (0, language_1.languageLabel)(draft.language),
                         summaryZh: draft.emailSummaryZh,

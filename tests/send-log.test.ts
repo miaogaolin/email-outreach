@@ -16,6 +16,7 @@ function entry(overrides: Partial<SendLogEntry> = {}): SendLogEntry {
 		filePath: "/out/客户.md",
 		emailId: "001",
 		to: ["buyer@example.com"],
+		cc: [],
 		attachmentCount: 2,
 		warnings: ["附件找不到，已跳过：附件/x.pdf"],
 		ok: true,
@@ -76,4 +77,30 @@ test("latestFailureFor 只找同一封邮件的失败记录", () => {
 	assert(failure !== null, "找到失败记录");
 	assertEqual(failure?.stage, "auth", "阶段");
 	assert(latestFailureFor(raw, "/out/客户.md", "999") === null, "其它邮件没有");
+});
+
+test("抄送字段可写入且旧日志缺省为空数组", () => {
+	const raw = serializeSendLogEntry(
+		entry({ cc: ["boss@acme.com", "sales@acme.com"] }),
+	);
+	assertEqual(
+		parseSendLog(raw)[0]?.cc,
+		["boss@acme.com", "sales@acme.com"],
+		"cc 往返",
+	);
+	const legacy = JSON.stringify({
+		at: "2026-12-10T14:30:00+08:00",
+		trigger: "manual",
+		filePath: "/out/客户.md",
+		emailId: "001",
+		to: ["buyer@example.com"],
+		attachmentCount: 0,
+		warnings: [],
+		ok: true,
+		stage: null,
+		reply: "250 ok",
+		durationMs: 1,
+		error: null,
+	});
+	assertEqual(parseSendLog(`${legacy}\n`)[0]?.cc, [], "旧日志缺省为空数组");
 });

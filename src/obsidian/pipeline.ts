@@ -1,6 +1,7 @@
 import {
 	findContact,
 	isDepartedContact,
+	selectPrimaryAndCcEmails,
 	usableEmails,
 } from "../core/contact-parser";
 import {
@@ -59,6 +60,7 @@ import type {
 	RunOutcome,
 	RunProgress,
 } from "../core/types";
+import { companyEmailDomainFromFrontmatter } from "../core/website";
 import {
 	AIClient,
 	CanceledError,
@@ -400,10 +402,23 @@ export class Pipeline {
 			bodyTruncated: payload.bodyTruncated,
 		};
 
+		const companyDomain = companyEmailDomainFromFrontmatter(customer.fm);
+		const emailPlans = new Map(
+			contacts.map((contact) => [
+				contact.id,
+				selectPrimaryAndCcEmails(contact, companyDomain),
+			]),
+		);
 		const validationContext = {
 			contactIds: new Set(contacts.map((contact) => contact.id)),
 			contactEmails: new Map(
-				contacts.map((contact) => [contact.id, usableEmails(contact)]),
+				contacts.map((contact) => {
+					const plan = emailPlans.get(contact.id);
+					const ordered = plan?.primary
+						? [plan.primary, ...plan.cc]
+						: usableEmails(contact);
+					return [contact.id, ordered];
+				}),
 			),
 			maxBodyChars: EMAIL_MAX_CHARS,
 			resolveAttachment,
@@ -517,8 +532,10 @@ export class Pipeline {
 			} else {
 				outcome.emails.forEach((draft, index) => {
 					const contact = findContact(contacts, draft.contactId);
-					const recipients = contact ? usableEmails(contact) : [];
-					if (!contact || recipients.length === 0) {
+					const recipients = contact
+						? selectPrimaryAndCcEmails(contact, companyDomain)
+						: { primary: "", cc: [] };
+					if (!contact || !recipients.primary) {
 						errors.push(
 							`找不到联系人 ${draft.contactId} 的可用邮箱，已跳过这封邮件`,
 						);
@@ -535,7 +552,7 @@ export class Pipeline {
 					records.push(
 						createEmailRecord({
 							contactRaw: contact.raw,
-							email: recipients[0]!,
+							email: recipients.primary,
 							language: draft.language,
 							languageLabel: languageLabel(draft.language),
 							summaryZh: draft.emailSummaryZh,

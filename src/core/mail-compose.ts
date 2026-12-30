@@ -31,6 +31,8 @@ import type { EmailRecord } from "./types";
 
 export interface MailComposeInput {
 	record: EmailRecord;
+	/** 抄送地址（已由调用方按联系人资料派生；这里再校验与去重）。 */
+	cc?: string[];
 	/** 把 `![[x]]` 的 target 解析成 vault 路径；解析不到返回 null。 */
 	resolveImagePath?: (target: string) => string | null;
 	/** 文件大小（字节）；文件不存在返回 null。 */
@@ -48,6 +50,7 @@ export interface ComposeInlineImage {
 export interface ComposeSuccess {
 	ok: true;
 	to: string[];
+	cc: string[];
 	subject: string;
 	textBody: string;
 	htmlBody: string;
@@ -100,6 +103,21 @@ export function composeMail(input: MailComposeInput): ComposeResult {
 	if (!subject) return { ok: false, reason: "Subject 为空" };
 	const rawBody = record.body ?? "";
 	if (!rawBody.trim()) return { ok: false, reason: "Body 为空" };
+
+	const cc: string[] = [];
+	const seenCc = new Set<string>([toEmail.toLowerCase()]);
+	for (const raw of input.cc ?? []) {
+		const text = (raw ?? "").trim();
+		if (!text) continue;
+		const address = extractEmail(text);
+		if (!address) {
+			return { ok: false, reason: `抄送邮箱格式无效：${text}` };
+		}
+		const key = address.toLowerCase();
+		if (seenCc.has(key)) continue;
+		seenCc.add(key);
+		cc.push(address);
+	}
 
 	const resolveImage = input.resolveImagePath ?? ((): string | null => null);
 	const inlineImages: ComposeInlineImage[] = [];
@@ -219,6 +237,7 @@ export function composeMail(input: MailComposeInput): ComposeResult {
 	return {
 		ok: true,
 		to: [toEmail],
+		cc,
 		subject,
 		textBody,
 		htmlBody,

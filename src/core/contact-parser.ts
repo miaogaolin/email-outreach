@@ -707,6 +707,76 @@ export function usableEmails(contact: Contact): string[] {
 	);
 }
 
+function emailDomainOf(address: string): string {
+	const at = address.lastIndexOf("@");
+	return at < 0 ? "" : address.slice(at + 1).trim().toLowerCase();
+}
+
+/** 邮箱域名与公司域名相同，或互为点号边界的子域（不区分大小写）。 */
+export function emailMatchesCompanyDomain(
+	email: string,
+	companyDomain: string,
+): boolean {
+	const emailDomain = emailDomainOf(email);
+	const domain = companyDomain
+		.trim()
+		.toLowerCase()
+		.replace(/^www\./, "")
+		.replace(/\.$/, "");
+	if (!emailDomain || !domain) return false;
+	return (
+		emailDomain === domain ||
+		emailDomain.endsWith(`.${domain}`) ||
+		domain.endsWith(`.${emailDomain}`)
+	);
+}
+
+function dedupeEmails(emails: string[]): string[] {
+	const seen = new Set<string>();
+	const out: string[] = [];
+	for (const raw of emails) {
+		const address = raw.trim();
+		if (!address) continue;
+		const key = address.toLowerCase();
+		if (seen.has(key)) continue;
+		seen.add(key);
+		out.push(address);
+	}
+	return out;
+}
+
+/**
+ * 主收件人 + 抄送名单：
+ * - 主收件人取第一个域名匹配公司官网域名的可用邮箱，没有官网或无匹配时退回第一个可用邮箱；
+ * - 其余可用邮箱按原顺序、不区分大小写去重后全部抄送。
+ */
+export function selectPrimaryAndCcEmails(
+	contact: Contact,
+	companyDomain?: string | null,
+): { primary: string; cc: string[] } {
+	const usable = dedupeEmails(usableEmails(contact));
+	if (usable.length === 0) return { primary: "", cc: [] };
+	const domain = (companyDomain ?? "").trim();
+	const matched = domain
+		? usable.find((address) => emailMatchesCompanyDomain(address, domain))
+		: undefined;
+	const primary = matched ?? usable[0]!;
+	const cc = usable.filter(
+		(address) => address.toLowerCase() !== primary.toLowerCase(),
+	);
+	return { primary, cc };
+}
+
+/** 某联系人除主收件人外的其余可用邮箱（抄送名单）。 */
+export function ccEmailsForPrimary(
+	contact: Contact,
+	primaryEmail: string,
+): string[] {
+	const usable = dedupeEmails(usableEmails(contact));
+	const key = primaryEmail.trim().toLowerCase();
+	return usable.filter((address) => address.toLowerCase() !== key);
+}
+
 /** 某个联系方式行的状态；没被标记返回 null。 */
 export function statusOf(
 	contact: Contact,

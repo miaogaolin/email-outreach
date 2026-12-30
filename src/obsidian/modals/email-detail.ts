@@ -47,6 +47,8 @@ export interface EmailDetailHost {
 	sendEmail(row: EmailRow): Promise<{ ok: boolean; reason: string | null; skipped?: boolean }>;
 	/** 当前能否发送（已验收 / 未发送 / 邮箱有效）。 */
 	isEmailSendable(row: EmailRow): boolean;
+	/** 该邮件当前会抄送哪些邮箱（只读展示）。 */
+	ccEmailsForRow(row: EmailRow): Promise<string[]>;
 	/** 失效状态（未标记返回 null）。 */
 	emailInvalidStatus(row: EmailRow): ContactStatusValue | null;
 	/** 设置里是否启用了邮件签名。 */
@@ -101,6 +103,8 @@ export class EmailDetailModal extends Modal {
 	private actionButton: HTMLButtonElement | null = null;
 	private acceptButton: HTMLButtonElement | null = null;
 	private dirtyEl: HTMLElement | null = null;
+	private ccValueEl: HTMLElement | null = null;
+	private ccEmails: string[] = [];
 	private progressEl: HTMLElement | null = null;
 	private progressStepEl: HTMLElement | null = null;
 	private progressDetailEl: HTMLElement | null = null;
@@ -123,6 +127,20 @@ export class EmailDetailModal extends Modal {
 
 	onOpen(): void {
 		this.render();
+		void this.loadCc();
+	}
+
+	private async loadCc(): Promise<void> {
+		let cc: string[] = [];
+		try {
+			cc = await this.host.ccEmailsForRow(this.row);
+		} catch {
+			cc = [];
+		}
+		this.ccEmails = cc;
+		if (this.ccValueEl) {
+			this.ccValueEl.setText(cc.join("、") || "—");
+		}
 	}
 
 	private async afterAction(): Promise<void> {
@@ -135,6 +153,7 @@ export class EmailDetailModal extends Modal {
 		}
 		this.row = updated;
 		this.render();
+		void this.loadCc();
 	}
 
 	// ------------------------------------------------------------ dirty state
@@ -382,6 +401,7 @@ export class EmailDetailModal extends Modal {
 		this.actionButton = null;
 		this.acceptButton = null;
 		this.dirtyEl = null;
+		this.ccValueEl = null;
 		this.progressEl = null;
 		this.progressStepEl = null;
 		this.progressDetailEl = null;
@@ -412,6 +432,11 @@ export class EmailDetailModal extends Modal {
 		};
 		addMeta("联系人", record.contact);
 		addMeta("邮箱", record.email);
+		const ccItem = meta.createDiv({ cls: "eo-detail-meta-item" });
+		ccItem.createSpan({ cls: "eo-muted", text: "抄送" });
+		this.ccValueEl = ccItem.createSpan({
+			text: this.ccEmails.join("、") || "—",
+		});
 		this.renderInvalidEmailNotice(contentEl);
 		addMeta("邮件语言", `${record.languageLabel || ""}（${record.language}）`);
 		const beijingTime = formatBeijingTime(

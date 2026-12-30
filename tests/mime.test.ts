@@ -276,3 +276,14 @@ test("边界串重名时自动加后缀，保证各层互不相同", () => {
 	const unique = allEntities(message).filter((item) => item.boundary !== null);
 	assertEqual(unique.length, 3, "mixed / related / alternative 三层都能解析");
 });
+
+test("带抄送时写出 Cc 头并折行", () => {
+	const message = build({
+		cc: ["boss@acme.com", "sales@acme.com"],
+	});
+	assert(
+		message.includes("Cc: boss@acme.com, sales@acme.com\r\n"),
+		"Cc 头包含全部抄送地址",
+	);
+	assert(message.includes("To: buyer@example.com\r\n"), "To 头不变");
+});
