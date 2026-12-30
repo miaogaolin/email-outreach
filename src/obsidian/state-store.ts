@@ -165,4 +165,17 @@ export class StateStore {
 			console.error("[email-outreach] 保存插入邮件上次选择失败", error);
 		}
 	}
+
+	/** 「插入收件箱邮件」的查询排错日志（`.state/inbox-pick-log.jsonl`），只追加。 */
+	async appendInboxLog(entry: unknown): Promise<void> {
+		if (!this.getOutputDir().trim()) return;
+		try {
+			await this.adapter.appendStateFile(
+				joinPath(this.dir(), ".state", "inbox-pick-log.jsonl"),
+				`${JSON.stringify(entry)}\n`,
+			);
+		} catch (error) {
+			console.error("[email-outreach] 写插入邮件日志失败", error);
+		}
+	}
 }

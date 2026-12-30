@@ -861,37 +861,84 @@ class EmailOutreachPlugin extends obsidian_1.Plugin {
                         includeRecipients,
                         limit: imap_1.INBOX_LIST_LIMIT,
                     });
-                    if (token.canceled)
-                        return { messages: [], warnings: [] };
-                    const warnings = [];
-                    if (result.uids.length >= imap_1.INBOX_LIST_LIMIT) {
+                    void this.state.appendInboxLog({
+                        at: (0, filenames_1.isoNow)(),
+                        action: "list",
+                        account: `${config.username}@${config.host}`,
+                        address,
+                        includeRecipients,
+                        mailboxCount: result.mailboxCount,
+                        attempts: result.attempts,
+                        hits: result.hits.length,
+                        warnings: result.warnings,
+                    });
+                    if (token.canceled) {
+                        return {
+                            messages: [],
+                            warnings: [],
+                            mailboxCount: result.mailboxCount,
+                            attempts: result.attempts,
+                        };
+                    }
+                    const warnings = [...result.warnings];
+                    if (result.hits.length >= imap_1.INBOX_LIST_LIMIT) {
                         warnings.push(`只显示最新的 ${imap_1.INBOX_LIST_LIMIT} 封`);
                     }
                     return {
-                        messages: result.headers.map((item) => ({
+                        messages: result.hits.map((item) => ({
+                            mailbox: item.mailbox,
                             uid: item.uid,
                             summary: (0, inbox_message_1.parseHeaderSummary)(item.headerRaw),
                         })),
                         warnings,
+                        mailboxCount: result.mailboxCount,
+                        attempts: result.attempts,
                     };
                 }
                 catch (error) {
-                    throw new Error((0, imap_1.describeImapFailure)(error).message);
+                    const message = (0, imap_1.describeImapFailure)(error).message;
+                    void this.state.appendInboxLog({
+                        at: (0, filenames_1.isoNow)(),
+                        action: "list",
+                        account: `${config.username}@${config.host}`,
+                        address,
+                        includeRecipients,
+                        error: message,
+                    });
+                    throw new Error(message);
                 }
             },
-            loadMessage: async (uid, token) => {
+            loadMessage: async (mailbox, uid, token) => {
                 try {
                     const transport = await (0, imap_transport_1.createImapTransport)(config);
-                    const raw = await (0, imap_1.fetchInboxMessage)(transport, config, uid);
+                    const raw = await (0, imap_1.fetchInboxMessage)(transport, config, uid, mailbox);
                     if (token.canceled)
                         throw new Error("已取消");
-                    return (0, inbox_message_1.parseInboxMessage)(raw, { ownSignatureText });
+                    const parsed = (0, inbox_message_1.parseInboxMessage)(raw, { ownSignatureText });
+                    void this.state.appendInboxLog({
+                        at: (0, filenames_1.isoNow)(),
+                        action: "load",
+                        mailbox,
+                        uid,
+                        subject: parsed.subject,
+                        files: parsed.files.map((file) => file.fileName),
+                        warnings: parsed.warnings,
+                    });
+                    return parsed;
                 }
                 catch (error) {
                     if (error instanceof Error && error.message === "已取消") {
                         throw error;
                     }
-                    throw new Error((0, imap_1.describeImapFailure)(error).message);
+                    const message = (0, imap_1.describeImapFailure)(error).message;
+                    void this.state.appendInboxLog({
+                        at: (0, filenames_1.isoNow)(),
+                        action: "load",
+                        mailbox,
+                        uid,
+                        error: message,
+                    });
+                    throw new Error(message);
                 }
             },
             saveFile: (file) => this.saveInboxAttachment(file),
@@ -10808,7 +10855,7 @@ __modules["src/core/imap.ts"] = function(module, exports, require) {
  *   失败不拦（其它服务器不认也没关系）。
  */
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.INBOX_LIST_LIMIT = exports.ImapError = void 0;
+exports.INBOX_FALLBACK_SCAN_LIMIT = exports.INBOX_LIST_LIMIT = exports.ImapError = void 0;
 exports.imapStageLabel = imapStageLabel;
 exports.describeImapFailure = describeImapFailure;
 exports.quoteImapString = quoteImapString;
@@ -10817,8 +10864,14 @@ exports.parseCapabilities = parseCapabilities;
 exports.parseUidSearch = parseUidSearch;
 exports.imapTestConnection = imapTestConnection;
 exports.fetchInboxMessages = fetchInboxMessages;
+exports.decodeModifiedUtf7 = decodeModifiedUtf7;
+exports.parseMailboxList = parseMailboxList;
+exports.findSentMailbox = findSentMailbox;
+exports.parseExistsCount = parseExistsCount;
 exports.searchInboxByAddress = searchInboxByAddress;
+exports.parseFetchHeaders = parseFetchHeaders;
 exports.fetchInboxMessage = fetchInboxMessage;
+const base64_1 = require("src/core/base64.ts");
 class ImapError extends Error {
     constructor(stage, response) {
         super(`IMAP ${imapStageLabel(stage)}失败：${response}`);
@@ -11058,50 +11111,299 @@ async function fetchInboxMessages(transport, config, options) {
 }
 /** 单个联系人邮箱的往来邮件列表上限。 */
 exports.INBOX_LIST_LIMIT = 50;
+/** 服务端搜索全空时兜底逐封核对最多看多少封（只扫最近 90 天）。 */
+exports.INBOX_FALLBACK_SCAN_LIMIT = 300;
+const INBOX_FALLBACK_DAYS = 90;
 const HEADER_FIELDS = "FROM TO SUBJECT DATE";
+/** IMAP 的 modified UTF-7 文件夹名（`&XfJT0ZAB-` ＝ 已发送）→ 可读文本。 */
+function decodeModifiedUtf7(text) {
+    return (text !== null && text !== void 0 ? text : "").replace(/&([^-]*)-/g, (match, body) => {
+        var _a, _b;
+        if (body === "")
+            return "&";
+        try {
+            const base64 = body.replace(/,/g, "/");
+            const pad = (4 - (base64.length % 4)) % 4;
+            const bytes = (0, base64_1.base64Decode)(base64 + "=".repeat(pad));
+            // modified UTF-7 里是 UTF-16BE 的码元，不是 UTF-8。
+            let out = "";
+            for (let i = 0; i + 1 < bytes.length; i += 2) {
+                out += String.fromCharCode((((_a = bytes[i]) !== null && _a !== void 0 ? _a : 0) << 8) | ((_b = bytes[i + 1]) !== null && _b !== void 0 ? _b : 0));
+            }
+            return out;
+        }
+        catch (_c) {
+            return match;
+        }
+    });
+}
+/** 解析 `LIST "" "*"` 的应答（只认带引号的名字）。 */
+function parseMailboxList(raw) {
+    var _a, _b;
+    const out = [];
+    for (const line of (raw !== null && raw !== void 0 ? raw : "").split(/\r?\n/)) {
+        const match = /^\*\s+LIST\s+\(([^)]*)\)\s+(?:NIL|"(?:[^"\\]|\\.)*")\s+(.+)$/i.exec(line.trim());
+        if (!match)
+            continue;
+        const flags = ((_a = match[1]) !== null && _a !== void 0 ? _a : "").split(/\s+/).filter(Boolean);
+        let name = ((_b = match[2]) !== null && _b !== void 0 ? _b : "").trim();
+        if (name.startsWith('"') && name.endsWith('"')) {
+            name = name.slice(1, -1).replace(/\\(.)/g, "$1");
+        }
+        if (!name || name.startsWith("{"))
+            continue;
+        out.push({ name, flags });
+    }
+    return out;
+}
+/** 从文件夹列表里认出「已发送」：优先 `\Sent` 标记，其次看名字。 */
+function findSentMailbox(entries) {
+    for (const entry of entries) {
+        if (entry.flags.some((flag) => flag.toLowerCase() === "\\sent")) {
+            return entry;
+        }
+    }
+    for (const entry of entries) {
+        const decoded = decodeModifiedUtf7(entry.name);
+        if (/已发送|发件箱|寄件备份/.test(decoded))
+            return entry;
+        if (/(^|[/\]])\s*sent(\s*(mail|messages|items))?\s*$/i.test(decoded)) {
+            return entry;
+        }
+    }
+    return null;
+}
+/** `SELECT INBOX` 应答里的 `* 123 EXISTS`。 */
+function parseExistsCount(raw) {
+    var _a;
+    const match = /^\*\s+(\d+)\s+EXISTS/m.exec(raw !== null && raw !== void 0 ? raw : "");
+    if (!match)
+        return null;
+    const value = Number.parseInt((_a = match[1]) !== null && _a !== void 0 ? _a : "", 10);
+    return Number.isFinite(value) ? value : null;
+}
+/** 兜底扫描时按信头判断这封邮件是不是这个地址的（域名也算）。 */
+function headerMatchesAddress(headerRaw, address, domain, includeRecipients) {
+    var _a, _b, _c;
+    const text = (headerRaw !== null && headerRaw !== void 0 ? headerRaw : "").toLowerCase();
+    const from = (_b = (_a = text.match(/^from:.*(?:\r?\n[ \t].*)*/m)) === null || _a === void 0 ? void 0 : _a[0]) !== null && _b !== void 0 ? _b : "";
+    const to = ((_c = text.match(/^(?:to|cc):.*(?:\r?\n[ \t].*)*/gm)) !== null && _c !== void 0 ? _c : []).join("\n");
+    const hit = (block) => (address !== "" && block.includes(address.toLowerCase())) ||
+        (domain !== "" && block.includes(domain.toLowerCase()));
+    if (hit(from))
+        return true;
+    return includeRecipients && hit(to);
+}
+function searchSteps(mailboxLabel, address, domain, mode) {
+    const steps = [];
+    const query = (value) => {
+        const quoted = quoteImapString(value);
+        if (mode === "to")
+            return `UID SEARCH TO ${quoted}`;
+        if (mode === "fromOrTo") {
+            return `UID SEARCH OR FROM ${quoted} TO ${quoted}`;
+        }
+        return `UID SEARCH FROM ${quoted}`;
+    };
+    const keyLabel = mode === "to" ? "TO" : mode === "fromOrTo" ? "FROM/TO" : "FROM";
+    if (address) {
+        steps.push({
+            label: `${mailboxLabel} · ${keyLabel} ${address}`,
+            query: query(address),
+        });
+    }
+    if (domain) {
+        steps.push({
+            label: `${mailboxLabel} · ${keyLabel} @${domain}`,
+            query: query(domain),
+        });
+    }
+    return steps;
+}
 /**
  * 收件箱里「某个地址的邮件」列表（只读）：
- * `SELECT INBOX → UID SEARCH FROM "addr" → UID FETCH <uid> (BODY.PEEK[HEADER.FIELDS (...)])`。
- * 只取信头（不下载正文），也不改任何邮件状态。
+ * `SELECT INBOX → UID SEARCH (FROM 地址 / 域名) → UID FETCH (BODY.PEEK[HEADER.FIELDS ...])`。
+ * - 地址一条都没命中时按域名再试，再不行就扫最近 90 天的信头逐封核对兜底；
+ * - `includeRecipients` 时额外打开「已发送」文件夹查 `TO 地址`（我发给他的邮件在那儿）；
+ * - 信头用一条 `UID FETCH a,b,c` 批量取，服务器不认再退回逐封取。
+ * 全程只读，不改任何邮件状态。
  */
 async function searchInboxByAddress(transport, config, options) {
-    var _a, _b, _c;
+    var _a, _b, _c, _d;
     const session = new ImapSession(transport);
-    const headers = [];
-    let uids = [];
-    const address = quoteImapString(((_a = options.address) !== null && _a !== void 0 ? _a : "").trim());
-    const limit = Math.max(1, (_b = options.limit) !== null && _b !== void 0 ? _b : exports.INBOX_LIST_LIMIT);
+    const hits = [];
+    const attempts = [];
+    const warnings = [];
+    let mailboxCount = null;
+    const limit = Math.max(1, (_a = options.limit) !== null && _a !== void 0 ? _a : exports.INBOX_LIST_LIMIT);
+    const address = ((_b = options.address) !== null && _b !== void 0 ? _b : "").trim();
+    const domain = (_d = (_c = address.split("@")[1]) === null || _c === void 0 ? void 0 : _c.trim()) !== null && _d !== void 0 ? _d : "";
+    const includeRecipients = options.includeRecipients === true;
+    /** 批量取信头；批量失败/没解析出内容就退回逐封取。 */
+    const fetchHeaderMap = async (uids) => {
+        var _a;
+        const map = new Map();
+        if (uids.length === 0)
+            return map;
+        try {
+            const result = await session.command(`UID FETCH ${uids.join(",")} (BODY.PEEK[HEADER.FIELDS (${HEADER_FIELDS})])`, "fetch");
+            for (const item of parseFetchHeaders(result.raw, result.literals)) {
+                map.set(item.uid, item.headerRaw);
+            }
+        }
+        catch (_b) {
+            // 老服务器不一定认逗号列表，下面逐封取。
+        }
+        if (map.size > 0)
+            return map;
+        for (const uid of uids) {
+            try {
+                const result = await session.command(`UID FETCH ${uid} (BODY.PEEK[HEADER.FIELDS (${HEADER_FIELDS})])`, "fetch");
+                map.set(uid, (_a = result.literals[0]) !== null && _a !== void 0 ? _a : "");
+            }
+            catch (error) {
+                warnings.push(`读取第 ${uid} 封信头失败：${describeImapFailure(error).message}`);
+            }
+        }
+        return map;
+    };
+    const fetchHeaders = async (mailbox, uidsAscending) => {
+        // 传进来的是升序 UID：只留最新的一批，再倒序取（新在前）。
+        const picked = uidsAscending.length > limit
+            ? uidsAscending.slice(uidsAscending.length - limit)
+            : uidsAscending;
+        const ordered = [...picked].reverse();
+        const map = await fetchHeaderMap(ordered);
+        for (const uid of ordered) {
+            const headerRaw = map.get(uid);
+            if (headerRaw === undefined)
+                continue;
+            hits.push({ mailbox, uid, headerRaw });
+        }
+    };
+    const runSteps = async (steps) => {
+        for (const step of steps) {
+            try {
+                const result = await session.command(step.query, "search");
+                const uids = parseUidSearch(result.raw);
+                attempts.push({ label: step.label, query: step.query, count: uids.length });
+                if (uids.length > 0)
+                    return uids;
+            }
+            catch (error) {
+                attempts.push({
+                    label: step.label,
+                    query: step.query,
+                    count: 0,
+                    error: describeImapFailure(error).message,
+                });
+            }
+        }
+        return [];
+    };
     try {
         await openSession(session, transport, config);
-        await session.command("SELECT INBOX", "select");
-        const query = options.includeRecipients
-            ? `UID SEARCH OR FROM ${address} TO ${address}`
-            : `UID SEARCH FROM ${address}`;
-        const searchResult = await session.command(query, "search");
-        uids = parseUidSearch(searchResult.raw);
-        if (uids.length > limit) {
-            // 列表取最新的那一批，别让老邮件把最新往来挤掉。
-            uids = uids.slice(uids.length - limit);
+        const selectResult = await session.command("SELECT INBOX", "select");
+        mailboxCount = parseExistsCount(selectResult.raw);
+        const inboxUids = await runSteps(searchSteps("INBOX", address, domain, includeRecipients ? "fromOrTo" : "from"));
+        if (inboxUids.length > 0) {
+            await fetchHeaders("INBOX", inboxUids);
         }
-        for (const uid of uids) {
-            const fetched = await session.command(`UID FETCH ${uid} (BODY.PEEK[HEADER.FIELDS (${HEADER_FIELDS})])`, "fetch");
-            headers.push({ uid, headerRaw: (_c = fetched.literals[0]) !== null && _c !== void 0 ? _c : "" });
+        else {
+            // 服务端 SEARCH 一条都没命中：扫最近 90 天的信头自己核对一遍（有数量上限）。
+            const since = new Date(Date.now() - INBOX_FALLBACK_DAYS * 24 * 3600 * 1000);
+            const query = `UID SEARCH SINCE ${formatImapDate(since)}`;
+            try {
+                const result = await session.command(query, "search");
+                const recent = parseUidSearch(result.raw);
+                attempts.push({
+                    label: `INBOX · 最近 ${INBOX_FALLBACK_DAYS} 天`,
+                    query,
+                    count: recent.length,
+                });
+                if (recent.length > exports.INBOX_FALLBACK_SCAN_LIMIT) {
+                    warnings.push(`INBOX 最近 ${INBOX_FALLBACK_DAYS} 天有 ${recent.length} 封邮件，逐封核对太慢已跳过`);
+                }
+                else if (recent.length > 0) {
+                    const ordered = [...recent].reverse();
+                    const map = await fetchHeaderMap(ordered);
+                    let matched = 0;
+                    for (const uid of ordered) {
+                        const headerRaw = map.get(uid);
+                        if (headerRaw === undefined)
+                            continue;
+                        if (headerMatchesAddress(headerRaw, address, domain, includeRecipients)) {
+                            hits.push({ mailbox: "INBOX", uid, headerRaw });
+                            matched += 1;
+                        }
+                    }
+                    if (matched > 0) {
+                        attempts.push({
+                            label: "INBOX · 逐封核对命中",
+                            query: "",
+                            count: matched,
+                        });
+                    }
+                }
+            }
+            catch (error) {
+                warnings.push(`兜底扫描失败：${describeImapFailure(error).message}`);
+            }
+        }
+        if (includeRecipients) {
+            try {
+                const listResult = await session.tryCommand('LIST "" "*"', "select");
+                const sent = findSentMailbox(parseMailboxList(listResult.raw));
+                if (!sent) {
+                    warnings.push("没找到「已发送」文件夹，我发给他的邮件没查到");
+                }
+                else {
+                    await session.command(`SELECT ${quoteImapString(sent.name)}`, "select");
+                    const sentUids = await runSteps(searchSteps(decodeModifiedUtf7(sent.name), address, domain, "to"));
+                    if (sentUids.length > 0) {
+                        await fetchHeaders(sent.name, sentUids);
+                    }
+                }
+            }
+            catch (error) {
+                warnings.push(`查询「已发送」文件夹失败：${describeImapFailure(error).message}`);
+            }
         }
         await session.tryCommand("LOGOUT", "logout");
     }
     finally {
         await transport.close();
     }
-    return { uids, headers: headers.reverse() };
+    return { hits, mailboxCount, attempts, warnings };
 }
-/** 按 UID 取一整封原始邮件（只读 `BODY.PEEK[]`，不会标已读）。 */
-async function fetchInboxMessage(transport, config, uid) {
+/** 从 `UID FETCH` 应答里把每个信头字面量配回 UID（批量取信头用）。 */
+function parseFetchHeaders(raw, literals) {
+    var _a, _b;
+    const out = [];
+    const segments = (raw !== null && raw !== void 0 ? raw : "").split(/(?=^\*\s+\d+\s+FETCH\b)/m);
+    let index = 0;
+    for (const segment of segments) {
+        if (!/^\*\s+\d+\s+FETCH\b/.test(segment))
+            continue;
+        if (!/\{\d+\+?\}\r?\n/.test(segment))
+            continue;
+        const literal = (_a = literals[index]) !== null && _a !== void 0 ? _a : "";
+        index += 1;
+        const uidMatch = /\bUID\s+(\d+)\b/i.exec(segment);
+        if (!uidMatch)
+            continue;
+        out.push({ uid: Number.parseInt((_b = uidMatch[1]) !== null && _b !== void 0 ? _b : "", 10), headerRaw: literal });
+    }
+    return out;
+}
+/** 按 mailbox + UID 取一整封原始邮件（只读 `BODY.PEEK[]`，不会标已读）。 */
+async function fetchInboxMessage(transport, config, uid, mailbox = "INBOX") {
     var _a;
     const session = new ImapSession(transport);
     let raw = "";
     try {
         await openSession(session, transport, config);
-        await session.command("SELECT INBOX", "select");
+        await session.command(`SELECT ${quoteImapString(mailbox)}`, "select");
         const fetched = await session.command(`UID FETCH ${Math.max(1, Math.trunc(uid))} (BODY.PEEK[])`, "fetch");
         raw = (_a = fetched.literals[0]) !== null && _a !== void 0 ? _a : "";
         await session.tryCommand("LOGOUT", "logout");
@@ -24879,6 +25181,8 @@ class InboxPickModal extends obsidian_1.Modal {
         this.includeRecipients = false;
         this.messages = [];
         this.listWarnings = [];
+        this.listAttempts = [];
+        this.mailboxCount = null;
         this.parsed = null;
         this.previewWarnings = [];
         this.bodyText = "";
@@ -25017,9 +25321,20 @@ class InboxPickModal extends obsidian_1.Modal {
             contentEl.createDiv({ cls: "eo-inbox-pick-warning", text: warning });
         }
         if (!this.busy && !this.error && this.messages.length === 0) {
-            contentEl.createDiv({
-                cls: "eo-inbox-pick-empty",
-                text: "这个地址在收件箱里没有邮件",
+            const empty = contentEl.createDiv({ cls: "eo-inbox-pick-empty" });
+            const summary = this.mailboxCount === null
+                ? "这个地址在 INBOX 里没有查到邮件"
+                : `这个地址在 INBOX 里没有查到邮件（INBOX 共 ${this.mailboxCount} 封）`;
+            empty.createDiv({ text: summary });
+            if (this.listAttempts.length > 0) {
+                empty.createDiv({
+                    text: `已试：${this.listAttempts
+                        .map((item) => `${item.label} → ${item.error ? `失败（${item.error}）` : `${item.count} 封`}`)
+                        .join("；")}`,
+                });
+            }
+            empty.createDiv({
+                text: "提示：勾上「也包含我发给他的邮件」会一并查「已发送」；已归档或在其它文件夹（比如垃圾邮件）里的邮件这里查不到。",
             });
         }
         const listEl = contentEl.createDiv({ cls: "eo-inbox-pick-list" });
@@ -25035,7 +25350,7 @@ class InboxPickModal extends obsidian_1.Modal {
                 row.createSpan({ cls: "eo-inbox-pick-badge", text: from });
             }
             row.disabled = this.busy;
-            row.addEventListener("click", () => void this.loadPreview(message.uid));
+            row.addEventListener("click", () => void this.loadPreview(message.mailbox, message.uid));
         }
         const actions = contentEl.createDiv({ cls: "eo-modal-buttons" });
         const close = actions.createEl("button", { text: "关闭" });
@@ -25134,13 +25449,17 @@ class InboxPickModal extends obsidian_1.Modal {
         this.error = "";
         this.messages = [];
         this.listWarnings = [];
+        this.listAttempts = [];
+        this.mailboxCount = null;
         this.render();
         try {
             const result = await this.host.listMessages(this.selectedEmail, this.includeRecipients, token);
             if (token.canceled)
                 return;
-            this.messages = result.messages;
+            this.messages = [...result.messages].sort((a, b) => b.summary.dateMs - a.summary.dateMs);
             this.listWarnings = result.warnings;
+            this.listAttempts = result.attempts;
+            this.mailboxCount = result.mailboxCount;
         }
         catch (error) {
             if (token.canceled)
@@ -25155,14 +25474,14 @@ class InboxPickModal extends obsidian_1.Modal {
             }
         }
     }
-    async loadPreview(uid) {
+    async loadPreview(mailbox, uid) {
         const token = this.token;
         this.busy = true;
         this.error = "";
         this.status = "正在读取整封邮件…";
         this.render();
         try {
-            const parsed = await this.host.loadMessage(uid, token);
+            const parsed = await this.host.loadMessage(mailbox, uid, token);
             if (token.canceled)
                 return;
             this.parsed = parsed;
@@ -28319,6 +28638,17 @@ class StateStore {
         }
         catch (error) {
             console.error("[email-outreach] 保存插入邮件上次选择失败", error);
+        }
+    }
+    /** 「插入收件箱邮件」的查询排错日志（`.state/inbox-pick-log.jsonl`），只追加。 */
+    async appendInboxLog(entry) {
+        if (!this.getOutputDir().trim())
+            return;
+        try {
+            await this.adapter.appendStateFile((0, filenames_1.joinPath)(this.dir(), ".state", "inbox-pick-log.jsonl"), `${JSON.stringify(entry)}\n`);
+        }
+        catch (error) {
+            console.error("[email-outreach] 写插入邮件日志失败", error);
         }
     }
 }

@@ -22,8 +22,25 @@ export interface InboxPickEmailOption {
 }
 
 export interface InboxPickMessage {
+	/** 邮件所在的文件夹（INBOX 或已发送的原始名）。 */
+	mailbox: string;
 	uid: number;
 	summary: InboxHeaderSummary;
+}
+
+export interface InboxPickAttempt {
+	label: string;
+	count: number;
+	error?: string;
+}
+
+export interface InboxPickListResult {
+	messages: InboxPickMessage[];
+	warnings: string[];
+	/** INBOX 里的邮件总数（拿不到为 null）。 */
+	mailboxCount: number | null;
+	/** 依次试过的查询（都没命中时看是哪一步空）。 */
+	attempts: InboxPickAttempt[];
 }
 
 export interface InboxPickHost {
@@ -37,14 +54,18 @@ export interface InboxPickHost {
 	/** 上次给这个客户选的邮箱；没有为 null。 */
 	lastEmail: string | null;
 	rememberEmail(email: string): void;
-	/** 查某个地址的收件箱邮件（信头摘要，新在前）。 */
+	/** 查某个地址的邮件（信头摘要；含 INBOX 与可选的已发送文件夹）。 */
 	listMessages(
 		address: string,
 		includeRecipients: boolean,
 		token: { canceled: boolean },
-	): Promise<{ messages: InboxPickMessage[]; warnings: string[] }>;
-	/** 按 UID 取整封并解析（去签名 / 内嵌图 / 附件）。 */
-	loadMessage(uid: number, token: { canceled: boolean }): Promise<ParsedInboxMessage>;
+	): Promise<InboxPickListResult>;
+	/** 按 mailbox + UID 取整封并解析（去签名 / 内嵌图 / 附件）。 */
+	loadMessage(
+		mailbox: string,
+		uid: number,
+		token: { canceled: boolean },
+	): Promise<ParsedInboxMessage>;
 	/** 写入一个附件 / 内嵌图，返回最终 vault 路径（重名时自动加序号）。 */
 	saveFile(file: InboxFile): Promise<string>;
 }
@@ -76,6 +97,8 @@ export class InboxPickModal extends Modal {
 	private includeRecipients = false;
 	private messages: InboxPickMessage[] = [];
 	private listWarnings: string[] = [];
+	private listAttempts: InboxPickAttempt[] = [];
+	private mailboxCount: number | null = null;
 	private parsed: ParsedInboxMessage | null = null;
 	private previewWarnings: string[] = [];
 	private bodyText = "";
@@ -231,9 +254,24 @@ export class InboxPickModal extends Modal {
 		}
 
 		if (!this.busy && !this.error && this.messages.length === 0) {
-			contentEl.createDiv({
-				cls: "eo-inbox-pick-empty",
-				text: "这个地址在收件箱里没有邮件",
+			const empty = contentEl.createDiv({ cls: "eo-inbox-pick-empty" });
+			const summary =
+				this.mailboxCount === null
+					? "这个地址在 INBOX 里没有查到邮件"
+					: `这个地址在 INBOX 里没有查到邮件（INBOX 共 ${this.mailboxCount} 封）`;
+			empty.createDiv({ text: summary });
+			if (this.listAttempts.length > 0) {
+				empty.createDiv({
+					text: `已试：${this.listAttempts
+						.map(
+							(item) =>
+								`${item.label} → ${item.error ? `失败（${item.error}）` : `${item.count} 封`}`,
+						)
+						.join("；")}`,
+				});
+			}
+			empty.createDiv({
+				text: "提示：勾上「也包含我发给他的邮件」会一并查「已发送」；已归档或在其它文件夹（比如垃圾邮件）里的邮件这里查不到。",
 			});
 		}
 		const listEl = contentEl.createDiv({ cls: "eo-inbox-pick-list" });
@@ -249,7 +287,9 @@ export class InboxPickModal extends Modal {
 				row.createSpan({ cls: "eo-inbox-pick-badge", text: from });
 			}
 			row.disabled = this.busy;
-			row.addEventListener("click", () => void this.loadPreview(message.uid));
+			row.addEventListener("click", () =>
+				void this.loadPreview(message.mailbox, message.uid),
+			);
 		}
 
 		const actions = contentEl.createDiv({ cls: "eo-modal-buttons" });
@@ -357,6 +397,8 @@ export class InboxPickModal extends Modal {
 		this.error = "";
 		this.messages = [];
 		this.listWarnings = [];
+		this.listAttempts = [];
+		this.mailboxCount = null;
 		this.render();
 		try {
 			const result = await this.host.listMessages(
@@ -365,8 +407,12 @@ export class InboxPickModal extends Modal {
 				token,
 			);
 			if (token.canceled) return;
-			this.messages = result.messages;
+			this.messages = [...result.messages].sort(
+				(a, b) => b.summary.dateMs - a.summary.dateMs,
+			);
 			this.listWarnings = result.warnings;
+			this.listAttempts = result.attempts;
+			this.mailboxCount = result.mailboxCount;
 		} catch (error) {
 			if (token.canceled) return;
 			this.error = error instanceof Error ? error.message : String(error);
@@ -379,14 +425,14 @@ export class InboxPickModal extends Modal {
 		}
 	}
 
-	private async loadPreview(uid: number): Promise<void> {
+	private async loadPreview(mailbox: string, uid: number): Promise<void> {
 		const token = this.token;
 		this.busy = true;
 		this.error = "";
 		this.status = "正在读取整封邮件…";
 		this.render();
 		try {
-			const parsed = await this.host.loadMessage(uid, token);
+			const parsed = await this.host.loadMessage(mailbox, uid, token);
 			if (token.canceled) return;
 			this.parsed = parsed;
 			this.bodyText = parsed.body;

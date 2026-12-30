@@ -1114,33 +1114,81 @@ export default class EmailOutreachPlugin
 						includeRecipients,
 						limit: INBOX_LIST_LIMIT,
 					});
-					if (token.canceled) return { messages: [], warnings: [] };
-					const warnings: string[] = [];
-					if (result.uids.length >= INBOX_LIST_LIMIT) {
+					void this.state.appendInboxLog({
+						at: isoNow(),
+						action: "list",
+						account: `${config.username}@${config.host}`,
+						address,
+						includeRecipients,
+						mailboxCount: result.mailboxCount,
+						attempts: result.attempts,
+						hits: result.hits.length,
+						warnings: result.warnings,
+					});
+					if (token.canceled) {
+						return {
+							messages: [],
+							warnings: [],
+							mailboxCount: result.mailboxCount,
+							attempts: result.attempts,
+						};
+					}
+					const warnings = [...result.warnings];
+					if (result.hits.length >= INBOX_LIST_LIMIT) {
 						warnings.push(`只显示最新的 ${INBOX_LIST_LIMIT} 封`);
 					}
 					return {
-						messages: result.headers.map((item) => ({
+						messages: result.hits.map((item) => ({
+							mailbox: item.mailbox,
 							uid: item.uid,
 							summary: parseHeaderSummary(item.headerRaw),
 						})),
 						warnings,
+						mailboxCount: result.mailboxCount,
+						attempts: result.attempts,
 					};
 				} catch (error) {
-					throw new Error(describeImapFailure(error).message);
+					const message = describeImapFailure(error).message;
+					void this.state.appendInboxLog({
+						at: isoNow(),
+						action: "list",
+						account: `${config.username}@${config.host}`,
+						address,
+						includeRecipients,
+						error: message,
+					});
+					throw new Error(message);
 				}
 			},
-			loadMessage: async (uid, token) => {
+			loadMessage: async (mailbox, uid, token) => {
 				try {
 					const transport = await createImapTransport(config);
-					const raw = await fetchInboxMessage(transport, config, uid);
+					const raw = await fetchInboxMessage(transport, config, uid, mailbox);
 					if (token.canceled) throw new Error("已取消");
-					return parseInboxMessage(raw, { ownSignatureText });
+					const parsed = parseInboxMessage(raw, { ownSignatureText });
+					void this.state.appendInboxLog({
+						at: isoNow(),
+						action: "load",
+						mailbox,
+						uid,
+						subject: parsed.subject,
+						files: parsed.files.map((file) => file.fileName),
+						warnings: parsed.warnings,
+					});
+					return parsed;
 				} catch (error) {
 					if (error instanceof Error && error.message === "已取消") {
 						throw error;
 					}
-					throw new Error(describeImapFailure(error).message);
+					const message = describeImapFailure(error).message;
+					void this.state.appendInboxLog({
+						at: isoNow(),
+						action: "load",
+						mailbox,
+						uid,
+						error: message,
+					});
+					throw new Error(message);
 				}
 			},
 			saveFile: (file) => this.saveInboxAttachment(file),
